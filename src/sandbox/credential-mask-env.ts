@@ -42,6 +42,8 @@ export interface MaskedEnvBuildResult {
    * exposed (the env analog of a file degrading to `mode: "deny"`).
    */
   degradeToUnsetNames: string[]
+  /** Present variables explicitly left unmasked after a warning. */
+  passThroughNames: string[]
 }
 
 /**
@@ -89,6 +91,7 @@ export function buildMaskedEnvVars(
 ): MaskedEnvBuildResult {
   const setEnvVars: Record<string, string> = {}
   const degradeToUnsetNames: string[] = []
+  const passThroughNames: string[] = []
   for (const v of envVars) {
     if (v.mode !== 'mask') continue
     const real = env[v.name]
@@ -113,6 +116,7 @@ export function buildMaskedEnvVars(
           `as a JWT. The variable is left UNPROTECTED (real value ` +
           `visible as-is inside the sandbox). Fix the config or remove ` +
           `the entry.`
+        passThroughNames.push(v.name)
         console.warn(msg)
         logForDebugging(msg, { level: 'warn' })
         continue
@@ -140,6 +144,7 @@ export function buildMaskedEnvVars(
             `string claim in its JWT value. The variable is left ` +
             `UNPROTECTED (real value visible as-is inside the sandbox). ` +
             `Fix the config or remove the entry.`
+          passThroughNames.push(v.name)
           console.warn(msg)
           logForDebugging(msg, { level: 'warn' })
           continue
@@ -218,11 +223,12 @@ export function buildMaskedEnvVars(
         `nothing in the variable's value. The variable is left ` +
         `UNPROTECTED (visible as-is inside the sandbox). Fix the regex, ` +
         `set onExtractNoMatch to "deny" or "error", or remove the entry.`
+      passThroughNames.push(v.name)
       console.warn(msg)
       logForDebugging(msg, { level: 'warn' })
       continue
     }
     setEnvVars[v.name] = extracted.fakeContent
   }
-  return { setEnvVars, degradeToUnsetNames }
+  return { setEnvVars, degradeToUnsetNames, passThroughNames }
 }

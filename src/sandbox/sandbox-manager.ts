@@ -2125,11 +2125,12 @@ function getCredentialRestrictions(
   // the sandbox. degradeToUnsetNames carries variables whose extract
   // pattern matched nothing with onExtractNoMatch: "deny" — merged into
   // unsetEnvVars below so the value is withheld rather than exposed.
-  const { setEnvVars, degradeToUnsetNames } = buildMaskedEnvVars(
-    credentials.envVars ?? [],
-    defaultInjectHosts,
-    sentinelRegistry,
-  )
+  const { setEnvVars, degradeToUnsetNames, passThroughNames } =
+    buildMaskedEnvVars(
+      credentials.envVars ?? [],
+      defaultInjectHosts,
+      sentinelRegistry,
+    )
   unsetEnvVars.push(...degradeToUnsetNames)
 
   // Link masked AWS credentials into pairs so the proxy can re-sign
@@ -2160,6 +2161,7 @@ function getCredentialRestrictions(
 
   return {
     denyReadPaths: [...new Set([...denyReadPaths, ...degradeToDenyPaths])],
+    passThroughNames,
     unsetEnvVars: [...new Set(unsetEnvVars)],
     setEnvVars,
     maskedFileBinds,
@@ -3081,6 +3083,7 @@ async function wrapWithSandboxOnce(
     case 'linux':
       return wrapCommandWithSandboxLinux({
         allowEnv: customConfig?.linux?.allowEnv ?? config?.linux?.allowEnv,
+        passThroughNames: credentialRestrictions.passThroughNames,
         command,
         commandId,
         needsNetworkRestriction,

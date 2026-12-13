@@ -94,6 +94,7 @@ export interface FsWriteRestrictionConfig {
  */
 export interface CredentialRestrictionConfig {
   denyReadPaths: string[]
+  passThroughNames?: string[]
   unsetEnvVars: string[]
   setEnvVars: Record<string, string>
   maskedFileBinds: Array<{ realPath: string; fakePath: string }>

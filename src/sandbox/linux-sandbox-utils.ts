@@ -63,6 +63,8 @@ export interface LinuxSandboxParams {
   readConfig?: FsReadRestrictionConfig
   writeConfig?: FsWriteRestrictionConfig
   allowEnv?: readonly string[]
+  /** Inherit these names from the launcher after a masking warning. */
+  passThroughNames?: readonly string[]
   /** Environment variable names to unset inside the sandbox (bwrap --unsetenv) */
   unsetEnvVars?: string[]
   /** Environment variables to set inside the sandbox (bwrap --setenv NAME VALUE) */
@@ -1037,15 +1039,30 @@ function renderBwrapInvocation(
   bwrapBinary: string,
   bwrapArgs: string[],
   mounts: { start: number; end: number; mandatoryDenyArgs: number },
+  passThrough: ReadonlySet<string>,
 ): string {
   // Whose the arguments are and what lowers each share: the mandatory denies
   // follow from what the working directory holds, not from the configuration.
   const shares = (): string =>
-    `${mounts.mandatoryDenyArgs} of its arguments are built-in write protection, in no list of the configuration: shell and tool settings and each git repository's hooks and config, in and below the working directory, and the directories holding them. For fewer, run from a directory with fewer repositories in it, or allow writing to fewer of them; a lower mandatoryDenySearchDepth leaves the deeper ones unprotected. The other ${bwrapArgs.length - mounts.mandatoryDenyArgs} are what the configuration expands to: each path takes about three arguments, each environment variable two`
-  if (bwrapArgs.length > BWRAP_MAX_ARGS) {
+    `${mounts.mandatoryDenyArgs} of its arguments are built-in write protection, in no list of the configuration: shell and tool settings and each git repository's hooks and config, in and below the working directory, and the directories holding them. For fewer, run from a directory with fewer repositories in it, or allow writing to fewer of them; a lower mandatoryDenySearchDepth leaves the deeper ones unprotected. The other ${words - mounts.mandatoryDenyArgs} are what the configuration expands to: each path takes about three arguments, each environment variable two`
+  // Read pass-through values only in the launching shell. Do not put
+  // unmasked credentials into a generated command, log or mount file.
+  // Names have been checked as shell identifiers. Quoted expansions
+  // preserve arbitrary values and distinguish unset from empty.
+  const invocation = (args: string[]): string[] => {
+    if (!passThrough.size) return [bwrapBinary, '--clearenv', ...args]
+    const script = [...passThrough].map(
+      name =>
+        `if [ "\${${name}+x}" = x ]; then set -- --setenv ${name} "$${name}" "$@"; fi`,
+    )
+    script.push('exec "$0" --clearenv "$@"')
+    return ['/bin/sh', '-c', script.join('\n'), bwrapBinary, ...args]
+  }
+  const words = bwrapArgs.length + 1 + 3 * passThrough.size
+  if (words > BWRAP_MAX_ARGS) {
     throw new LinuxSandboxProfileError(
       'too_many_arguments',
-      `Sandbox profile has ${bwrapArgs.length} bwrap arguments and bwrap accepts at most ${BWRAP_MAX_ARGS} (about ${BWRAP_MAX_ARGS / 3} mounts). ${shares()}`,
+      `Sandbox profile has ${words} bwrap arguments and bwrap accepts at most ${BWRAP_MAX_ARGS} (about ${BWRAP_MAX_ARGS / 3} mounts). ${shares()}`,
     )
   }
   const mountWords = bwrapArgs.slice(mounts.start, mounts.end)
@@ -1057,7 +1074,7 @@ function renderBwrapInvocation(
       'Sandbox profile contains a path with a NUL byte, which neither a command line nor a file of bwrap arguments can carry',
     )
   }
-  const inline = quote([bwrapBinary, ...bwrapArgs])
+  const inline = quote(invocation(bwrapArgs))
   const inlineBytes = Buffer.byteLength(inline, 'utf8')
   const limit = maxArgStrlen() - 1
   if (inlineBytes <= limit - ARG_HEADROOM_BYTES) {
@@ -1066,7 +1083,7 @@ function renderBwrapInvocation(
 
   const tooLong = `Sandbox profile is too long for the command line (${inlineBytes} bytes; past ${limit - ARG_HEADROOM_BYTES} it goes through a file)`
   // `--args <fd>` are two more words.
-  if (bwrapArgs.length + 2 > BWRAP_MAX_ARGS) {
+  if (words + 2 > BWRAP_MAX_ARGS) {
     throw new LinuxSandboxProfileError(
       'too_many_arguments',
       `${tooLong} and, passed through a file, would exceed the ${BWRAP_MAX_ARGS} arguments bwrap accepts. ${shares()}`,
@@ -1090,11 +1107,12 @@ function renderBwrapInvocation(
     `exec ${BWRAP_ARGS_FD}<"$1" && shift && exec "$@"`,
     'srt-args',
     bwrapArgsProfilePath(argsFd),
-    bwrapBinary,
-    ...bwrapArgs.slice(0, mounts.start),
-    '--args',
-    String(BWRAP_ARGS_FD),
-    ...bwrapArgs.slice(mounts.end),
+    ...invocation([
+      ...bwrapArgs.slice(0, mounts.start),
+      '--args',
+      String(BWRAP_ARGS_FD),
+      ...bwrapArgs.slice(mounts.end),
+    ]),
   ])
   const viaArgsFileBytes = Buffer.byteLength(viaArgsFile, 'utf8')
   if (viaArgsFileBytes > limit) {
@@ -3624,10 +3642,15 @@ export async function wrapCommandWithSandboxLinux(
     'TZ',
     ...(params.allowEnv ?? []),
   ])
-  for (const k of unsetEnvVars ?? []) inherited.delete(k)
-  for (const k of Object.keys(setEnvVars ?? {})) inherited.delete(k)
+  const passThrough = new Set(params.passThroughNames)
+  if (!hasWriteRestrictions) passThrough.add('TMPDIR')
+  for (const k of [...(unsetEnvVars ?? []), ...Object.keys(setEnvVars ?? {})]) {
+    inherited.delete(k)
+    passThrough.delete(k)
+  }
+  for (const k of passThrough) inherited.delete(k)
 
-  for (const key of inherited) {
+  for (const key of [...inherited, ...passThrough]) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
       throw new Error('Invalid linux.allowEnv name')
   }
@@ -3648,11 +3671,7 @@ export async function wrapCommandWithSandboxLinux(
     attributionKeyFor(command, commandId),
   )
 
-  const bwrapArgs: string[] = [
-    '--new-session',
-    '--die-with-parent',
-    '--clearenv',
-  ]
+  const bwrapArgs: string[] = ['--new-session', '--die-with-parent']
   for (const key of inherited) {
     const value = process.env[key]
     if (value !== undefined) bwrapArgs.push('--setenv', key, value)
@@ -3965,6 +3984,7 @@ export async function wrapCommandWithSandboxLinux(
       bwrapPath ?? 'bwrap',
       bwrapArgs,
       mounts,
+      passThrough,
     )
 
     const restrictions = []

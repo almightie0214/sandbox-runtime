@@ -947,8 +947,9 @@ describe.if(isLinux)('env decode: "jwt" masking on Linux (bwrap)', () => {
         `printenv ${NOT_JWT_VAR}`,
       )
 
-      // Nothing was masked: no sentinel is set for the var...
-      expect(wrapped).not.toContain(`--setenv ${NOT_JWT_VAR}`)
+      // No sentinel was registered and the command contains no secret.
+      expect(wrapped).not.toContain('hunter2-not-a-jwt')
+      expect(SandboxManager.getSentinelRegistry().size).toBe(0)
       // ...and the variable is not unset either — the real value passes
       // through to the sandbox (fail-open).
       const result = spawnSync(wrapped, {
@@ -1232,11 +1233,11 @@ describe.if(isLinux)('env maskClaims masking on Linux (bwrap)', () => {
         `printenv ${JWT_VAR}`,
       )
 
-      // Nothing was masked: no sentinel is set for the var...
-      expect(wrapped).not.toContain(`--setenv ${JWT_VAR}`)
+      // No sentinel was registered and the command contains no secret.
+      expect(wrapped).not.toContain(REAL_JWT)
+      expect(SandboxManager.getSentinelRegistry().size).toBe(0)
       // ...and the real value passes through to the sandbox (fail-open).
       expect(readFakeFromSandbox(wrapped)).toBe(REAL_JWT)
-      expect(SandboxManager.getSentinelRegistry().size).toBe(0)
 
       // The fail-open is loud: a stderr warning names the variable.
       const msgs = warnSpy.mock.calls.map(c => c[0] as string)

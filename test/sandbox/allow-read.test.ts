@@ -426,9 +426,9 @@ describe('allowRead carve-out with denyRead at filesystem root (issue #10)', () 
 })
 
 /**
- * Tests that allowRead-only configs (no denyRead) do not trigger sandbox overhead.
+ * With no denyRead, allowRead has no filesystem rule to override.
  */
-describe('allowRead without denyRead does not trigger sandboxing', () => {
+describe('allowRead without denyRead adds no filesystem rule', () => {
   const command = 'echo hello'
 
   it.if(isMacOS)(
@@ -446,16 +446,22 @@ describe('allowRead without denyRead does not trigger sandboxing', () => {
   )
 
   it.if(isLinux)(
-    'returns command unchanged on Linux when only allowWithinDeny is set',
+    'keeps Linux environment filtering when allowWithinDeny has no deny to override',
     async () => {
       const result = await wrapCommandWithSandboxLinux({
-        command,
+        command: 'printf "%s" "$SRT_TEST_UNLISTED"',
         needsNetworkRestriction: false,
         readConfig: { denyOnly: [], allowWithinDeny: ['/some/path'] },
         writeConfig: undefined,
       })
-
-      expect(result).toBe(command)
+      expect(result).toContain('--clearenv')
+      expect(result).not.toContain('/some/path')
+      const child = spawnSync('/bin/sh', ['-c', result], {
+        env: { ...process.env, SRT_TEST_UNLISTED: 'must not leak' },
+        encoding: 'utf8',
+      })
+      expect(child.status, child.stderr).toBe(0)
+      expect(child.stdout).toBe('')
     },
   )
 })
