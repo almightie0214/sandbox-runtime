@@ -129,7 +129,7 @@ if (-not $deny) {
 # read path for user-right assignments.
 $grpSid = $us.user.group_sid
 if (-not $grpSid) { throw 'install: user status carries no group_sid' }
-$seceditOut = Join-Path $env:TEMP 'srt-secedit.inf'
+$seceditOut = Join-Path $env:TEMP 'theora-srt-secedit.inf'
 Remove-Item $seceditOut -ea SilentlyContinue  # never read a stale export
 secedit /export /cfg $seceditOut /areas USER_RIGHTS | Out-Null
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $seceditOut)) {
@@ -318,7 +318,7 @@ Write-Host "wfp verify ok: fence-active → blocked (target=$probeTgt)"
 $caDir = Join-Path $env:TEMP "srt-ca-$(Get-Random)"
 $null = mkdir $caDir
 try {
-  $ca = New-SelfSignedCertificate -Subject 'CN=srt-smoke-ca DO NOT TRUST' `
+  $ca = New-SelfSignedCertificate -Subject 'CN=theora-srt-smoke-ca DO NOT TRUST' `
           -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)
   $caPem = Join-Path $caDir 'ca.pem'
   $b64 = [Convert]::ToBase64String($ca.RawData, 'InsertLineBreaks')
@@ -356,7 +356,7 @@ try {
   # Real user's Root must NOT have it — the write is scoped to the
   # sandbox user's HKU\<SID>.
   if (Get-ChildItem Cert:\CurrentUser\Root |
-      Where-Object Subject -match 'srt-smoke-ca') {
+      Where-Object Subject -match 'theora-srt-smoke-ca') {
     throw 'user trust-ca: CA leaked into REAL user CurrentUser\Root'
   }
   Write-Host "ca-trust ok: thumb=$thumb recorded + written into sandbox-user Root"

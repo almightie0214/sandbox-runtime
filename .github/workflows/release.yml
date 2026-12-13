@@ -1,11 +1,8 @@
 name: Release
 
 on:
-  release:
-    types: [published]
-  # Runs every job except publish. The `package` artifact holds the
-  # tarball a release from that commit would publish.
-  pull_request:
+  push:
+    tags: ['v*']
 
 permissions:
   contents: read
@@ -1144,16 +1141,14 @@ jobs:
           fetch-depth: 0
 
       - name: Verify release tag is on main
-        if: github.event_name == 'release'
         run: |
-          git fetch origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+          git fetch origin refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA^{commit}" origin/main; then
             echo "::error::Release tag points to a commit not on main. Refusing to publish unreviewed code."
             exit 1
           fi
 
       - name: Verify tag matches package.json version
-        if: github.event_name == 'release'
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           PKG_VERSION=$(node -p "require('./package.json').version")
@@ -1206,8 +1201,7 @@ jobs:
           ln -s ../typescript/bin/tsc node_modules/.bin/tsc
 
       - name: Build, pack, verify contents
-        # `npm pack` does NOT run prepublishOnly (only directory-mode
-        # `npm publish` does), so run it explicitly first.
+        # Build explicitly before packing the release artifact.
         run: |
           npm run prepublishOnly
           # --ignore-scripts skips `prepare` (husky).
@@ -1548,7 +1542,7 @@ jobs:
           # vendor/srt-win/<arch>/srt-win.exe under node_modules and runs it.
           Set-Content -Path verify.cjs -Value @"
           const { spawnSync } = require('child_process');
-          import('@anthropic-ai/sandbox-runtime').then(m => {
+          import('@almightie0214/sandbox-runtime').then(m => {
             const p = m.getSrtWinPath();
             console.log('resolved:', p);
             const r = spawnSync(p, ['--version'], { encoding: 'utf8' });
@@ -1560,17 +1554,11 @@ jobs:
           Pop-Location
 
   publish:
-    # Checks nothing out and builds nothing: publishes the tarball that
-    # pack uploaded and verify-package installed.
-    name: Publish to npm
-    if: github.event_name == 'release'
+    name: Upload verified package to GitHub Releases
     needs: [pack, verify-package]
     runs-on: ubuntu-24.04
-    environment: npm
     permissions:
-      # npm trusted publishing exchanges this job's OIDC token for a
-      # short-lived publish credential.
-      id-token: write
+      contents: write
     env:
       # Node reads the trust store of the system.
       NODE_OPTIONS: --use-openssl-ca
@@ -1826,15 +1814,12 @@ jobs:
           sudo update-ca-certificates --fresh > /dev/null 2>&1
           [ "$(size)" -eq "$before" ] || stop "The bundle went from $before certificates to $(size)."
           node check.cjs store /etc/ssl/certs || stop 'A listed certificate or key is in the store.'
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          # Trusted publishing needs npm >= 11.5.1. Node 24 is the first
-          # release line that ships npm 11.
-          node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
-          package-manager-cache: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: package
-      # Trusted publishing attaches provenance without --provenance.
-      - run: npm publish ./*.tgz --access public
+      - name: Create release from the pushed tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" ./*.tgz \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

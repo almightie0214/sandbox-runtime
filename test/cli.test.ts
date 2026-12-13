@@ -34,7 +34,7 @@ function runCli(
     ...(options?.debug ? { SRT_DEBUG: 'true' } : {}),
   }
   // npm exports npm_package_version to its lifecycle scripts, so it is set
-  // whenever the suite runs under `npm test`. The CLI under test is a `srt`
+  // whenever the suite runs under `npm test`. The CLI under test is a `theora-srt`
   // binary a user installed, which has no such variable.
   delete env.npm_package_version
   const result = spawnSync('bun', ['run', getCliPath(), ...args], {
@@ -169,7 +169,7 @@ describe('CLI', () => {
     test('refuses to run when an explicit --settings file does not exist', () => {
       const result = runCli([
         '--settings',
-        '/nonexistent/srt-settings.json',
+        '/nonexistent/theora-srt-settings.json',
         'echo',
         'should-not-run',
       ])

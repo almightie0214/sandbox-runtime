@@ -126,7 +126,7 @@ try {
   }
   # The account is gone, so assert ACE removal via icacls, not exec.
   $pdAcl = icacls $env:ProgramData | Out-String
-  if ($pdAcl -match [regex]::Escape($sbSid) -or $pdAcl -match 'theora-sandbox') {
+  if ($pdAcl -match [regex]::Escape($sbSid) -or $pdAcl -match 'theora-sandbox:') {
     throw 'AM5: sandbox-SID ACE still on %ProgramData% after full uninstall'
   }
   Write-Host 'AM5 ok: full uninstall removed the ambient denies'

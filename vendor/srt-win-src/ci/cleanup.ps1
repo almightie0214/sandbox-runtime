@@ -70,10 +70,10 @@ if (-not (Test-Path $Exe)) {
 # them, so this only matters if a smoke script threw mid-section.
 & $Exe uninstall --sublayer-guid $InstallSublayer
 # smoke-write-restricted.ps1's scratch tree at the system-drive root.
-Get-ChildItem "$env:SystemDrive\" -Directory -Filter 'srt-wr-smoke-*' |
+Get-ChildItem "$env:SystemDrive\" -Directory -Filter 'srt-wr-smoke-*-theora' |
   Remove-Item -Recurse -Force
 # smoke-profile-read.ps1's scratch tree; junctions go first, as links.
-Get-ChildItem "$env:SystemDrive\" -Directory -Filter 'srt-pr-smoke-*' | ForEach-Object {
+Get-ChildItem "$env:SystemDrive\" -Directory -Filter 'srt-pr-smoke-*-theora' | ForEach-Object {
   Get-ChildItem $_.FullName -Recurse -Force -Attributes ReparsePoint |
     ForEach-Object { $_.Delete() }
   Remove-Item $_.FullName -Recurse -Force

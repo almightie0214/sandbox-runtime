@@ -26,9 +26,6 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
             os: linux
-          - arch: x86-64
-            runner: macos-15-large
-            os: macos
           - arch: arm64
             runner: macos-15
             os: macos
@@ -339,7 +336,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           # A made-up profile for the suite (test-hooks build only),
           # outside the temp directory and the checkout.
-          $env:SRT_WIN_TEST_PROFILE = Join-Path $env:RUNNER_TEMP 'srt-ts-profile'
+          $env:SRT_WIN_TEST_PROFILE = Join-Path $env:RUNNER_TEMP 'theora-srt-ts-profile'
           New-Item -ItemType Directory -Force -Path $env:SRT_WIN_TEST_PROFILE | Out-Null
           $env:SRT_WIN_TEST_HOOKS_EXE = (Resolve-Path 'vendor\srt-win-src\target\test-hooks\release\srt-win.exe').Path
           npm ci

@@ -285,7 +285,7 @@ try { Start-Service seclogon -ea Stop } catch {
 
 # Scratch tree at the system-drive root, with a protected DACL written
 # whole.
-$root = Join-Path "$env:SystemDrive\" "srt-pr-smoke-$([guid]::NewGuid().ToString('N'))"
+$root = Join-Path "$env:SystemDrive\" "srt-pr-smoke-$([guid]::NewGuid().ToString('N'))-theora"
 $prof = Join-Path $root 'profile'
 $outside = Join-Path $root 'outside'
 

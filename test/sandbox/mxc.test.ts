@@ -542,7 +542,7 @@ describe.if(isWindows)('Windows sandbox boundaries', () => {
     // %TEMP% resolves inside the CHILD (sealed env / own profile), so
     // verify via a sandboxed read-back rather than the broker's fs.
     const r = await runSandboxed(
-      'echo d2-mark > "%TEMP%\\srt-d2.txt" && type "%TEMP%\\srt-d2.txt"',
+      'echo d2-mark > "%TEMP%\\theora-srt-d2.txt" && type "%TEMP%\\theora-srt-d2.txt"',
     )
     expectStatus('D2', r, [0])
     expect(r.stdout).toContain('d2-mark')

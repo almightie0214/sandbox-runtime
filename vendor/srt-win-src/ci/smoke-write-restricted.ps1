@@ -172,7 +172,7 @@ try { Start-Service seclogon -ea Stop } catch {
 }
 
 # Each test directory gets a protected DACL written whole, so nothing is inherited from the drive root.
-$root = Join-Path "$env:SystemDrive\" "srt-wr-smoke-$([guid]::NewGuid().ToString('N'))"
+$root = Join-Path "$env:SystemDrive\" "srt-wr-smoke-$([guid]::NewGuid().ToString('N'))-theora"
 $adm  = @('(A;OICI;FA;;;BA)', '(A;OICI;FA;;;SY)')
 # Read for BUILTIN\Users on the root only, so a sandboxed process can look a child up by name.
 $rootAces = $adm + @('(A;;0x1200a9;;;BU)')
@@ -413,11 +413,11 @@ try {
 
   $n = [guid]::NewGuid().ToString('N')
   $ps = "Write-Output D-PS-OK; " +
-        "`$m = New-Object System.Threading.Mutex(`$false, 'Local\srt-wr-m-$n'); " +
-        "`$m2 = [System.Threading.Mutex]::OpenExisting('Local\srt-wr-m-$n'); " +
+        "`$m = New-Object System.Threading.Mutex(`$false, 'Local\theora-srt-wr-m-$n'); " +
+        "`$m2 = [System.Threading.Mutex]::OpenExisting('Local\theora-srt-wr-m-$n'); " +
         "if (`$m2) { Write-Output D-MUTEX-OK }; " +
-        "`$e = New-Object System.Threading.EventWaitHandle(`$false, [System.Threading.EventResetMode]::ManualReset, 'Local\srt-wr-e-$n'); " +
-        "`$e2 = [System.Threading.EventWaitHandle]::OpenExisting('Local\srt-wr-e-$n'); " +
+        "`$e = New-Object System.Threading.EventWaitHandle(`$false, [System.Threading.EventResetMode]::ManualReset, 'Local\theora-srt-wr-e-$n'); " +
+        "`$e2 = [System.Threading.EventWaitHandle]::OpenExisting('Local\theora-srt-wr-e-$n'); " +
         "[void]`$e2.Set(); if (`$e.WaitOne(0)) { Write-Output D-EVENT-OK }"
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $r = SbOn @($pwsh, '-NoProfile', '-Command', $ps) 300
@@ -437,7 +437,7 @@ try {
     else { Fail "D: node did not start. exit=$($r.exit) raw: $($r.raw)" }
 
     # libuv creates the pipe with the default descriptor from the token's default DACL.
-    $pipe = "srt-wr-pipe-$n"
+    $pipe = "theora-srt-wr-pipe-$n"
     $srvJs = @'
 const n=require('net');const p=String.raw`\\.\pipe\NAME`;const s=n.createServer(c=>{c.on('data',d=>{console.log('PIPE-SRV-GOT:'+d);c.end('pong');s.close()})});s.on('error',e=>{console.log('PIPE-SRV-ERR:'+e.code);process.exit(5)});s.listen(p,()=>console.log('PIPE-SRV-LISTENING'));setTimeout(()=>process.exit(7),90000).unref()
 '@.Replace('NAME', $pipe).Trim()

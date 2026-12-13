@@ -347,7 +347,7 @@ Write-Host 'R4d ok: ProcessStartInfo.EnvironmentVariables loads'
 
 # ── R4e: Windows PowerShell Start-Process with redirection ───────
 $r = RExec ($bothCases + @('--', $pwsh, '-NoProfile', '-Command',
-  "`$o = Join-Path `$env:TEMP 'srt-r4e-out.txt'; " +
+  "`$o = Join-Path `$env:TEMP 'theora-srt-r4e-out.txt'; " +
   "try { Start-Process cmd -ArgumentList '/c','echo R4E-OK' -RedirectStandardOutput `$o -Wait -NoNewWindow; Get-Content `$o } " +
   "catch { 'R4E-ERR: ' + `$_ } finally { Remove-Item `$o -ErrorAction SilentlyContinue }"))
 if ($r.out -notmatch 'R4E-OK') {

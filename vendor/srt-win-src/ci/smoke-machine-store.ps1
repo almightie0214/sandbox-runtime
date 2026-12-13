@@ -116,15 +116,15 @@ try {
   # at cred_present:false — the bug the machine store fixes.
   Run @('uninstall', '--sublayer-guid', $Sublayer)
   if (CredRecorded) { throw 'MS3: Cred\Blob survived full uninstall' }
-  $task = 'srt-win-ms3-system-install'
+  $task = 'theora-srt-win-ms3-system-install'
   # A scheduled task starts in System32, so the exe path must be
   # absolute; run through a wrapper .cmd that captures output, since
   # a SYSTEM task's console is otherwise invisible.
   $exeFull = (Resolve-Path $Exe).Path
-  $ms3Log  = 'C:\Windows\Temp\srt-ms3-system-install.log'
-  $runner  = 'C:\Windows\Temp\srt-ms3-system-install.cmd'
+  $ms3Log  = 'C:\Windows\Temp\theora-srt-ms3-system-install.log'
+  $runner  = 'C:\Windows\Temp\theora-srt-ms3-system-install.cmd'
   Remove-Item $ms3Log -ea SilentlyContinue
-  $ms3Rc = 'C:\Windows\Temp\srt-ms3-system-install.rc'
+  $ms3Rc = 'C:\Windows\Temp\theora-srt-ms3-system-install.rc'
   Remove-Item $ms3Rc -ea SilentlyContinue
   @(
     '@echo off'
@@ -194,7 +194,7 @@ try {
   # status reads the shared credential, an acl grant/restore
   # round-trip exercises their own per-user session DB, and exec
   # (foreign-session here) refuses closed.
-  $u6 = 'srt-ms6-user'
+  $u6 = 'theora-srt-ms6-user'
   $pw6 = 'Ms6!' + [guid]::NewGuid().ToString('N').Substring(0, 16)
   # /y: net.exe interactively prompts Y/N for passwords longer than
   # 14 chars, which hangs (exit -1) with no stdin in CI.
@@ -205,9 +205,9 @@ try {
       "$env:COMPUTERNAME\$u6",
       (ConvertTo-SecureString $pw6 -AsPlainText -Force))
     $pub = 'C:\Users\Public'
-    $o6 = Join-Path $pub 'srt-ms6-out.txt'
-    $e6 = Join-Path $pub 'srt-ms6-err.txt'
-    $i6 = Join-Path $pub 'srt-ms6-in.json'
+    $o6 = Join-Path $pub 'theora-srt-ms6-out.txt'
+    $e6 = Join-Path $pub 'theora-srt-ms6-err.txt'
+    $i6 = Join-Path $pub 'theora-srt-ms6-in.json'
     function RunAsUser6 { param([string[]] $argv, [string] $stdin)
       Remove-Item $o6, $e6 -ea SilentlyContinue
       # -LoadUserProfile (LOGON_WITH_PROFILE) creates the account's
@@ -244,7 +244,7 @@ try {
     # an ACE needs WRITE_DAC, which they hold via CREATOR OWNER on
     # their own files (the real broker shape — a user grants on their
     # own working tree), not on directories some admin created.
-    $probe6 = Join-Path $pub 'srt-ms6-probe'
+    $probe6 = Join-Path $pub 'theora-srt-ms6-probe'
     Remove-Item $probe6 -Recurse -Force -ea SilentlyContinue
     $mk = Start-Process -FilePath $cmd -ArgumentList @('/c', "mkdir `"$probe6`"") `
             -Credential $cred6 -WorkingDirectory $pub -NoNewWindow -Wait -PassThru -LoadUserProfile
@@ -268,7 +268,7 @@ try {
       '[System.Security.AccessControl.RegistryRights]::SetValue); ' +
       '$k.SetValue(''Ms6Probe'',''x''); Write-Output SETVALUE-OK } catch { Write-Output (''failed: '' + $_.Exception.Message) }'
     $r = RunAsUser6 @('user', 'status')  # keep env plumbing warm
-    $o7 = Join-Path $pub 'srt-ms6-ca.txt'
+    $o7 = Join-Path $pub 'theora-srt-ms6-ca.txt'
     Remove-Item $o7 -ea SilentlyContinue
     $pp = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
             -ArgumentList @('-NoProfile','-Command', $caProbe) -Credential $cred6 -WorkingDirectory $pub `
@@ -290,7 +290,7 @@ try {
     # ((I) in icacls) — that one is supposed to be there. The revoke
     # must remove the explicit grant ACE.
     $explicit = (icacls $probe6 | Out-String) -split "`n" |
-      Where-Object { $_ -match 'theora-sandbox' -and $_ -notmatch '\(I\)' }
+      Where-Object { $_ -match 'theora-sandbox:' -and $_ -notmatch '\(I\)' }
     if ($explicit) {
       throw "MS6: explicit sandbox-user ACE still on $probe6 after revoke: $explicit"
     }
@@ -310,7 +310,7 @@ try {
     Write-Host 'MS6 ok: standard user reads the cred + runs session acl ops; foreign-session exec refuses closed'
   } finally {
     net user $u6 /delete | Out-Null
-    Remove-Item $o6, $e6, $i6, (Join-Path $pub 'srt-ms6-probe') -Recurse -Force -ea SilentlyContinue
+    Remove-Item $o6, $e6, $i6, (Join-Path $pub 'theora-srt-ms6-probe') -Recurse -Force -ea SilentlyContinue
   }
 
   # ── MS5: full uninstall removes the credential with the account ──
