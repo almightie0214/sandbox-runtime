@@ -45,11 +45,11 @@ use crate::{sam, sid};
 /// runs as. Overridable at install time via `--sandbox-user`; the
 /// active name is recorded in the setup marker
 /// ([`crate::install::read_setup`]).
-pub const SANDBOX_USER: &str = "srt-sandbox";
+pub const SANDBOX_USER: &str = "theora-sandbox";
 
 /// Local group that holds [`SANDBOX_USER`]. Trustee for the
 /// credential-file DENY ACE.
-pub const SANDBOX_GROUP: &str = "sandbox-runtime-users";
+pub const SANDBOX_GROUP: &str = "theora-sandbox-users";
 
 /// Result of [`provision`] — the password is returned in clear so
 /// the caller can DPAPI-encrypt and persist it; it is not stored
@@ -84,7 +84,7 @@ pub struct UserStatus {
     pub in_builtin_users: bool,
     /// In [`SANDBOX_GROUP`].
     pub in_sandbox_group: bool,
-    /// Winlogon `SpecialAccounts\UserList\srt-sandbox` = 0.
+    /// Winlogon `SpecialAccounts\UserList\theora-sandbox` = 0.
     pub hidden_from_logon: bool,
 }
 
@@ -107,7 +107,7 @@ const SID_BUILTIN_USERS: &str = "S-1-5-32-545";
 ///
 /// Requires elevation (NetUserAdd → `ERROR_ACCESS_DENIED` otherwise).
 pub fn provision(name: &str, we_own_it: bool) -> Result<ProvisionedUser> {
-    sam::ensure_local_group(SANDBOX_GROUP, "sandbox-runtime sandbox-user group")?;
+    sam::ensure_local_group(SANDBOX_GROUP, "theora-sandbox sandbox-user group")?;
     let password = ensure_user(name, we_own_it)?;
 
     // Resolve the freshly-created user's SID so group membership is
@@ -136,6 +136,26 @@ pub fn provision(name: &str, we_own_it: bool) -> Result<ProvisionedUser> {
     })
 }
 
+/// CreateProfile is idempotent for an existing profile. This runs only
+/// in the elevated install step, never on an ordinary session start.
+pub fn ensure_profile(name: &str, sid: &str) -> Result<()> {
+    use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    use windows::Win32::UI::Shell::CreateProfile;
+    let mut path = [0u16; 260];
+    let start = std::time::Instant::now();
+    let result = unsafe { CreateProfile(pcwstr(&wstr(sid)), pcwstr(&wstr(name)), &mut path) };
+    if std::env::var_os("SANDBOX_RUNTIME_WIN_DEBUG").is_some() {
+        eprintln!(
+            "srt-win: CreateProfile took {} ms ({result:?})",
+            start.elapsed().as_millis()
+        );
+    }
+    match result {
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.into() => Ok(()),
+        result => result.context("create sandbox user profile"),
+    }
+}
+
 /// Delete `name`'s roaming/local profile (best-effort), the account
 /// itself, [`SANDBOX_GROUP`], and the Winlogon hide value.
 /// Idempotent — every step tolerates already-absent state.
@@ -153,11 +173,15 @@ pub fn deprovision(name: &str) -> Result<()> {
     // already gone) is fine — no profile to delete.
     if let Ok(s) = sid::lookup_account_sid(name) {
         let sid_w = wstr(&s);
-        // Best-effort: profile may never have been created (no
-        // `LOGON_WITH_PROFILE` yet), or may be locked by a stuck
-        // child. Either way the account delete below still works.
-        unsafe {
-            let _ = DeleteProfileW(pcwstr(&sid_w), PCWSTR::null(), PCWSTR::null());
+        // Best effort: provisioning may have failed or a child may
+        // still have the profile open. Always attempt account removal.
+        let start = std::time::Instant::now();
+        let result = unsafe { DeleteProfileW(pcwstr(&sid_w), PCWSTR::null(), PCWSTR::null()) };
+        if std::env::var_os("SANDBOX_RUNTIME_WIN_DEBUG").is_some() {
+            eprintln!(
+                "srt-win: DeleteProfileW took {} ms ({result:?})",
+                start.elapsed().as_millis()
+            );
         }
     }
     let user_w = wstr(name);
@@ -296,7 +320,7 @@ fn ensure_user(name: &str, we_own_it: bool) -> Result<String> {
              manages)."
         );
     }
-    let mut comment_w = wstr("sandbox-runtime sandboxed-child account");
+    let mut comment_w = wstr("theora-sandbox sandboxed-child account");
     // Bound in the header (defense-in-depth) *and* in the inner
     // `attempt + 1 < MAX_PW_ATTEMPTS` guards — the last iteration
     // falls through to the standard error branches, and if a future

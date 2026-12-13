@@ -41,9 +41,29 @@ impl Job {
     /// load-bearing Job); **`false` on the runner→child Job** (a
     /// child must NOT be able to break away from its containment).
     pub fn new(breakaway_ok: bool) -> Result<Self> {
+        Self::new_for(breakaway_ok, None)
+    }
+
+    pub(crate) fn new_for(breakaway_ok: bool, broker: Option<&str>) -> Result<Self> {
+        use crate::acl::{Allow, Mask, NO_INHERIT, SID_SYSTEM, build_allow_dacl};
+        let sa = broker
+            .map(|s| {
+                build_allow_dacl(&[
+                    Allow(SID_SYSTEM, Mask::GENERIC_ALL, NO_INHERIT),
+                    Allow(s, Mask::JOB_TERMINATE, NO_INHERIT),
+                    Allow::OWNER_RIGHTS,
+                ])?
+                .into_security_attributes()
+            })
+            .transpose()?;
         // Wrap the raw handle in `Self` immediately so a `?` from
         // either `SetInformationJobObject` below still closes it.
-        let job = unsafe { Self(CreateJobObjectW(None, None).context("CreateJobObjectW")?) };
+        let job = unsafe {
+            Self(
+                CreateJobObjectW(sa.as_ref().map(|a| a.as_ptr()), None)
+                    .context("CreateJobObjectW")?,
+            )
+        };
         unsafe {
             let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
             ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;

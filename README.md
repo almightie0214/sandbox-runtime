@@ -1,8 +1,10 @@
-# Anthropic Sandbox Runtime (srt)
+# Theora Sandbox Runtime (theora-srt)
+
+이 포크는 Theora용이며 [원본 srt](https://github.com/anthropics/sandbox-runtime/tree/v0.0.83)와 공존하도록 이름을 바꿨습니다. Windows 영구 쓰기 권한 처리와 배포 방식도 변경했습니다.
 
 A lightweight sandboxing tool for enforcing filesystem and network restrictions on arbitrary processes at the OS level, without requiring a container.
 
-`srt` uses native OS sandboxing primitives (`sandbox-exec` on macOS, `bubblewrap` on Linux) and proxy-based network filtering. It can be used to sandbox the behaviour of agents, local MCP servers, bash commands and arbitrary processes.
+`theora-srt` uses native OS sandboxing primitives (`sandbox-exec` on macOS, `bubblewrap` on Linux) and proxy-based network filtering. It can be used to sandbox the behaviour of agents, local MCP servers, bash commands and arbitrary processes.
 
 > **Beta Research Preview**
 >
@@ -11,27 +13,27 @@ A lightweight sandboxing tool for enforcing filesystem and network restrictions 
 ## Installation
 
 ```bash
-npm install -g @anthropic-ai/sandbox-runtime
+npm install -g https://github.com/almightie0214/sandbox-runtime/releases/download/v0.0.83-theora.1/almightie0214-sandbox-runtime-0.0.83-theora.1.tgz
 ```
 
 ## Basic Usage
 
 ```bash
 # Network restrictions
-$ srt "curl anthropic.com"
+$ theora-srt "curl anthropic.com"
 Running: curl anthropic.com
 <html>...</html>  # Request succeeds
 
-$ srt "curl example.com"
+$ theora-srt "curl example.com"
 Running: curl example.com
 Connection blocked by network allowlist  # Request blocked
 
 # Filesystem restrictions
-$ srt "cat README.md"
+$ theora-srt "cat README.md"
 Running: cat README.md
 # Anthropic Sandb...  # Current directory access allowed
 
-$ srt "cat ~/.ssh/id_rsa"
+$ theora-srt "cat ~/.ssh/id_rsa"
 Running: cat ~/.ssh/id_rsa
 cat: /Users/ollie/.ssh/id_rsa: Operation not permitted  # Specific file blocked
 ```
@@ -70,14 +72,14 @@ A key use case is sandboxing Model Context Protocol (MCP) servers to restrict th
 {
   "mcpServers": {
     "filesystem": {
-      "command": "srt",
+      "command": "theora-srt",
       "args": ["npx", "-y", "@modelcontextprotocol/server-filesystem"]
     }
   }
 }
 ```
 
-Then configure restrictions in `~/.srt-settings.json`:
+Then configure restrictions in `~/.theora-srt-settings.json`:
 
 ```json
 {
@@ -106,7 +108,7 @@ The sandbox uses OS-level primitives to enforce restrictions that apply to the e
 
 - **macOS**: Uses `sandbox-exec` with dynamically generated [Seatbelt profiles](https://reverse.put.as/wp-content/uploads/2011/09/Apple-Sandbox-Guide-v1.0.pdf)
 - **Linux**: Uses [bubblewrap](https://github.com/containers/bubblewrap) for containerization with network namespace isolation
-- **Windows**: Runs the sandboxed process under a dedicated `srt-sandbox` local user account, with a [Windows Filtering Platform](https://learn.microsoft.com/en-us/windows/win32/fwp/windows-filtering-platform-start-page) egress fence keyed on that account's SID, a write-restricted token, and explicit ACEs on the working tree
+- **Windows**: Runs the sandboxed process under a dedicated `theora-sandbox` local user account, with a [Windows Filtering Platform](https://learn.microsoft.com/en-us/windows/win32/fwp/windows-filtering-platform-start-page) egress fence keyed on that account's SID, a write-restricted token, and explicit ACEs on the working tree
 
 ![0d1c612947c798aef48e6ab4beb7e8544da9d41a-4096x2305](https://github.com/user-attachments/assets/76c838a9-19ef-4d0b-90bb-cbe1917b3551)
 
@@ -125,7 +127,7 @@ Both filesystem and network isolation are required for effective sandboxing. Wit
 
 - **macOS**: The Seatbelt profile allows communication only to a specific localhost port. The proxies listen on this port, creating a controlled channel for all network access
 
-- **Windows**: A machine-wide WFP filter set blocks outbound connections made by processes running as the `srt-sandbox` account except loopback to the proxy port range. The proxies listen inside that range, creating a controlled channel for all network access. The filters do not follow a sandboxed process that puts a different token on a thread before creating a socket, nor traffic that a system service carries on its behalf; see the Windows [Known limitations](#known-limitations)
+- **Windows**: A machine-wide WFP filter set blocks outbound connections made by processes running as the `theora-sandbox` account except loopback to the proxy port range. The proxies listen inside that range, creating a controlled channel for all network access. The filters do not follow a sandboxed process that puts a different token on a thread before creating a socket, nor traffic that a system service carries on its behalf; see the Windows [Known limitations](#known-limitations)
 
 Both HTTP/HTTPS (via HTTP proxy) and other TCP traffic (via SOCKS5 proxy) are mediated by these proxies, which enforce your domain allowlists and denylists.
 
@@ -139,7 +141,7 @@ For more details on sandboxing in Claude Code, see:
 ```
 src/
 ├── index.ts                  # Library exports
-├── cli.ts                    # CLI entrypoint (srt command)
+├── cli.ts                    # CLI entrypoint (theora-srt command)
 ├── utils/                    # Shared utilities
 │   ├── debug.ts             # Debug logging
 │   ├── settings.ts          # Settings reader (permissions + sandbox config)
@@ -161,23 +163,23 @@ src/
 
 ### As a CLI tool
 
-The `srt` command (Anthropic Sandbox Runtime) wraps any command with security boundaries:
+The `theora-srt` command (Theora Sandbox Runtime) wraps any command with security boundaries:
 
 ```bash
 # Run a command in the sandbox
-srt echo "hello world"
+theora-srt echo "hello world"
 
 # With debug logging
-srt --debug curl https://example.com
+theora-srt --debug curl https://example.com
 
 # Specify custom settings file
-srt --settings /path/to/srt-settings.json npm install
+theora-srt --settings /path/to/theora-srt-settings.json npm install
 ```
 
-The settings file is optional — with no file at `~/.srt-settings.json`, `srt`
+The settings file is optional — with no file at `~/.theora-srt-settings.json`, `theora-srt`
 runs with built-in defaults: no network access, no writes outside the default
 write paths, and unrestricted reads. A settings file that _is_ there but is
-empty, cannot be read, or does not validate is an error: `srt` says so and
+empty, cannot be read, or does not validate is an error: `theora-srt` says so and
 exits rather than falling back to those defaults, which are a different
 config rather than a weaker one — falling back would drop the file's
 `denyRead`, `allowRead` and credential rules along with everything else it
@@ -195,7 +197,7 @@ default.
 
 ```bash
 # fd 3 is the read end of a pipe the caller writes lines to
-srt --control-fd 3 -- npm test
+theora-srt --control-fd 3 -- npm test
 ```
 
 What an accepted line changes once the command is running:
@@ -206,7 +208,7 @@ What an accepted line changes once the command is running:
   and the resolved-address check is rebuilt from the same line. So do
   `network.mitmProxy` and `network.tlsTerminate.excludeDomains`, which it
   reads per request too.
-- `credentials.sigv4` takes effect on the next request, provided srt
+- `credentials.sigv4` takes effect on the next request, provided theora-srt
   started with a `credentials` block: the signing hook is installed only
   then, and reads the policies per request rather than capturing them.
 - Nothing else changes. The filesystem rules are already in the seatbelt
@@ -214,16 +216,16 @@ What an accepted line changes once the command is running:
   were built when the command was wrapped, and the running proxy servers
   captured `network.parentProxy`, and whether TLS is terminated at all,
   when they started.
-- On Windows, srt notices a line whose file-access set (`filesystem.*`
+- On Windows, theora-srt notices a line whose file-access set (`filesystem.*`
   together with `credentials.files`) differs from the one applied at
   startup, and says so only under `SRT_DEBUG`: the ACL grant is
   session-wide, so the set applied at startup stays in force. The rest of
   the line is applied as above.
 
-How srt reads the channel, and what it refuses:
+How theora-srt reads the channel, and what it refuses:
 
 - The descriptor must be an integer **3 or above** and readable — `0`-`2`
-  are the standard streams. srt exits with an error instead of running the
+  are the standard streams. theora-srt exits with an error instead of running the
   command when it cannot read the descriptor it was given, so a dead
   channel never passes for a live one. A channel that dies before it has
   delivered a single update takes the command down with it; one that dies
@@ -232,7 +234,7 @@ How srt reads the channel, and what it refuses:
 - A line that is not a valid config is reported on stderr and dropped; the
   previous config stays in force. The line itself goes to the debug log
   rather than to the terminal, and a blank line is ignored silently.
-- srt starts reading only once the sandbox is up, so an update written
+- theora-srt starts reading only once the sandbox is up, so an update written
   before then waits in the channel rather than being lost — and cannot be
   overwritten by the config the sandbox starts with. Such a line may be read
   while the command is still being wrapped, and is then the config it is
@@ -240,23 +242,23 @@ How srt reads the channel, and what it refuses:
   depends on how long the wrap takes (on Linux, a deny glob over a large
   tree is long enough), so a rule the command must start under belongs in
   the settings file.
-- srt **exits with the wrapped command** and does not wait for the writer
+- theora-srt **exits with the wrapped command** and does not wait for the writer
   to close the descriptor. End of input is not an error either: the
   command keeps running under the config last applied.
-- Give srt a **dedicated, read-only end**. srt puts a pipe or socket into
+- Give theora-srt a **dedicated, read-only end**. theora-srt puts a pipe or socket into
   non-blocking mode, and that flag lives on the open file description, so
   anything else holding the same description — a shell's `exec 3<fifo`, a
   `pass_fds` of a descriptor the parent goes on using — gets `EAGAIN` from
   its own blocking reads from then on.
-- On macOS and Linux the sandboxed command does not get the descriptor: srt
+- On macOS and Linux the sandboxed command does not get the descriptor: theora-srt
   points that slot at `/dev/null` for the command, so nothing inside the
   sandbox can read the updates or write a config of its own. On Windows the
   command is spawned with the three standard streams alone, so the control
   descriptor is not among the descriptors it is handed.
 
-### As a standalone proxy with an external decider: `srt proxy`
+### As a standalone proxy with an external decider: `theora-srt proxy`
 
-`srt proxy` (or the single-file `srt-proxy` executable built by `bun run build:srt-proxy`) runs only SRT's HTTP proxy, with no sandboxed child, for a host that runs the workload elsewhere. It accepts on a listening socket the host hands in, terminates every CONNECT in-process, and forwards a request only when a separate decider process, reached over another inherited descriptor, allows it. See [docs/srt-proxy.md](docs/srt-proxy.md) for the command line, the decider protocol and the security model.
+`theora-srt proxy` (or the single-file `srt-proxy` executable built by `bun run build:srt-proxy`) runs only SRT's HTTP proxy, with no sandboxed child, for a host that runs the workload elsewhere. It accepts on a listening socket the host hands in, terminates every CONNECT in-process, and forwards a request only when a separate decider process, reached over another inherited descriptor, allows it. See [docs/srt-proxy.md](docs/srt-proxy.md) for the command line, the decider protocol and the security model.
 
 ### As a library
 
@@ -264,7 +266,7 @@ How srt reads the channel, and what it refuses:
 import {
   SandboxManager,
   type SandboxRuntimeConfig,
-} from '@anthropic-ai/sandbox-runtime'
+} from '@almightie0214/sandbox-runtime'
 import { spawn } from 'child_process'
 
 // Define your sandbox configuration
@@ -386,10 +388,10 @@ No list applies while `network.httpProxyPort` names an external proxy: the wrap 
 
 ```typescript
 // Main sandbox manager
-export { SandboxManager } from '@anthropic-ai/sandbox-runtime'
+export { SandboxManager } from '@almightie0214/sandbox-runtime'
 
 // Violation tracking
-export { SandboxViolationStore } from '@anthropic-ai/sandbox-runtime'
+export { SandboxViolationStore } from '@almightie0214/sandbox-runtime'
 
 // TypeScript types
 export type {
@@ -401,17 +403,17 @@ export type {
   FsReadRestrictionConfig,
   FsWriteRestrictionConfig,
   NetworkRestrictionConfig,
-} from '@anthropic-ai/sandbox-runtime'
+} from '@almightie0214/sandbox-runtime'
 ```
 
 ## Configuration
 
 ### Settings File Location
 
-By default, the sandbox runtime looks for configuration at `~/.srt-settings.json`. You can specify a custom path using the `--settings` flag:
+By default, the sandbox runtime looks for configuration at `~/.theora-srt-settings.json`. You can specify a custom path using the `--settings` flag:
 
 ```bash
-srt --settings /path/to/srt-settings.json <command>
+theora-srt --settings /path/to/theora-srt-settings.json <command>
 ```
 
 ### Complete Configuration Example
@@ -458,14 +460,14 @@ Uses an **allow-only pattern** - all network access is denied by default.
 - `network.allowedDomains` - Array of allowed domains (supports wildcards like `*.example.com`). Empty array = no network access. An optional `:port` suffix (`api.example.com:443`, `*.example.com:8443`) restricts an entry to that destination port; entries without a port match any port.
   - IPv6 literals must be bracketed, RFC 3986-style: `[::1]`, `[2001:db8::1]:443`. An unbracketed multi-colon entry is rejected as ambiguous (`2001:db8::1:443` is itself a valid address).
 - `network.deniedDomains` - Array of denied domains (checked first, takes precedence over allowedDomains). Same `:port` suffix, and a bare `*` (or `*:22`) is accepted for deny-all.
-- `network.deniedDomainReasons` - Optional map from a `deniedDomains` entry (matched by exact string) to a model-facing reason that appears in the `<sandbox_violations>` line when that entry denies a connection — say what is blocked and the sanctioned alternative (e.g. `{"github.com:22": "SSH pushes to GitHub are blocked; use an https:// remote"}`). Entries without a reason report a generic one. For SSH destinations (port 22), the reason is also delivered in-band: an SSH client tunneled through a no-auth SOCKS ProxyCommand (e.g. BSD `nc -X 5`) receives a pre-key-exchange SSH disconnect whose description is the reason, which OpenSSH prints verbatim — keep such reasons under ~400 ASCII characters, imperative first, since OpenSSH truncates and escapes non-ASCII. A client that does authenticate, as the `GIT_SSH_COMMAND` srt injects does, gets the reason on any port as the status phrase of the `403` that answers its CONNECT, which is what that command, and many an HTTP client, prints. There it is cleaned and cut as in the violation line, and every non-ASCII character becomes `?`, since clients disagree on how to read one in a status line.
+- `network.deniedDomainReasons` - Optional map from a `deniedDomains` entry (matched by exact string) to a model-facing reason that appears in the `<sandbox_violations>` line when that entry denies a connection — say what is blocked and the sanctioned alternative (e.g. `{"github.com:22": "SSH pushes to GitHub are blocked; use an https:// remote"}`). Entries without a reason report a generic one. For SSH destinations (port 22), the reason is also delivered in-band: an SSH client tunneled through a no-auth SOCKS ProxyCommand (e.g. BSD `nc -X 5`) receives a pre-key-exchange SSH disconnect whose description is the reason, which OpenSSH prints verbatim — keep such reasons under ~400 ASCII characters, imperative first, since OpenSSH truncates and escapes non-ASCII. A client that does authenticate, as the `GIT_SSH_COMMAND` theora-srt injects does, gets the reason on any port as the status phrase of the `403` that answers its CONNECT, which is what that command, and many an HTTP client, prints. There it is cleaned and cut as in the violation line, and every non-ASCII character becomes `?`, since clients disagree on how to read one in a status line.
 - `network.allowLocalBinding` - Let sandboxed commands use local ports directly (boolean, default: false). macOS: bind and accept on any local port, and connect to `localhost` on any port. Windows: connect to loopback addresses on any TCP or UDP port; it is part of the machine-wide install, see [Local servers on Windows](#local-servers-on-windows). Linux: ignored — the sandbox has its own network namespace, whose loopback is always usable and is not the host's.
 
 **Resolved-address check.** The allow/deny lists match by _name_, but whoever controls a permitted name's DNS (or any label under a permitted wildcard) controls what it resolves to. So before dialing an allowed **hostname** directly, the proxy resolves it once, drops any address in a denied set, and connects to a surviving address (the address that passed the check is the one dialed — there is no second lookup). If nothing survives, the connection is refused like any other policy denial: HTTP/CONNECT get `403` (`X-Proxy-Error: blocked-by-sandbox-runtime`, the reason in the body and, for a CONNECT, as the status phrase), SOCKS gets "connection not allowed by ruleset", and a `deny network-outbound host:port (resolved to a loopback address)` line — naming the class of address (loopback, link-local, this host's, cloud metadata, deny-listed, listed, …), not the address itself, which only the debug log carries — is recorded in the violation store.
 
 The denied set is: loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`, `::`), link-local (`169.254.0.0/16`, `fe80::/10`), multicast (`224.0.0.0/4`, `ff00::/8`), broadcast, the cloud instance-metadata / platform endpoints that live outside link-local (`100.100.100.200`, `168.63.129.16`, `192.0.0.192`, `fd00:ec2::/32`, `fd20:ce::254`, `fd00:c1::a9fe:a9fe`, `fd00:42::42`), every address currently assigned to one of this host's own network interfaces (a service bound to `0.0.0.0` answers on the LAN or global address exactly as it does on loopback), every IP literal listed in `deniedDomains` (honouring its `:port` if it has one), and anything in `deniedResolvedAddresses`. IPv4 entries also match the IPv6 forms that carry an IPv4 address — IPv4-mapped, IPv4-compatible and IPv4-translated addresses, the NAT64 well-known prefix (`64:ff9b::/96`) and 6to4 (`2002::/16`) are judged by the IPv4 address they embed. The local-use NAT64 prefix `64:ff9b:1::/48` and network-specific prefixes are not decoded — their layout (RFC 6052 allows the IPv4 in several positions) can't be recognised from the address alone; on such a network, list the prefix's translations of the ranges you deny (e.g. `<prefix>::a00:0/104` for `10.0.0.0/8`). Addresses that reach this host without being assigned to it — a cloud instance's 1:1-NAT public address, a router port-forward, a container or VM host-gateway alias — are not covered automatically; list them in `deniedResolvedAddresses`.
 
-What the check leaves alone: allowlist entries that **are** IP literals (allow-listing `127.0.0.1:3000` is an explicit choice) — and, by the same token, a hostname may resolve to an otherwise-denied address when that IP literal (on that port) is itself in `allowedDomains`, since reaching it by name grants nothing the literal entry does not (an IP literal in `deniedDomains` still wins, exactly as it does for a literal request). So a dev setup where `myapp.test` maps to a local server via `/etc/hosts` allow-lists `["myapp.test", "127.0.0.1:3000"]`; there is no separate carve-out list. `localhost` and names under `.localhost` resolve to loopback (or an allow-listed literal) and nothing else. The check is not evaluated for connections routed through `parentProxy` (including one picked up from `HTTP_PROXY` / `HTTPS_PROXY` in srt's own environment) or `mitmProxy` — that hop resolves the name and owns its own address policy — and it only governs what the proxy dials: on macOS, `allowLocalBinding` separately lets the sandboxed process connect to loopback ports without going through the proxy at all.
+What the check leaves alone: allowlist entries that **are** IP literals (allow-listing `127.0.0.1:3000` is an explicit choice) — and, by the same token, a hostname may resolve to an otherwise-denied address when that IP literal (on that port) is itself in `allowedDomains`, since reaching it by name grants nothing the literal entry does not (an IP literal in `deniedDomains` still wins, exactly as it does for a literal request). So a dev setup where `myapp.test` maps to a local server via `/etc/hosts` allow-lists `["myapp.test", "127.0.0.1:3000"]`; there is no separate carve-out list. `localhost` and names under `.localhost` resolve to loopback (or an allow-listed literal) and nothing else. The check is not evaluated for connections routed through `parentProxy` (including one picked up from `HTTP_PROXY` / `HTTPS_PROXY` in theora-srt's own environment) or `mitmProxy` — that hop resolves the name and owns its own address policy — and it only governs what the proxy dials: on macOS, `allowLocalBinding` separately lets the sandboxed process connect to loopback ports without going through the proxy at all.
 
 - `network.deniedResolvedAddresses` - Extra IP addresses / CIDR ranges (IPv4 or IPv6, unbracketed, any port) that allowed hostnames must not resolve to. Private-use space is not denied by default because allow-listing an intranet hostname is legitimate; list it here when allow-listed names must stay out of it, e.g. `["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"]`. List IPv4 and IPv6 ranges separately — an IPv6 range broad enough to cover the IPv4-mapped block (`::ffff:0:0/96`), such as `::/0`, matches IPv4 answers on some runtimes but not others, so do not rely on it to deny IPv4.
 
@@ -534,6 +536,10 @@ Uses two different patterns:
 **Write restrictions** (allow-only pattern) - all writes denied by default:
 
 - `filesystem.allowWrite` - Array of paths to allow write access. Empty array = no write access.
+- `filesystem.allowCreate` - Optional list of existing directory names, for example `"allowCreate": ["./output"]`. A command can create files and directories directly there and work inside what it creates. This adds no write permission to existing children, including nested repositories. Use `allowWrite` for a whole repository. A directory cannot be on both lists. Other grants and pre-existing account permissions still apply.
+  - **Windows (`srt-win`)** — session only. The first holder records the immediate children by name and file ID. The last release cleans up new subtrees, removing the sandbox account's entries and transferring sandbox ownership to the caller. The sandbox account is shared, so other sessions can also write its creations until cleanup. `srt-win user status` lists unfinished roots under `persistent_grants.create_pending`. Close their sessions and run `srt-win acl forget --all` to retry. A helper without `allow-create` support is refused.
+  - **Linux** — each bubblewrap command binds the directory writable and mounts its existing direct children read-only. A child created by an earlier command is existing at the next wrap. Direct symbolic links are rejected because a bind follows the link. The number of mounts grows with the immediate entries.
+  - **macOS and Windows MXC** — unsupported. Initialization fails if requested.
 - `filesystem.denyWrite` - Array of paths to deny write access within allowed paths (takes precedence over allowWrite)
 
 A few paths are writable without being listed: the child's stdio and `/tmp/claude`, and as a convenience `~/.npm/_logs` and `~/.claude/debug`. Those two home directories are dropped when a `denyRead` entry covers them (and kept when an `allowRead` entry beneath that deny re-opens them), so list them in `allowWrite` if you want them writable under a home read-deny.
@@ -596,7 +602,7 @@ Examples:
 - `bwrapPath` - Linux only: absolute path to the `bwrap` (bubblewrap) binary, used instead of resolving `bwrap` on `PATH`. A path that is not executable is a dependency error, and no `PATH` lookup is tried after it.
 - `socatPath` - Linux only: absolute path to the `socat` binary, used instead of resolving `socat` on `PATH`, with the same rule for a path that is not executable.
 - `seccomp` - Linux only: `applyPath` points at the `apply-seccomp` binary to use instead of the packaged one, which is still used when nothing exists at that path. `argv0` invokes it as a multicall binary that dispatches on the `ARGV0` environment variable; `applyPath` is then used verbatim (no existence check) and must resolve inside the bubblewrap namespace.
-- `ripgrep` - Linux only: how to invoke ripgrep for the deny-path scan (default: `{ "command": "rg" }`). `args` are passed before srt's own arguments, and `argv0` overrides `argv[0]` for a multicall binary.
+- `ripgrep` - Linux only: how to invoke ripgrep for the deny-path scan (default: `{ "command": "rg" }`). `args` are passed before theora-srt's own arguments, and `argv0` overrides `argv[0]` for a multicall binary.
 - `git.safeDirectories` - Directories git should treat as `safe.directory` inside the sandbox, where the working tree is owned by another user — the repository top level when the command runs from a subdirectory, say. Injected through `GIT_CONFIG_*` environment variables, and it grants no write access of its own.
 - `credentials` - Environment variables (`credentials.envVars`) and files (`credentials.files`) the sandboxed command must not read the real values of. `mode: "deny"` withholds the value; `mode: "mask"` puts a sentinel in its place inside the sandbox and has the proxy substitute the real value back on egress to the hosts that entry's `injectHosts` lists (default: `network.allowedDomains`). Masking requires `network.tlsTerminate`, so the real value only leaves over a verified TLS connection, unless `credentials.allowPlaintextInject` opts out. Files are masked on Linux only; macOS denies a masked file instead.
 - `allowAppleEvents` - Allow sending Apple Events and Launch Services open requests from the macOS sandbox (boolean, default: false). Without this, commands like `open`, `osascript`, and anything that opens URLs or scripts other apps via AppleScript fail with AppleScript error `-600` ("Application isn't running") or LaunchServices errors (`-10822`, `-54`). **Security warning:** enabling this means the sandbox no longer provides code-execution isolation. A sandboxed command can launch other applications via `open` with no user prompt, and anything it launches runs outside the sandbox's filesystem and network restrictions; scripting already-running apps via Apple Events is additionally gated by the user's per-app TCC automation consent. Embedders should only source this option from trusted user-level configuration — never from project-local files in a checked-out repository, which would let an attacker-authored project elevate its own sandbox permissions.
@@ -664,7 +670,7 @@ This denies reading anything under `/Users` (or `/home` on Linux), then re-allow
 **Running Jest:** Use `--no-watchman` flag to avoid sandbox violations:
 
 ```bash
-srt "jest --no-watchman"
+theora-srt "jest --no-watchman"
 ```
 
 Watchman accesses files outside the sandbox boundaries, which will trigger permission errors. Disabling it allows Jest to run with the built-in file watcher instead.
@@ -696,7 +702,7 @@ Watchman accesses files outside the sandbox boundaries, which will trigger permi
   - Fedora: `dnf install ripgrep`
   - Arch: `pacman -S ripgrep`
 
-**Supported bubblewrap versions:** 0.4.0 and later, except that one thing needs 0.5.0 or newer, a change to how bubblewrap prepares the mount point for a file bind: a `denyRead` entry or credential mask naming a path that is not a regular file — a fifo, a socket, a device node — cannot be applied on an older bubblewrap, which creates a file at the destination instead of binding over what is there (that fails on a read-only mount and blocks on a fifo). `checkDependencies()` runs `bwrap --version` (once for each path of `bwrap`: the answer, or that there was none, is kept for the life of the process) and returns a warning naming the version it found when bubblewrap is older than 0.5.0; it is a warning, not a refusal. CI runs the whole suite against the bubblewrap Ubuntu ships and against 0.12.0, and the Linux mount-plan suites against 0.4.1 as well.
+**Supported bubblewrap versions:** Linux requires bubblewrap 0.5.0 or newer for `--clearenv`. The dependency check and command wrapper refuse to start if `bwrap --version` fails, reports an older version or produces an unrecognized result. Each process checks a given executable path once, including unsuccessful checks. Restart the process after replacing the executable at that path. CI runs the full suite with Ubuntu's bubblewrap and with 0.12.0.
 
 **Ubuntu 24.04+ note:** These releases enable `kernel.apparmor_restrict_unprivileged_userns` by default, which allows `unshare(CLONE_NEWUSER)` but strips capabilities from the resulting namespace. Both bubblewrap and the seccomp isolation layer need capability-bearing user namespaces. Disable the restriction with:
 
@@ -712,7 +718,7 @@ Prefer a non-root caller where there is the choice. Under the seccomp isolation 
 
 **The command stays in the namespaces made for it.** Every write deny on Linux is a read-only bind mount, and a bind protects a path only in the mount namespace it was made in. Creating a user namespace takes no capability and gives its creator a full capability set over a private copy of the mount tree, from which the binds can be removed; so a sandboxed command may not create one. The seccomp isolation layer enforces that with a second filter beside the Unix-socket one, which refuses `unshare` and `clone` with the user-namespace or the mount-namespace flag, `setns`, `mount`, `umount2`, `pivot_root` and the newer mount calls (`EPERM`), and `clone3` (`ENOSYS`, which sends libc and the language runtimes to `clone`), and with `user.max_user_namespaces` set to zero in the helper's own user namespace.
 
-What stops working as a result is whatever sandboxes itself with user namespaces: Chromium's and Electron's namespace sandbox, rootless podman and buildah, a nested bubblewrap or `srt`, `unshare -r` in a build script. They fail with `EPERM` (`unshare: unshare failed: Operation not permitted`); a nested bubblewrap blames a kernel setting and suggests a `sysctl`, which does not apply here. A root caller's command also loses `mount`, `umount` and `setns` for purposes of its own (`unshare -m`, `nsenter`, `ip netns exec`), and a direct `clone3` call has no fallback. The cure is `allowNestedUserNamespaces: true`, at the price stated under that option. Known limits:
+What stops working as a result is whatever sandboxes itself with user namespaces: Chromium's and Electron's namespace sandbox, rootless podman and buildah, a nested bubblewrap or `theora-srt`, `unshare -r` in a build script. They fail with `EPERM` (`unshare: unshare failed: Operation not permitted`); a nested bubblewrap blames a kernel setting and suggests a `sysctl`, which does not apply here. A root caller's command also loses `mount`, `umount` and `setns` for purposes of its own (`unshare -m`, `nsenter`, `ip netns exec`), and a direct `clone3` call has no fallback. The cure is `allowNestedUserNamespaces: true`, at the price stated under that option. Known limits:
 
 - With no seccomp helper in the chain (`allowAllUnixSockets`, or no helper for the architecture) bubblewrap is given `--disable-userns` instead, which refuses a new user namespace (`ENOSPC`, `No space left on device`) and nothing else. That needs bubblewrap 0.8.0 or later, not installed setuid, and `enableWeakerNestedSandbox` off; where it cannot be done nothing limits namespaces, and a warning is logged once per process. **So `allowAllUnixSockets` and `enableWeakerNestedSandbox` together leave the limit off,** as `allowNestedUserNamespaces` does: an application that takes its options from several sources should trust whoever may set those two as far as whoever may set that one.
 - A helper built before this release (an embedder's own, through `seccomp.applyPath` or `seccomp.argv0`) imposes no limit, and nothing says so: rebuild it from this release's `vendor/seccomp-src`.
@@ -739,23 +745,23 @@ The package includes pre-generated seccomp BPF filters for x86-64 and arm archit
 
 ## Windows (alpha)
 
-Windows support is **alpha**. The sandboxed process runs under a dedicated `srt-sandbox` local user account, isolated from the calling user by native Windows security primitives — a Windows Filtering Platform (WFP) egress fence keyed on the sandbox account's SID, a write-restricted token, and explicit ACEs that grant or deny the sandbox access to configured filesystem paths.
+Windows support is **alpha**. The sandboxed process runs under a dedicated `theora-sandbox` local user account, isolated from the calling user by native Windows security primitives — a Windows Filtering Platform (WFP) egress fence keyed on the sandbox account's SID, a write-restricted token, and explicit ACEs that grant or deny the sandbox access to configured filesystem paths.
 
 ### Setup
 
 Run once per machine (self-elevates; one UAC prompt):
 
 ```powershell
-npx @anthropic-ai/sandbox-runtime windows-install
+theora-srt windows-install
 ```
 
-This provisions the `srt-sandbox` local user account (with a random password stored DPAPI-encrypted in `HKLM\SOFTWARE\sandbox-runtime` — machine-wide, so fleet installs running as SYSTEM work and one user's rotation updates the copy the others read), the `sandbox-runtime-users` local group, and installs a machine-wide WFP filter set keyed on the `srt-sandbox` SID. It is **idempotent** — re-running it rotates the sandbox account's password and reconciles the filter set.
+This provisions the `theora-sandbox` local user account (with a random password stored DPAPI-encrypted in `HKLM\SOFTWARE\theora-sandbox` — machine-wide, so fleet installs running as SYSTEM work and one user's rotation updates the copy the others read), the `theora-sandbox-users` local group, and installs a machine-wide WFP filter set keyed on the `theora-sandbox` SID. It is **idempotent** — re-running it rotates the sandbox account's password and reconciles the filter set.
 
-After the elevated step, the install makes **your user profile readable to sandboxed commands, except for credential stores**, as the user who ran it and without elevation; on a large profile this takes minutes the first time. It first prints one line saying so, naming the configuration files that can hold feed tokens and how to skip (`--skip-profile-grant`) or undo it (`srt-win profile forget`). See [Reading your user profile](#reading-your-user-profile) for what is readable, what is excluded, and how to restrict or remove it — and read [Shared machines](#shared-machines) before installing on a computer that more than one person uses. The sandbox works without the grant; its commands then read nothing in your profile.
+The elevated step prepares the sandbox account profile for first use. After the elevated step, the install makes **your user profile readable to sandboxed commands, except for credential stores**, as the user who ran it and without elevation; on a large profile this takes minutes the first time. It first prints one line saying so, naming the configuration files that can hold feed tokens and how to skip (`--skip-profile-grant`) or undo it (`srt-win profile forget`). See [Reading your user profile](#reading-your-user-profile) for what is readable, what is excluded, and how to restrict or remove it — and read [Shared machines](#shared-machines) before installing on a computer that more than one person uses. The sandbox works without the grant; its commands then read nothing in your profile.
 
 **No logout is required.** The WFP filters key on the dedicated sandbox account's SID, so your own network, services, and every other principal on the machine are unaffected.
 
-After install, `SandboxManager.initialize()` and the `srt` CLI work as on other platforms. `initialize()` verifies the sandbox account and WFP fence are live, and fails with an actionable error if not.
+After install, `SandboxManager.initialize()` and the `theora-srt` CLI work as on other platforms. `initialize()` verifies the sandbox account and WFP fence are live, and fails with an actionable error if not.
 
 Programmatic install/uninstall are exported as `installWindowsSandbox()` / `uninstallWindowsSandbox()`.
 
@@ -765,32 +771,32 @@ Programmatic install/uninstall are exported as `installWindowsSandbox()` / `unin
 
 ### Security model
 
-The sandboxed command runs **as the `srt-sandbox` account**, not as the calling user. The bundled `srt-win.exe` helper does a two-hop launch: the broker calls `CreateProcessWithLogonW` to start a runner as `srt-sandbox`, and the runner spawns the target under a restricted token inside a job object. The child inherits the sandbox account's isolated profile (`%USERPROFILE%`, `%TEMP%`, `HKCU`) and a fresh environment overlaid with only the broker's `PATH` and the generated proxy variables.
+The sandboxed command runs **as the `theora-sandbox` account**, not as the calling user. The bundled `srt-win.exe` helper does a two-hop launch: the broker calls `CreateProcessWithLogonW` to start a runner as `theora-sandbox`, and the runner spawns the target under a restricted token inside a job object. The child inherits the sandbox account's isolated profile (`%USERPROFILE%`, `%TEMP%`, `HKCU`) and a fresh environment overlaid with only the broker's `PATH` and the generated proxy variables.
 
-Running under a distinct user SID structurally closes the surrogate-spawn class of escape (Task Scheduler, `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` onto a broker-owned process, BITS, out-of-process COM with `RunAs="Interactive User"`): any process the child manages to spawn out-of-band still carries the `srt-sandbox` SID, so the connections it makes itself remain subject to the WFP egress fence and it has no rights on the calling user's files. Traffic a system service carries for such a process is a separate matter (see [Known limitations](#known-limitations)).
+Running under a distinct user SID structurally closes the surrogate-spawn class of escape (Task Scheduler, `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` onto a broker-owned process, BITS, out-of-process COM with `RunAs="Interactive User"`): any process the child manages to spawn out-of-band still carries the `theora-sandbox` SID, so the connections it makes itself remain subject to the WFP egress fence and it has no rights on the calling user's files. Traffic a system service carries for such a process is a separate matter (see [Known limitations](#known-limitations)).
 
 **Network isolation** is a set of two WFP filters, optionally three, at each of `FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6`, installed machine-wide:
 
-- a PERMIT for loopback destinations inside the configured proxy port range (default `60080–60089`);
+- a PERMIT for loopback destinations inside the installed proxy port range (preferably `48896–49151`);
 - optionally, a second PERMIT for loopback destinations on every port but one — absent unless installed with `--allow-loopback` (see [Local servers on Windows](#local-servers-on-windows));
-- a BLOCK for any connect whose token is the `srt-sandbox` account — including an AppContainer process started under that account;
+- a BLOCK for any connect whose token is the `theora-sandbox` account — including an AppContainer process started under that account;
 
-The BLOCK is keyed on the sandbox account alone, so no other process on the machine is restricted. The filtering engine attributes a connect to the token that was in effect when its socket was created; a sandboxed thread that puts another token on itself before creating a socket is therefore not recognised as `srt-sandbox`. Traffic that a system service carries on the process's behalf is not matched by these filters either (see [Known limitations](#known-limitations)).
+The BLOCK is keyed on the sandbox account alone, so no other process on the machine is restricted. The filtering engine attributes a connect to the token that was in effect when its socket was created; a sandboxed thread that puts another token on itself before creating a socket is therefore not recognised as `theora-sandbox`. Traffic that a system service carries on the process's behalf is not matched by these filters either (see [Known limitations](#known-limitations)).
 
 A connection the sandboxed process makes itself reaches the internet only via the JS HTTP/SOCKS5 proxies listening in that range; a process that strips its proxy environment and connects directly is blocked at the kernel. `initialize()` proves this each session by running connects as the sandbox account — with its own token and under copies of its token with the integrity level lowered, each of the latter on a socket created before the token is assumed and on one created after — and refuses to start if any of them gets out. The connects are made under the token a sandboxed command gets; where that token does not let a lowered copy be assumed, the attempt is reported as not made (the `lowered-integrity-unprobed` residual), not as a failure. The same probe connects while impersonating the anonymous token and under a deny-only copy of its token; those are not fenced, and are reported, not refused (see [Known limitations](#known-limitations)). With loopback open, the connects that must be blocked go to the one loopback port that stays blocked (see [Local servers on Windows](#local-servers-on-windows)), and one more connect, to a loopback listener the library binds for the probe, must succeed.
 
 The fence blocks the identities it can name and lets everything else through, which leaves two gaps for tokens a sandboxed process can put on a thread, beside the traffic that system services carry (see [Known limitations](#known-limitations)).
 
-**Filesystem isolation** is enforced by NTFS discretionary ACLs. The `srt-sandbox` account has no inherent rights on the calling user's files, so at `initialize()` the sandbox writes **additive, inheriting explicit ACEs** — for the sandbox account, and for `allowWrite` roots for the sandbox group and an identifier of the root's own ([below](#the-child-token-and-kept-write-grants)) — and never rewrites or replaces a path's existing security descriptor:
+**Filesystem isolation** is enforced by NTFS discretionary ACLs. The `theora-sandbox` account has no inherent rights on the calling user's files, so at `initialize()` the sandbox writes **additive, inheriting explicit ACEs** — for the sandbox account, and for `allowWrite` roots for the sandbox group and an identifier of the root's own ([below](#the-child-token-and-kept-write-grants)) — and never rewrites or replaces a path's existing security descriptor:
 
 - `filesystem.allowWrite` → an inheriting `MODIFY` ALLOW ACE (`READ|WRITE|EXECUTE|DELETE`, with `FILE_DELETE_CHILD` withheld). The sandboxed process can create, modify, and delete files inside the working tree; withholding `FILE_DELETE_CHILD` from the grant is defense-in-depth for the deny stamps below, not a guard on the tree root.
 - `filesystem.allowRead` → an inheriting `READ|EXECUTE` ALLOW ACE
-- `filesystem.denyRead` / `filesystem.denyWrite` → an inheriting DENY ACE on the target, plus an inheriting `FILE_DELETE_CHILD` DENY on its parent — together with the withheld `FILE_DELETE_CHILD` on the working-tree grant, this stops the sandboxed process from renaming or deleting a denied path via its parent directory
+- `filesystem.denyRead` / `filesystem.denyWrite` → an inheriting DENY ACE on the target, plus a `FILE_DELETE_CHILD` DENY on its parent (non-inheriting for session write denies) — together with the withheld `FILE_DELETE_CHILD` on the working-tree grant, this stops the sandboxed process from renaming or deleting a denied path via its parent directory
 - `credentials.files` → the DENY of `denyRead`, for `mode: "deny"` and `mode: "mask"` alike: an ACL cannot redirect a read, so a masked file is unreadable inside the sandbox, as on macOS
 
 The lists rank as on the other platforms. The ACEs set on an object come before the ones it inherits, so an `allowRead` beneath a `denyRead` directory is readable. An `allowWrite` at or beneath a `denyWrite` path grants `READ|EXECUTE` only, and an `allowRead` or `allowWrite` at or beneath a `credentials.files` entry grants nothing. "Beneath" is decided on the paths as they resolve on disk: links, junctions, 8.3 names and letter case make no difference (a UNC path is compared as spelled, whatever its case). A deny that one command brings in its `customConfig` ranks the same way against the session's grants.
 
-`reset()` removes the ACEs this session added, except the write grants on `allowWrite` roots and the denies beneath them, which are kept for the next session ([below](#the-child-token-and-kept-write-grants)). What is removed is refcounted across this user's concurrent hosts via the per-user session DB; a crash-recovery pass on the next `initialize()` cleans up after an unclean exit. Directory targets are supported (the ACEs inherit to the whole subtree). Glob patterns are expanded to concrete paths at `initialize()` time — a matching path that appears later is not covered. A pattern is walked from the literal directory it starts with, a drive root or the root of a share included (`C:\Users*\.ssh\*`, `\\server\share\*.pem`); a `**` right below such a root lists the whole volume. In an entry without `*` or `?`, `[` and `]` are characters of the name. In a pattern they are read as a character class, as on the other platforms, and the pattern is also expanded beneath a folder that has them in its name.
+`reset()` removes the ACEs this session added, except the write grants on `allowWrite` roots and the read denies beneath them, which are kept for the next session ([below](#the-child-token-and-kept-write-grants)). What is removed is refcounted across this user's concurrent hosts via the per-user session DB; a crash-recovery pass on the next `initialize()` cleans up after an unclean exit. Directory targets are supported (the ACEs inherit to the whole subtree). Glob patterns are expanded to concrete paths at `initialize()` time — a matching path that appears later is not covered. A pattern is walked from the literal directory it starts with, a drive root or the root of a share included (`C:\Users*\.ssh\*`, `\\server\share\*.pem`); a `**` right below such a root lists the whole volume. In an entry without `*` or `?`, `[` and `]` are characters of the name. In a pattern they are read as a character class, as on the other platforms, and the pattern is also expanded beneath a folder that has them in its name.
 
 ### The child token and kept write grants
 
@@ -812,7 +818,10 @@ There is no workaround for these inside the sandbox: run such a tool outside it.
 
 - A session can write only the roots in its own `allowWrite`. Each kept root is tied to an identifier of its own, which only a session given that root carries in its token, so a session in one project cannot write another project's kept root.
 - **Reads are not separated this way: any sandboxed session can read a kept root**, whether or not the root is in its lists, until the grant is removed. That includes sandboxed sessions started by other users of the same computer: the sandbox account and group are one per machine. They can read a kept root; they cannot write it.
-- `denyRead` / `denyWrite` entries beneath a kept root are kept with it, and are added to but not removed by later sessions.
+- `denyRead` entries beneath a kept root stay with it. A `denyWrite` entry applies to the requesting holder's write-restricted token. Use `exec --held-by <PID>` for that holder. Its deny is removed on release or recovery. Existing group write denies from an earlier version are retired at a grant after old sessions close.
+- A missing `denyWrite` target fails the request without creating a file. Windows directory permissions cannot reserve a single absent name. Prepare the protected object before starting the session if needed.
+- For read and write grants the helper requests traverse and read-attributes on ancestors when needed, without granting enumeration or inheriting access to siblings. A host that cannot edit a parent's permissions cannot add these rights.
+- Replacing a regular read-only file outside sandbox write roots permits a new grant. Existing holders retain their grants on the previous object until release. Redirected paths, hard links and replacements inside write roots are refused.
 - Sandboxed programs cannot change the permissions of files they create under a kept root.
 - The kept grants are removed by `windows-uninstall`, and by `srt-win acl forget <root>` or `srt-win acl forget --all`. `srt-win user status` lists them. For a kept root that can no longer be located (one on a removed drive, say), `srt-win acl forget --all --force` drops its record and reports it.
 
@@ -925,7 +934,7 @@ There are two kinds.
 - **Registry hives:** `NTUSER.DAT*`, `ntuser.ini`, `ntuser.pol`, `%LOCALAPPDATA%\Microsoft\Windows\UsrClass.dat*`
 - **Browsers, mail and password managers:** the `User Data` directories of Chrome, Edge and Brave in every channel, Chromium, Vivaldi and Yandex Browser; Opera's directories; the profile directories of Firefox, SeaMonkey and Thunderbird; `EBWebView` directories under `%LOCALAPPDATA%\<app>` and `%LOCALAPPDATA%\Microsoft\<app>`; 1Password, Bitwarden, KeePass, KeePassXC
 - **Windows' own stores,** under both `%APPDATA%\Microsoft` and `%LOCALAPPDATA%\Microsoft`: `Credentials`, `Protect`, `Vault`, `Crypto`, `SystemCertificates`; and `%LOCALAPPDATA%\Microsoft\IdentityCache`, `TokenBroker`, `OneAuth`, `Windows\INetCookies`, `Windows\INetCache`, `Windows\WebCache`
-- **`%LOCALAPPDATA%\Packages`** (packaged applications' data) and this library's own state directory, `%LOCALAPPDATA%\sandbox-runtime` (its CA key is not in the profile: it is in `%ProgramData%\sandbox-runtime`)
+- **`%LOCALAPPDATA%\Packages`** (packaged applications' data) and the upstream state directory, `%LOCALAPPDATA%\sandbox-runtime`, and this library's own state directory, `%LOCALAPPDATA%\theora-sandbox` (its CA key is not in the profile: it is in `%ProgramData%\theora-sandbox`)
 - every other **file directly in the profile directory** except `.npmrc` and `.gitconfig`, and every **directory the list above does not name** (not denied, just not granted — see [What is readable](#what-is-readable))
 
 **Left ungranted, but not closed:** `%LOCALAPPDATA%\Temp`. Every program you run drops files in the temporary directory, so nothing in it is readable through the grant — a file directly in it is as unreadable as before. But it is not a secret as a whole, and it is where sessions (and this library, for its trust bundle) stage directories of their own: it is not denied, and a session may grant a directory inside it with `filesystem.allowRead` or `allowWrite` as usual. Only a grant of the temporary directory itself, or of a directory above it, is refused, because that would cover everything in it. (The browser caches under `Microsoft\Windows` are protected, not merely ungranted: they hold cookie and history databases and pages fetched with your sign-ins, and nothing stages a session directory in them.)
@@ -993,7 +1002,9 @@ The MXC backend does not support `network.tlsTerminate`: `initialize()` refuses 
 The cross-platform `filesystem` and `network` blocks apply as described above. Windows-only settings live under `windows`:
 
 - `windows.backend` — `'mxc'` or `'srt-win'`. Defaults to `'srt-win'`. `initialize()` throws a `WindowsSandboxError` with code `backend_unsupported` when `'mxc'` cannot run the configuration on this host. Nothing falls back from one backend to the other, so the caller decides what to try next.
-- `windows.proxyPortRange` — `[low, high]` inclusive port range the JS proxies bind inside. **Must match** the range passed to `windows-install --proxy-port-range` (default `[60080, 60089]`) — the WFP loopback PERMIT only covers that range.
+- `windows.proxyPortRange` — inclusive `[low, high]` for the JS proxies. Omit it to use the installed WFP permit or specify a subset. The probe always avoids the entire permit. Every listener in the permit is reachable by the sandbox, so keep the installed range as narrow as your concurrency requires.
+  - `windows-install` prefers `48896–49151`, the 256 ports immediately below the usual Windows dynamic TCP range. It reads the machine's IPv4 TCP settings and picks another contiguous block if dynamic or excluded ports overlap. Use `--proxy-port-range LOW-HIGH` to set the permit explicitly. Occupied or excluded ports are skipped at bind time.
+  - Installation and session startup reject overlaps with the current dynamic TCP range. When upgrading an older install or after a conflicting system change, remove conflicting overrides and run `windows-install --force` with your other installation options. An ordinary session uses the recorded permit and never moves the filters.
 - `windows.sublayerGuid` — WFP sublayer GUID under which the filters were installed. Omit to use the compile-time default; set only when enterprise tooling installed the filters under a custom sublayer.
 - `windows.srtWin.path` — path to the `srt-win` binary. Omit to resolve the packaged `vendor/srt-win/<arch>/srt-win.exe`. Set when embedding `srt-win`'s CLI into a multicall binary; spawns then pass `--srt-win` as `argv[1]` so the embedder's dispatcher can route to `srt_win::run_from_args`.
 
@@ -1025,7 +1036,7 @@ Known limitations:
   - `network.allowLocalBinding: true`, at the session level or per command: nothing outside the container can connect in.
 - **Loopback with a proxy is closed by measurement, not by promise.** MXC 1.0 refuses a host proxy unless `ingress.default` is `allow`, and one without an app identity also needs host loopback allowed. On Windows 11 25H2 (build 26200.9711) that request still admitted no inbound connection, from loopback or the LAN, and blocked outbound connections to loopback ports other than the proxy's. MXC documents no guarantee of either.
 - **`%TEMP%`, `%TMP%` and `%LOCALAPPDATA%` are per-command scratch.** MXC points them at a folder of its own for each command and deletes it when the command ends, so a file written there is not seen by the next command or on the host. Caches kept under `LOCALAPPDATA` (npm, pip and similar) do not persist between commands. The host's own temp folder is still writable by its full path.
-- **The child's environment is sealed**: it gets a fixed set of Windows variables, the proxy settings and srt's own, never the user's profile environment.
+- **The child's environment is sealed**: it gets a fixed set of Windows variables, the proxy settings and theora-srt's own, never the user's profile environment.
 - **Host file I/O can stall** for several seconds while several sandboxed commands run at once.
 - **Bun** needs a build whose `fs` streams accept `windowsHandle`; Node 24 works.
 
@@ -1034,7 +1045,7 @@ Known limitations:
 By default a sandboxed command cannot connect to anything on `localhost` except the sandbox's own proxies: not a development server, not a database, not a server another sandboxed command started. `network.allowLocalBinding` — the same setting that opens local ports on macOS — opens loopback on Windows. It is off by default, and it is a property of the install:
 
 ```powershell
-npx @anthropic-ai/sandbox-runtime windows-install --allow-loopback
+theora-srt windows-install --allow-loopback
 ```
 
 ```json
@@ -1055,10 +1066,10 @@ npx @anthropic-ai/sandbox-runtime windows-install --allow-loopback
 
 - **Machines shared by several Windows users.** The sandbox account and group are one per machine, and a kept write grant names that group; `srt-win`'s refusal to run a command without the write-restricted token while kept grants exist is per Windows user. The library always uses that token, but another Windows user who runs `srt-win exec` directly without `--write-restricted-token`, or who runs an older release that does not use the token, can write into your kept project folders. `srt-win acl forget --all` removes the kept grants of the user who runs it.
 - **Schannel-based clients do not work inside the sandbox** — see [The child token and kept write grants](#the-child-token-and-kept-write-grants) for the list.
-- **Per-user tool installs are not reachable without the profile read grant** (see [Reading your user profile](#reading-your-user-profile)). Then the sandboxed process runs as `srt-sandbox`, not as you, so tools installed under your profile (nvm/fnm-managed Node, per-user `winget`/Scoop packages, `pip install --user`, `%LOCALAPPDATA%\Programs\…`) resolve on the inherited `PATH` but cannot be opened by the sandbox account. Prefer machine-wide installs (`Program Files`, `choco`/`winget --scope machine`), or add the specific profile paths to `filesystem.allowRead`.
+- **Per-user tool installs are not reachable without the profile read grant** (see [Reading your user profile](#reading-your-user-profile)). Then the sandboxed process runs as `theora-sandbox`, not as you, so tools installed under your profile (nvm/fnm-managed Node, per-user `winget`/Scoop packages, `pip install --user`, `%LOCALAPPDATA%\Programs\…`) resolve on the inherited `PATH` but cannot be opened by the sandbox account. Prefer machine-wide installs (`Program Files`, `choco`/`winget --scope machine`), or add the specific profile paths to `filesystem.allowRead`.
 - **Per-exec `filesystem.allowRead` / `filesystem.allowWrite` overrides are not supported.** Session-level `allowRead`/`allowWrite` (in the config passed to `initialize()`) work as described above; passing them per-command in `wrapWithSandbox`'s `customConfig` throws — grants are applied session-wide via `srt-win acl grant` at `initialize()`, and `srt-win exec` only exposes per-exec denies.
 - **`proxyAuthToken` is visible in the runner's command line.** The proxy environment (including `http_proxy=http://srt:<token>@127.0.0.1:…`) is passed to the two-hop runner as `--env` arguments on `srt-win exec`'s argv, so the token is readable by any local principal that can open the runner process for `PROCESS_QUERY_LIMITED_INFORMATION`. The token exists so the sandboxed process can authenticate to the loopback proxy, so it is not a secret from the sandbox itself; on a single-user development machine this is generally acceptable, but on a shared host treat the proxy allowlist as reachable by other same-session principals.
-- **Traffic carried by system services is not matched by the fence.** The WFP filters match connects made by processes running as `srt-sandbox`. File access over SMB (a `\\server\share` path, `net use`) is connected by the kernel's redirector rather than by the sandboxed process, and the logon-right denials on the sandbox account govern logons to this machine only. A sandboxed command has been observed to read and write a share on this machine's own SMB server, by loopback and by the machine's network address, with its own identity and with explicit credentials; whether a separate server accepts it is that server's decision. `wsl.exe` and the WSL service also answer a sandboxed process; nothing here establishes whether it can start a distribution, whose traffic would not leave as the sandbox account. Do not rely on `network.allowedDomains` / `deniedDomains` to cover SMB shares or WSL.
+- **Traffic carried by system services is not matched by the fence.** The WFP filters match connects made by processes running as `theora-sandbox`. File access over SMB (a `\\server\share` path, `net use`) is connected by the kernel's redirector rather than by the sandboxed process, and the logon-right denials on the sandbox account govern logons to this machine only. A sandboxed command has been observed to read and write a share on this machine's own SMB server, by loopback and by the machine's network address, with its own identity and with explicit credentials; whether a separate server accepts it is that server's decision. `wsl.exe` and the WSL service also answer a sandboxed process; nothing here establishes whether it can start a distribution, whose traffic would not leave as the sandbox account. Do not rely on `network.allowedDomains` / `deniedDomains` to cover SMB shares or WSL.
 - **A sandboxed process that puts the anonymous token on a thread before creating a socket is not fenced.** The filtering engine attributes a connect to the token that was in effect when its socket was created, and the anonymous token (`ANONYMOUS LOGON`) is not the sandbox account. A sandboxed thread that impersonates it and then creates its socket can connect directly, without the proxies: to other machines and the internet, and to any listener on `127.0.0.0/8` or `::1`, not only the proxy port range — including local services that trust loopback callers. The only filter that could refuse this is one keyed on the anonymous token itself, which would apply to every process on the machine that uses that token, sandboxed or not; the filter set does not include one. Treat the network filter as stopping commands that connect directly, not code written to defeat it. `initialize()` probes the loopback destination each session and, where the connect goes through, reports it as the `anonymous-loopback` residual on the result of `verifyWindowsWfpEgress()` and as a warning in the debug log — it does not fail the session. The off-machine probe (`anonymous-egress`) cannot change the result and can take seconds, so it runs only when asked for: `verifyWindowsWfpEgress({ anonymousEgress: true })`, or `srt-win wfp verify --anonymous-egress`.
 - **A token derived from the sandboxed process's own token is not fenced either.** The sandbox-account BLOCK matches a token that is granted the match right through an allow entry for the account's SID. A sandboxed process can derive a copy of its own token that no such entry matches (`CreateRestrictedToken`): one whose user SID is deny-only — an allow entry never matches a deny-only SID — or one whose restricting-SID list no longer contains the account's SID, so the second pass a restricted token needs is not satisfied. If it impersonates that copy and connects on a socket created under it, the BLOCK does not match and the connect is not fenced at all — off-machine and loopback destinations alike. This holds under the write-restricted token every sandboxed command runs with. No change to the filter descriptors closes it; it needs the policy inverted (block by default, permit what is named), which would apply to every account on the machine. `initialize()` probes the deny-only variant each session and, where the connect goes through, reports it as the `deny-only-user-sid` residual on the result of `verifyWindowsWfpEgress()` and as a warning in the debug log — it does not fail the session.
 - **DNS resolution via the system resolver is not fenced.** `getaddrinfo()` is serviced by the `Dnscache` service running as `NETWORK SERVICE`, so name resolution succeeds even though the subsequent `connect()` from the sandboxed process is blocked. Tools that do their own UDP/53 (`nslookup`, `dig`) are fenced. This mirrors the macOS behaviour.
@@ -1066,10 +1077,10 @@ npx @anthropic-ai/sandbox-runtime windows-install --allow-loopback
 ### Uninstall
 
 ```powershell
-npx @anthropic-ai/sandbox-runtime windows-uninstall
+theora-srt windows-uninstall
 ```
 
-Removes the WFP filter set, the `srt-sandbox` account and its profile, the `sandbox-runtime-users` group, the write grants kept on `allowWrite` roots by sessions of the user running it, that user's profile read grant, and removes the `HKLM\SOFTWARE\sandbox-runtime` key (credential, marker, CA record) — one UAC prompt. It refuses up front, with `kept_grants_in_use`, while a sandbox session or command of yours is running. That is checked once, before the prompt: a session started between the check and the elevated step is not kept out, loses its account under it, and is named when the uninstall finishes. Nothing is removed before the prompt is accepted: declining it leaves the sandbox and every grant as they were. The elevated step removes the install; the grants are then taken off by the process that asked, as the user who asked, whenever the account is gone. If one cannot be, the uninstall says which, exits non-zero, and `srt-win acl forget --all` / `srt-win profile forget` finish it later — also after a reinstall, which gives the group a new identifier: the old one is remembered with the grants. A grant on a disk that is not attached is listed rather than reported as removed. `%ProgramData%\sandbox-runtime` (the CA key material) is left in place; delete it (and `%LOCALAPPDATA%\sandbox-runtime` per user) manually for a full sweep.
+Removes the WFP filter set, the `theora-sandbox` account and its profile, the `theora-sandbox-users` group, the write grants kept on `allowWrite` roots by sessions of the user running it, that user's profile read grant, and removes the `HKLM\SOFTWARE\theora-sandbox` key (credential, marker, CA record) — one UAC prompt. It refuses up front, with `kept_grants_in_use`, while a sandbox session or command of yours is running. That is checked once, before the prompt: a session started between the check and the elevated step is not kept out, loses its account under it, and is named when the uninstall finishes. Nothing is removed before the prompt is accepted: declining it leaves the sandbox and every grant as they were. The elevated step removes the install; the grants are then taken off by the process that asked, as the user who asked, whenever the account is gone. If one cannot be, the uninstall says which, exits non-zero, and `srt-win acl forget --all` / `srt-win profile forget` finish it later — also after a reinstall, which gives the group a new identifier: the old one is remembered with the grants. A grant on a disk that is not attached is listed rather than reported as removed. `%ProgramData%\theora-sandbox` (the CA key material) is left in place; delete it (and `%LOCALAPPDATA%\theora-sandbox` per user) manually for a full sweep.
 
 ## Development
 
@@ -1113,13 +1124,15 @@ The sandbox runs HTTP and SOCKS5 proxy servers on the host machine that filter a
 
 - **macOS**: The Seatbelt profile allows communication only to specific localhost ports where the proxies listen. All other network access is blocked.
 
-- **Windows**: WFP `ALE_AUTH_CONNECT` filters block outbound connects made by a process running as the `srt-sandbox` account except loopback to the configured proxy port range (a sandboxed process that puts the anonymous token, or another token derived from its own, on a thread before creating a socket is not fenced, and neither is traffic a system service carries for it — see the Windows [Known limitations](#known-limitations)). The proxies bind inside that range. Environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, …) point tools at the proxies, but the WFP filter is the boundary — a process that ignores or unsets them is still fenced. Each proxy variable is in the sandboxed command's environment under one name only (two spellings of one name break every process start made through .NET): `http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy`, `no_proxy` and `grpc_proxy` in lower case and `RSYNC_PROXY` in upper case, the spellings the case-sensitive Cygwin/MSYS2 tools read. Native Windows programs look names up ignoring case and find them under either spelling. A case-sensitive reader of the upper-case name does not: in Git Bash `$HTTPS_PROXY` expands to nothing (`$https_proxy` has the value), and code that reads the upper-case key from a copy of the environment (`{...process.env}.HTTPS_PROXY` in Node) gets `undefined`. Any other `*_PROXY` variable keeps the one spelling it arrives with.
+- **Windows**: WFP `ALE_AUTH_CONNECT` filters block outbound connects made by a process running as the `theora-sandbox` account except loopback to the configured proxy port range (a sandboxed process that puts the anonymous token, or another token derived from its own, on a thread before creating a socket is not fenced, and neither is traffic a system service carries for it — see the Windows [Known limitations](#known-limitations)). The proxies bind inside that range. Environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, …) point tools at the proxies, but the WFP filter is the boundary — a process that ignores or unsets them is still fenced. Each proxy variable is in the sandboxed command's environment under one name only (two spellings of one name break every process start made through .NET): `http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy`, `no_proxy` and `grpc_proxy` in lower case and `RSYNC_PROXY` in upper case, the spellings the case-sensitive Cygwin/MSYS2 tools read. Native Windows programs look names up ignoring case and find them under either spelling. A case-sensitive reader of the upper-case name does not: in Git Bash `$HTTPS_PROXY` expands to nothing (`$https_proxy` has the value), and code that reads the upper-case key from a copy of the environment (`{...process.env}.HTTPS_PROXY` in Node) gets `undefined`. Any other `*_PROXY` variable keeps the one spelling it arrives with.
 
-**git over SSH (macOS/Linux):** `ssh` reads no proxy variable, so srt sets `GIT_SSH_COMMAND` to an `ssh` whose `ProxyCommand` opens an HTTP CONNECT through the proxy and presents its token: `socat` on Linux, and on macOS a `/bin/sh` script around `/usr/bin/nc`, carried in `SRT_SSH_PROXY_COMMAND`, which keeps the token out of the arguments of `ssh` and of what it starts. (On macOS, a `socksProxyPort` or `httpProxyPort` of your own keeps `nc -X 5` to the SOCKS port.) The destination is held to `allowedDomains` / `deniedDomains` like any other: `github.com` admits port 22, `github.com:443` does not. On macOS a refusal is one line on stderr before ssh's own, with the proxy's reason: `sandbox proxy: github.com:22: 403 host is not on the allow list`. On Linux it is up to `socat`: 1.8.1 prints the reason, 1.8.0 nothing. What ssh needs to authenticate is a separate matter: its agent's socket has to be in `allowUnixSockets`, and its keys readable. An `ssh` that git does not start is not covered.
+**git over SSH (macOS/Linux):** `ssh` reads no proxy variable, so theora-srt sets `GIT_SSH_COMMAND` to an `ssh` whose `ProxyCommand` opens an HTTP CONNECT through the proxy and presents its token: `socat` on Linux, and on macOS a `/bin/sh` script around `/usr/bin/nc`, carried in `SRT_SSH_PROXY_COMMAND`, which keeps the token out of the arguments of `ssh` and of what it starts. (On macOS, a `socksProxyPort` or `httpProxyPort` of your own keeps `nc -X 5` to the SOCKS port.) The destination is held to `allowedDomains` / `deniedDomains` like any other: `github.com` admits port 22, `github.com:443` does not. On macOS a refusal is one line on stderr before ssh's own, with the proxy's reason: `sandbox proxy: github.com:22: 403 host is not on the allow list`. On Linux it is up to `socat`: 1.8.1 prints the reason, 1.8.0 nothing. What ssh needs to authenticate is a separate matter: its agent's socket has to be in `allowUnixSockets`, and its keys readable. An `ssh` that git does not start is not covered.
 
-**Node.js (Windows):** Node's built-in `fetch`, `http` and `https` clients read `HTTP_PROXY`/`HTTPS_PROXY` only when asked to, so on Windows srt sets `NODE_USE_ENV_PROXY=1` alongside them (read by Node 22.21+ and 24.5+; on older releases those clients still connect directly and are refused). The two do not use the proxy the same way: `http.get` to an `http://` URL sends the request to the proxy, while `fetch` opens a CONNECT tunnel even for an `http://` URL, so for `fetch` the proxy sees and filters the host and port and nothing of the request inside the tunnel. With the variable set, Node's default agent proxies every request, so a library that already does its own proxying through that agent (it is handed the proxy's address and sends its requests there) has those requests proxied a second time and fails. To opt out, clear the variable in the command (in `cmd`, `set "NODE_USE_ENV_PROXY=" & set "node_use_env_proxy=" & node app.js`: a `*_PROXY` name is in the environment in both cases, and `set` removes one entry at a time), or give it a value of your own in the environment variables you pass for the sandboxed command: a caller's value replaces the generated one. On macOS and Linux srt does not set it.
+**Linux child environment.** The command receives only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM` and `TZ` from the host by default. Use `"linux": {"allowEnv": ["MY_TOOL_PATH"]}` to pass more names from the host at wrap time. Credentials marked for denial or masking still take precedence. When masking explicitly warns that it left a named variable unprotected, the child inherits its value from the launching environment. Use `onExtractNoMatch: "deny"` or `"error"` to avoid this for a non-matching extraction pattern. With filesystem enforcement disabled, the launcher also preserves `TMPDIR` if set. Allowed values can appear in the generated command, so keep secrets out of this list. The runtime adds its own proxy settings.
 
-**JVM tools (macOS/Linux):** the JVM ignores `HTTPS_PROXY`/`NO_PROXY` and has no environment variable for proxy credentials — proxy selection comes from the `https.proxyHost` system properties and the credential can only be supplied through `java.net.Authenticator`. So JVM-based tools (Bazel's gRPC remote cache, Gradle, Maven, …) would otherwise dial the target directly and fail, or reach the proxy without its token and get a 407. To close that gap srt injects a small `-javaagent` via `JAVA_TOOL_OPTIONS` (the env var carries only the jar path, the credential stays in `HTTPS_PROXY`). At JVM start the agent sets `http[s].proxyHost`/`Port` and `http.nonProxyHosts` from the proxy env vars, re-enables Basic auth for CONNECT tunnels, and installs an Authenticator for the proxy endpoint. Explicit `-D` proxy properties on the JVM command line still win, and any inherited `JAVA_TOOL_OPTIONS` is preserved (unless it is a denied credential env var). Every JVM prints a `Picked up JAVA_TOOL_OPTIONS: …` line to stderr as a result; a jlink'd runtime built without the `java.instrument` module cannot load agents and will refuse to start under the sandbox — unset `JAVA_TOOL_OPTIONS` in the command for such a tool. The jar ships in the npm package as `vendor/java-proxy-agent/srt-proxy-agent.jar` (source: `vendor/java-proxy-agent-src/`; built by the release workflow, or locally with `npm run build:java-agent` — needs a JDK ≥ 17). If it is not found, `JAVA_TOOL_OPTIONS` is left alone and JVMs behave as before; bundlers can point at their own copy with `javaAgentJarPath`.
+**Node.js (Windows and Linux):** Node's built-in `fetch`, `http` and `https` clients read `HTTP_PROXY`/`HTTPS_PROXY` only when asked to, so on Windows and Linux theora-srt sets `NODE_USE_ENV_PROXY=1` alongside them (read by Node 22.21+ and 24.5+; on older releases those clients still connect directly and are refused). The two do not use the proxy the same way: `http.get` to an `http://` URL sends the request to the proxy, while `fetch` opens a CONNECT tunnel even for an `http://` URL, so for `fetch` the proxy sees and filters the host and port and nothing of the request inside the tunnel. With the variable set, Node's default agent proxies every request, so a library that already does its own proxying through that agent (it is handed the proxy's address and sends its requests there) has those requests proxied a second time and fails. To opt out, clear the variable in the command (in `cmd`, `set "NODE_USE_ENV_PROXY=" & set "node_use_env_proxy=" & node app.js`: a `*_PROXY` name is in the environment in both cases, and `set` removes one entry at a time), or give it a value of your own in the environment variables you pass for the sandboxed command: a caller's value replaces the generated one. On macOS theora-srt does not set it.
+
+**JVM tools (macOS/Linux):** the JVM ignores `HTTPS_PROXY`/`NO_PROXY` and has no environment variable for proxy credentials — proxy selection comes from the `https.proxyHost` system properties and the credential can only be supplied through `java.net.Authenticator`. So JVM-based tools (Bazel's gRPC remote cache, Gradle, Maven, …) would otherwise dial the target directly and fail, or reach the proxy without its token and get a 407. To close that gap theora-srt injects a small `-javaagent` via `JAVA_TOOL_OPTIONS` (the env var carries only the jar path, the credential stays in `HTTPS_PROXY`). At JVM start the agent sets `http[s].proxyHost`/`Port` and `http.nonProxyHosts` from the proxy env vars, re-enables Basic auth for CONNECT tunnels, and installs an Authenticator for the proxy endpoint. Explicit `-D` proxy properties on the JVM command line still win, and any inherited `JAVA_TOOL_OPTIONS` is preserved (unless it is a denied credential env var). Every JVM prints a `Picked up JAVA_TOOL_OPTIONS: …` line to stderr as a result; a jlink'd runtime built without the `java.instrument` module cannot load agents and will refuse to start under the sandbox — unset `JAVA_TOOL_OPTIONS` in the command for such a tool. The jar ships in the npm package as `vendor/java-proxy-agent/srt-proxy-agent.jar` (source: `vendor/java-proxy-agent-src/`; built by the release workflow, or locally with `npm run build:java-agent` — needs a JDK ≥ 17). If it is not found, `JAVA_TOOL_OPTIONS` is left alone and JVMs behave as before; bundlers can point at their own copy with `javaAgentJarPath`.
 
 ### TLS Termination
 
@@ -1153,7 +1166,7 @@ Filesystem restrictions are enforced at the OS level:
 
 - **macOS**: Uses `sandbox-exec` with dynamically generated Seatbelt profiles that specify allowed read/write paths
 - **Linux**: Uses `bubblewrap` with bind mounts, marking directories as read-only or read-write based on configuration
-- **Windows**: Writes additive `(OI)(CI)` explicit ACEs for the `srt-sandbox` SID onto the configured paths (ALLOW on `allowRead`/`allowWrite`, DENY on `denyRead`/`denyWrite`), then removes them at `reset()`
+- **Windows**: Writes additive `(OI)(CI)` explicit ACEs for the `theora-sandbox` SID onto the configured paths (ALLOW on `allowRead`/`allowWrite`, DENY on `denyRead`/`denyWrite`), then removes them at `reset()`
 
 **Default filesystem permissions:**
 
@@ -1212,10 +1225,10 @@ Certain sensitive files and directories are **always blocked from writes**, even
 These paths are blocked automatically - you don't need to add them to `denyWrite`. For example, even with `allowWrite: ["."]`, writing to `.bashrc` or `.git/hooks/pre-commit` will fail:
 
 ```bash
-$ srt 'echo "malicious" >> .bashrc'
+$ theora-srt 'echo "malicious" >> .bashrc'
 /bin/bash: .bashrc: Operation not permitted
 
-$ srt 'echo "bad" > .git/hooks/pre-commit'
+$ theora-srt 'echo "bad" > .git/hooks/pre-commit'
 /bin/bash: .git/hooks/pre-commit: Operation not permitted
 ```
 
@@ -1290,13 +1303,13 @@ log stream --predicate 'process == "sandbox-exec"' --style syslog
 
 ```bash
 # Trace all denied operations
-strace -f srt <your-command> 2>&1 | grep EPERM
+strace -f theora-srt <your-command> 2>&1 | grep EPERM
 
 # Trace specific file operations
-strace -f -e trace=open,openat,stat,access srt <your-command> 2>&1 | grep EPERM
+strace -f -e trace=open,openat,stat,access theora-srt <your-command> 2>&1 | grep EPERM
 
 # Trace network operations
-strace -f -e trace=network srt <your-command> 2>&1 | grep EPERM
+strace -f -e trace=network theora-srt <your-command> 2>&1 | grep EPERM
 ```
 
 ### Advanced: Bring Your Own Proxy
@@ -1328,7 +1341,7 @@ Users should be aware of potential risks that come from allowing broad domains l
 
 - Privilege Escalation via Unix Sockets: The `allowUnixSockets` configuration can inadvertently grant access to powerful system services that could lead to sandbox bypasses. For example, if it is used to allow access to `/var/run/docker.sock` this would effectively grant access to the host system through exploiting the docker socket. Users are encouraged to carefully consider any unix sockets that they allow through the sandbox.
 - Filesystem Permission Escalation: Overly broad filesystem write permissions can enable privilege escalation attacks. Allowing writes to directories containing executables in `$PATH`, system configuration directories, or user shell configuration files (`.bashrc`, `.zshrc`) can lead to code execution in different security contexts when other users or system processes access these files.
-- Where This Package Is Installed: Install it outside every allowed write path (a global prefix outside them, or `npx` run from outside the project). A copy in `<project>/node_modules/` with the project writable can be rewritten by a sandboxed command, and the next `srt` there runs the result unsandboxed. `checkDependencies()` returns a warning for a copy placed like that, also logged under `SRT_DEBUG`. A copy compiled into an application is unaffected.
+- Where This Package Is Installed: Install it outside every allowed write path (a global prefix outside them, or `npx` run from outside the project). A copy in `<project>/node_modules/` with the project writable can be rewritten by a sandboxed command, and the next `theora-srt` there runs the result unsandboxed. `checkDependencies()` returns a warning for a copy placed like that, also logged under `SRT_DEBUG`. A copy compiled into an application is unaffected.
 - Linux Sandbox Strength: The Linux implementation provides strong filesystem and network isolation but includes an `enableWeakerNestedSandbox` mode that enables it to work inside of Docker environments without privileged namespaces. This option considerably weakens security and should only be used in cases where additional isolation is otherwise enforced.
 - Weaker Network Isolation (macOS): The `enableWeakerNetworkIsolation` option re-enables access to `com.apple.trustd.agent`, which is needed for Go programs to verify TLS certificates via the macOS Security framework. This opens a potential data exfiltration vector through the trustd service and should only be enabled when Go TLS verification is required (e.g., when using `httpProxyPort` with a MITM proxy and custom CA).
 - Apple Events (macOS): The `allowAppleEvents` option re-enables sending Apple Events and Launch Services open requests (`(allow appleevent-send)`, `(allow lsopen)`, and mach-lookups for `com.apple.coreservices.appleevents`, `com.apple.CoreServices.coreservicesd`, and `com.apple.coreservices.quarantine-resolver`), which `open`, `osascript`, and URL-opening helpers require. With these allowed, a sandboxed command can launch arbitrary applications with no user prompt, and launched applications run outside the sandbox entirely — so this option removes code-execution isolation, not just weakens it. Scripting already-running applications via Apple Events is additionally gated by macOS TCC automation consent, but launching via `open` is not. Only enable this when commands inside the sandbox genuinely need to open URLs or applications.

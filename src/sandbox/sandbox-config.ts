@@ -858,7 +858,7 @@ export const NetworkConfigSchema = z.object({
             'configured to trust this CA, and the TLS-terminating proxy uses ' +
             'it to sign per-host certificates. If omitted, on Windows SRT ' +
             'generates-if-absent a persistent CA under ' +
-            '%ProgramData%\\sandbox-runtime\\ca\\ and trusts it in the ' +
+            '%ProgramData%\\theora-sandbox\\ca\\ and trusts it in the ' +
             "sandbox user's Root store; on other platforms SRT generates " +
             'an ephemeral CA into a temp directory for the lifetime of the ' +
             'session.',
@@ -954,41 +954,64 @@ export const NetworkConfigSchema = z.object({
 /**
  * Filesystem configuration schema for validation
  */
-export const FilesystemConfigSchema = z.object({
-  disabled: z
-    .boolean()
-    .optional()
-    .describe(
-      'Disable all filesystem policy enforcement. When true, no read or write rules are emitted: ' +
-        'denyRead/allowRead/allowWrite/denyWrite are ignored, and the built-in mandatory write ' +
-        'protections (.git/hooks, .git/config, shell rc files, .mcp.json, .vscode/.idea, ' +
-        '.claude/commands, .claude/agents) are NOT applied. Use only when the sandboxed process ' +
-        'is trusted with full host filesystem access. Network and credential-env restrictions ' +
-        'still apply. On Linux, /dev is still replaced by the bwrap minimal devtmpfs.',
-    ),
-  denyRead: z
-    .array(filesystemPathEntrySchema)
-    .describe('Paths denied for reading'),
-  allowRead: z
-    .array(filesystemPathEntrySchema)
-    .optional()
-    .describe(
-      'Paths to re-allow reading within denied regions (takes precedence over denyRead). ' +
-        'Use with denyRead to deny a broad region then allow back specific subdirectories.',
-    ),
-  allowWrite: z
-    .array(filesystemPathEntrySchema)
-    .describe('Paths allowed for writing'),
-  denyWrite: z
-    .array(filesystemPathEntrySchema)
-    .describe('Paths denied for writing (takes precedence over allowWrite)'),
-  allowGitConfig: z
-    .boolean()
-    .optional()
-    .describe(
-      'Allow writes to .git/config files (default: false). Enables git remote URL updates while keeping .git/hooks protected.',
-    ),
-})
+export const FilesystemConfigSchema = z
+  .object({
+    disabled: z
+      .boolean()
+      .optional()
+      .describe(
+        'Disable all filesystem policy enforcement. When true, no read or write rules are emitted: ' +
+          'denyRead/allowRead/allowWrite/denyWrite are ignored, and the built-in mandatory write ' +
+          'protections (.git/hooks, .git/config, shell rc files, .mcp.json, .vscode/.idea, ' +
+          '.claude/commands, .claude/agents) are NOT applied. Use only when the sandboxed process ' +
+          'is trusted with full host filesystem access. Network and credential-env restrictions ' +
+          'still apply. On Linux, /dev is still replaced by the bwrap minimal devtmpfs.',
+      ),
+    denyRead: z
+      .array(filesystemPathEntrySchema)
+      .describe('Paths denied for reading'),
+    allowRead: z
+      .array(filesystemPathEntrySchema)
+      .optional()
+      .describe(
+        'Paths to re-allow reading within denied regions (takes precedence over denyRead). ' +
+          'Use with denyRead to deny a broad region then allow back specific subdirectories.',
+      ),
+    allowCreate: z
+      .array(filesystemPathSchema)
+      .optional()
+      .describe(
+        'Existing directories where the sandbox may create new files and directories without granting writes to existing children. Windows srt-win and Linux only.',
+      ),
+    allowWrite: z
+      .array(filesystemPathEntrySchema)
+      .describe('Paths allowed for writing'),
+    denyWrite: z
+      .array(filesystemPathEntrySchema)
+      .describe('Paths denied for writing (takes precedence over allowWrite)'),
+    allowGitConfig: z
+      .boolean()
+      .optional()
+      .describe(
+        'Allow writes to .git/config files (default: false). Enables git remote URL updates while keeping .git/hooks protected.',
+      ),
+  })
+  .superRefine((fs, ctx) => {
+    const writes = new Set(
+      fs.allowWrite.map(p => (typeof p === 'string' ? p : p.path)),
+    )
+    for (const [i, p] of (fs.allowCreate ?? []).entries()) {
+      if (writes.has(p) || fs.disabled) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['allowCreate', i],
+          message: fs.disabled
+            ? 'allowCreate requires filesystem enforcement'
+            : 'allowCreate and allowWrite cannot share a path',
+        })
+      }
+    }
+  })
 
 /**
  * Configuration schema for ignoring specific sandbox violations
@@ -1092,7 +1115,7 @@ export const WindowsConfigSchema = z.object({
     .optional()
     .describe(
       'Name for the dedicated sandbox user account that `srt-win install` ' +
-        'creates and the sandboxed child runs as. Default: `srt-sandbox`. ' +
+        'creates and the sandboxed child runs as. Default: `theora-sandbox`. ' +
         'Install refuses if an account by this name already exists and ' +
         'srt-win did not create it (it will not rotate the password of an ' +
         'account it does not own). Must match what `srt-win install ' +
@@ -1114,15 +1137,15 @@ export const WindowsConfigSchema = z.object({
     .describe('Deprecated alias for sublayerGuid.'),
   proxyPortRange: z
     .tuple([z.number().int().min(1), z.number().int().max(65535)])
-    .refine(([lo, hi]) => lo <= hi && hi - lo <= 64, {
-      message: 'low must be ≤ high and range width ≤ 64',
+    .refine(([lo, hi]) => lo <= hi, {
+      message: 'low must be ≤ high',
     })
     .optional()
     .describe(
       'Inclusive [low, high] port range the JS mux proxy listeners bind ' +
-        'inside. MUST match the range passed to `srt-win install ' +
-        '--proxy-port-range` (default 60080–60089) — the WFP loopback ' +
-        'permit only covers ports in that range.',
+        'inside. Defaults to the installed permit and must stay within it. Set with `srt-win install ' +
+        '--proxy-port-range`. The Windows dynamic TCP range ' +
+        'must not overlap either range.',
     ),
   srtWin: SrtWinConfigSchema.optional().describe(
     'How to locate/invoke the srt-win helper binary. `srtWin.path` is ' +
@@ -1274,6 +1297,16 @@ export const SandboxRuntimeConfigSchema = z
           'When set, used instead of looking under vendor/java-proxy-agent/. ' +
           'For consumers that bundle sandbox-runtime and ship the jar separately.',
       ),
+    linux: z
+      .object({
+        allowEnv: z
+          .array(envVarNameSchema)
+          .optional()
+          .describe(
+            'Additional host environment variable names to pass to Linux commands.',
+          ),
+      })
+      .optional(),
     windows: WindowsConfigSchema.optional().describe(
       'Windows-specific settings (WFP sublayer, proxy port range).',
     ),

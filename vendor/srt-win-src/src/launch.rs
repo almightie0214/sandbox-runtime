@@ -110,11 +110,25 @@ const MITIGATION_IMAGE_LOAD_NO_REMOTE: u64 = 1u64 << 52;
 /// is Low IL.
 const MITIGATION_IMAGE_LOAD_NO_LOW_LABEL: u64 = 1u64 << 56;
 
+fn child_security(broker_sid: Option<&str>) -> Result<Option<crate::acl::OwnedSa>> {
+    use crate::acl::{Allow, Mask, NO_INHERIT, SID_SYSTEM, build_allow_dacl};
+    broker_sid
+        .map(|s| {
+            build_allow_dacl(&[
+                Allow(SID_SYSTEM, Mask::GENERIC_ALL, NO_INHERIT),
+                Allow(s, Mask::PROCESS_TERMINATE, NO_INHERIT),
+                Allow::OWNER_RIGHTS,
+            ])?
+            .into_security_attributes()
+        })
+        .transpose()
+}
+
 /// Run `target_exe target_args…` under the lockdown stack and
 /// return its exit code.
 ///
 /// Called only from `srt-win runner` — this process is the
-/// `srt-sandbox` user (via `CreateProcessWithLogonW`), has NO
+/// `theora-sandbox` user (via `CreateProcessWithLogonW`), has NO
 /// console (broker spawned it `CREATE_NO_WINDOW`; stdio are
 /// pipes), and the child runs under a restricted token
 /// with `BUILTIN\Administrators` flipped deny-only (LUA shape).
@@ -135,20 +149,26 @@ pub fn run_lockdown(
     env_overlay: &[(String, String)],
     write_restricted: bool,
     capability_sids: &[String],
+    broker_sid: Option<&str>,
 ) -> Result<u32> {
+    if let Some(sid) = broker_sid
+        && sid == crate::sid::current_user_sid()?
+    {
+        anyhow::bail!("broker and sandbox account must differ");
+    }
     // 1) Self-protect: rewrite this process's DACL so the child can't
     //    `OpenProcess` us. The child shares the runner's user SID, so
     //    without this it could open the runner with
     //    `PROCESS_CREATE_PROCESS` and parent-spawn under the runner's
     //    unrestricted token, escaping the job/winsta/mitigations.
-    //    `extra_allow = None` — we run as `srt-sandbox`; an
-    //    `srt-sandbox:FA` ACE here would match the child and undo the
+    //    `extra_allow = None` — we run as `theora-sandbox`; an
+    //    `theora-sandbox:FA` ACE here would match the child and undo the
     //    protection. First so the protection holds on every later
     //    error path. Best-effort — log on failure but don't abort,
     //    since a runner without self-protect is still strictly safer
     //    than no sandbox. With `write_restricted` it is required
     //    instead (see the fn doc).
-    if let Err(e) = self_protect::install_broker_dacl(None) {
+    if let Err(e) = self_protect::install_runner_dacl(broker_sid) {
         if write_restricted {
             return Err(e.context("runner self-protect (required with --write-restricted-token)"));
         }
@@ -166,7 +186,7 @@ pub fn run_lockdown(
 
     // 3) Job. `breakaway_ok = false` — this is the load-bearing
     //    containment Job; the child must NOT be able to break away.
-    let job = Job::new(false).context("Job::new")?;
+    let job = Job::new_for(false, broker_sid).context("Job::new")?;
 
     // `on_default` gates the fail-closed assertion; the breakaway
     // flag is gated separately on `IsProcessInJob(self)`. Computed
@@ -196,7 +216,7 @@ pub fn run_lockdown(
     }
 
     // 4) Desktop isolation — fail closed. The broker created a
-    //    `WinSta0\srt-sb-…` desktop and passed it via `lpDesktop` to
+    //    `WinSta0\theora-srt-sb-…` desktop and passed it via `lpDesktop` to
     //    `CreateProcessWithLogonW`, so this runner is already on it
     //    (not `Default`). The child inherits via `lpDesktop = NULL`
     //    in step 8. If we're still on `Default`, the broker-side
@@ -257,18 +277,19 @@ pub fn run_lockdown(
     six.StartupInfo.hStdError = std_handles[2];
     six.lpAttributeList = attrs.list();
     // `lpDesktop = NULL` (zeroed) → child inherits this runner's
-    // station+desktop, which is the broker-created `srt-sb-…` per
+    // station+desktop, which is the broker-created `theora-srt-sb-…` per
     // step 4's assertion.
 
     // 9) Spawn suspended. `breakaway` was derived above (gated on
     //    `IsProcessInJob(self)`).
+    let child_sa = child_security(broker_sid)?;
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
     unsafe {
         CreateProcessAsUserW(
             Some(primary.raw()),
             pcwstr(&app_w),
             Some(PWSTR(cmdline_w.as_mut_ptr())),
-            None,
+            child_sa.as_ref().map(|a| a.as_ptr()),
             None,
             // Must be TRUE for `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
             // to take effect (documented Vista-era quirk: with
@@ -835,28 +856,28 @@ mod tests {
         let entries = merged(
             &[("SystemRoot", r"C:\Windows")],
             &[
-                ("HTTP_PROXY", "http://localhost:60080"),
-                ("HTTPS_PROXY", "http://localhost:60080"),
-                ("http_proxy", "http://localhost:60080"),
-                ("https_proxy", "http://localhost:60080"),
-                ("ALL_PROXY", "http://localhost:60080"),
-                ("all_proxy", "http://localhost:60080"),
-                ("GRPC_PROXY", "http://localhost:60080"),
-                ("grpc_proxy", "http://localhost:60080"),
-                ("FTP_PROXY", "socks5h://localhost:60081"),
-                ("ftp_proxy", "socks5h://localhost:60081"),
-                ("RSYNC_PROXY", "localhost:60081"),
+                ("HTTP_PROXY", "http://localhost:48896"),
+                ("HTTPS_PROXY", "http://localhost:48896"),
+                ("http_proxy", "http://localhost:48896"),
+                ("https_proxy", "http://localhost:48896"),
+                ("ALL_PROXY", "http://localhost:48896"),
+                ("all_proxy", "http://localhost:48896"),
+                ("GRPC_PROXY", "http://localhost:48896"),
+                ("grpc_proxy", "http://localhost:48896"),
+                ("FTP_PROXY", "socks5h://localhost:48897"),
+                ("ftp_proxy", "socks5h://localhost:48897"),
+                ("RSYNC_PROXY", "localhost:48897"),
             ],
         );
         assert_eq!(entries.len(), 7, "{entries:?}");
         for name in ["http_proxy", "https_proxy", "all_proxy", "grpc_proxy"] {
-            assert_eq!(value_of(&entries, name), Some("http://localhost:60080"));
+            assert_eq!(value_of(&entries, name), Some("http://localhost:48896"));
         }
         assert_eq!(
             value_of(&entries, "ftp_proxy"),
-            Some("socks5h://localhost:60081")
+            Some("socks5h://localhost:48897")
         );
-        assert_eq!(value_of(&entries, "RSYNC_PROXY"), Some("localhost:60081"));
+        assert_eq!(value_of(&entries, "RSYNC_PROXY"), Some("localhost:48897"));
     }
 
     #[test]
@@ -884,7 +905,7 @@ mod tests {
     fn env_other_names_keep_their_spelling_and_get_no_second_one() {
         let over = [
             ("NODE_USE_ENV_PROXY", "1"),
-            ("DOCKER_HTTP_PROXY", "http://localhost:60080"),
+            ("DOCKER_HTTP_PROXY", "http://localhost:48896"),
             ("Foo_Proxy", "x"),
             ("HTTP_PROXYX", "x"),
             ("PATH", r"C:\Windows"),
@@ -907,7 +928,7 @@ mod tests {
             ],
             &[
                 ("PATH", r"C:\Windows"),
-                ("https_proxy", "http://localhost:60080"),
+                ("https_proxy", "http://localhost:48896"),
                 ("NODE_USE_ENV_PROXY", "0"),
             ],
         );
@@ -915,7 +936,7 @@ mod tests {
         assert_eq!(value_of(&entries, "PATH"), Some(r"C:\Windows"));
         assert_eq!(
             value_of(&entries, "https_proxy"),
-            Some("http://localhost:60080")
+            Some("http://localhost:48896")
         );
         assert_eq!(value_of(&entries, "NODE_USE_ENV_PROXY"), Some("0"));
         assert_eq!(value_of(&entries, "TEMP"), Some(r"C:\Users\sandbox\Temp"));
@@ -949,7 +970,7 @@ mod tests {
                 ("NODE_USE_ENV_PROXY", "1"),
                 ("node_use_env_proxy", ""),
                 ("HTTPS_PROXY", "http://masked"),
-                ("https_proxy", "http://localhost:60080"),
+                ("https_proxy", "http://localhost:48896"),
             ],
         );
         assert_eq!(
@@ -957,7 +978,7 @@ mod tests {
             vec![
                 (
                     "https_proxy".to_string(),
-                    "http://localhost:60080".to_string()
+                    "http://localhost:48896".to_string()
                 ),
                 ("node_use_env_proxy".to_string(), String::new()),
             ]
@@ -982,5 +1003,46 @@ mod tests {
         let block = encode_env_block(os(&[("A", "1"), ("b", "x=y")]));
         let expected: Vec<u16> = "A=1\0b=x=y\0\0".encode_utf16().collect();
         assert_eq!(block, expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fork_broker_can_terminate_a_real_suspended_child_in_its_job() {
+    use windows::Win32::System::Threading::{CreateProcessW, OpenProcess, PROCESS_TERMINATE};
+    let me = crate::sid::current_user_sid().unwrap();
+    let sa = child_security(Some(&me)).unwrap().unwrap();
+    let job = Job::new_for(false, Some(&me)).unwrap();
+    let mut pi = PROCESS_INFORMATION::default();
+    let si = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let app = crate::util::wstr(std::env::current_exe().unwrap().to_str().unwrap());
+    unsafe {
+        CreateProcessW(
+            pcwstr(&app),
+            None,
+            Some(sa.as_ptr()),
+            None,
+            false,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            None,
+            None,
+            &si,
+            &mut pi,
+        )
+        .unwrap();
+        let child = OwnedHandle(pi.hProcess);
+        let _thread = OwnedHandle(pi.hThread);
+        let assigned = job.assign(child.raw());
+        let reopened = OpenProcess(PROCESS_TERMINATE, false, pi.dwProcessId);
+        if assigned.is_err() || reopened.is_err() {
+            let _ = TerminateProcess(child.raw(), 1);
+        }
+        assigned.unwrap();
+        let terminate = OwnedHandle(reopened.unwrap());
+        TerminateProcess(terminate.raw(), 7).unwrap();
+        assert_eq!(WaitForSingleObject(child.raw(), INFINITE), WAIT_OBJECT_0);
     }
 }

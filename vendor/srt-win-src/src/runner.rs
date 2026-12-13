@@ -3,7 +3,7 @@
 //!
 //! The broker (running as the **real** user) decrypts the sandbox
 //! user's password and `CreateProcessWithLogonW`s **this**
-//! subcommand under the `srt-sandbox` account. The runner reads a
+//! subcommand under the `theora-sandbox` account. The runner reads a
 //! [`RunnerCmd`] from stdin and either runs
 //! [`crate::launch::run_lockdown`] (restricted token, job, desktop,
 //! mitigations, handle whitelist), or — at install time — writes
@@ -14,7 +14,7 @@
 //!
 //! All state-DB work happens in the **broker**, never here: the
 //! state-DB directory carries an explicit DENY for
-//! `sandbox-runtime-users`, so the runner cannot open it.
+//! `theora-sandbox-users`, so the runner cannot open it.
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,9 @@ pub enum RunnerCmd {
 /// Inputs to a single [`RunnerCmd::Exec`].
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RunnerSpec {
+    /// The broker's user, never the sandbox user or an environment override.
+    #[serde(default)]
+    pub broker_sid: Option<String>,
     /// `argv[0]` = target executable; `argv[1..]` = its arguments.
     pub argv: Vec<String>,
     /// `(KEY, VALUE)` pairs overlaid on the runner's own environment
@@ -137,6 +140,7 @@ pub fn run() -> Result<u32> {
                 &spec.env_overlay,
                 spec.write_restricted_token,
                 &spec.capability_sids,
+                spec.broker_sid.as_deref(),
             )
         }
         RunnerCmd::InstallCa { der } => {
@@ -169,10 +173,11 @@ mod tests {
     #[test]
     fn cmd_roundtrip() {
         let s = RunnerCmd::Exec(RunnerSpec {
+            broker_sid: Some(crate::sid::current_user_sid().unwrap()),
             argv: vec!["cmd.exe".into(), "/c".into(), "echo hi".into()],
             env_overlay: vec![("PATH".into(), r"C:\a;C:\b".into())],
             write_restricted_token: true,
-            capability_sids: vec!["S-1-0-1936880739-1-2-3-4".into()],
+            capability_sids: vec![crate::persist::capability_sid_from([1; 16])],
         });
         let bytes = encode_cmd(&s).unwrap();
         assert_eq!(
@@ -185,7 +190,10 @@ mod tests {
                 assert_eq!(r.argv, ["cmd.exe", "/c", "echo hi"]);
                 assert_eq!(r.env_overlay.len(), 1);
                 assert!(r.write_restricted_token);
-                assert_eq!(r.capability_sids, ["S-1-0-1936880739-1-2-3-4"]);
+                assert_eq!(
+                    r.capability_sids,
+                    [crate::persist::capability_sid_from([1; 16])]
+                );
             }
             _ => panic!("wrong variant"),
         }

@@ -26,10 +26,8 @@ import { bwrapCanNamespace } from '../helpers/bwrap-namespace.js'
  * A file mask is a `--ro-bind` of something other than the destination
  * itself: the `/dev/null` of a read deny or an absent write deny, the fake
  * of a credential mask. Two at one destination, with nothing between that
- * mounts at or above it, only replace one another, and bubblewrap before
- * 0.5.0 refuses to start on that ("Can't create file at <dest>: Permission
- * denied"). Spellings of one path converge on one destination, so the corpus
- * spells the same file several ways.
+ * mounts at or above it, only replace one another. Spellings of one path
+ * converge on one destination, so the corpus spells the same file several ways.
  *
  * A mask re-applied after a later bind re-exposed the real file is NOT one of
  * these: that bind sits between the two and puts a mount point back.
@@ -289,10 +287,7 @@ describe.if(isLinux)('One mount per destination', () => {
     expect(offences).toEqual([])
   })
 
-  // The check above reads argument lists; whether bubblewrap takes them is
-  // settled only by starting it. From 0.5.0 on it starts on a doubled mask
-  // too, so this arm catches one only where the bubblewrap on PATH is older,
-  // as on CI's 0.4.1 leg.
+  // Test both the plan and whether the real binary accepts it.
   it.skipIf(!bwrapCanNamespace())(
     'starts on every configuration in the corpus (live bwrap)',
     async () => {
@@ -368,86 +363,96 @@ describe.if(isLinux)('One mount per destination', () => {
   })
 })
 
-describe.if(isLinux)('Reporting an older bubblewrap', () => {
-  let BASE: string
+describe.if(isLinux)('Linux bubblewrap version gate', () => {
+  let base: string
+  beforeAll(() => {
+    base = realpathSync(mkdtempSync(join(tmpdir(), 'bwrap-version-')))
+  })
+  afterAll(() => {
+    cleanupBwrapMountPoints({ force: true })
+    rmSync(base, { recursive: true, force: true })
+  })
 
-  const stubBwrap = (name: string, version: string): string => {
-    const path = join(BASE, name)
-    writeFileSync(path, `#!/bin/sh\necho "bubblewrap ${version}"\n`, {
-      mode: 0o755,
-    })
-    return path
+  function stub(name: string, answer: string) {
+    const binary = join(base, name)
+    writeFileSync(
+      binary,
+      `#!/bin/sh
+[ "$1" = --version ] || exit 88
+echo >> "$0.asked"
+${answer}
+`,
+      { mode: 0o755 },
+    )
+    return binary
   }
 
-  beforeAll(() => {
-    BASE = realpathSync(mkdtempSync(join(tmpdir(), 'bwrap-version-')))
-  })
-
-  afterAll(() => {
-    rmSync(BASE, { recursive: true, force: true })
-  })
-
-  it('warns, naming the version, about an older bubblewrap', () => {
-    const { warnings, errors } = checkLinuxDependencies({
-      bwrapPath: stubBwrap('old', '0.4.1'),
+  it('refuses an old PATH binary before initialization or wrapping and probes it only once', () => {
+    const binary = stub('bwrap', 'echo "bubblewrap 0.4.1"')
+    const script = `
+      import { SandboxManager } from ${JSON.stringify(join(import.meta.dir, '../../src/sandbox/sandbox-manager.ts'))}
+      import { wrapCommandWithSandboxLinux } from ${JSON.stringify(join(import.meta.dir, '../../src/sandbox/linux-sandbox-utils.ts'))}
+      const cfg={network:{allowedDomains:[],deniedDomains:[]},filesystem:{denyRead:[],allowWrite:[],denyWrite:[]}}
+      const result = await SandboxManager.initialize(cfg).then(()=>null,e=>e.message)
+      const direct = await wrapCommandWithSandboxLinux({command:'true',needsNetworkRestriction:false}).then(()=>null,e=>e.message)
+      console.log(JSON.stringify([result,direct]))
+    `
+    const child = spawnSync(process.execPath, ['-e', script], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: base + ':' + process.env.PATH },
     })
-    expect(
-      warnings.some(
-        warning =>
-          warning.includes('0.4.1') &&
-          warning.includes(OLDEST_FULLY_SUPPORTED_BWRAP_VERSION),
-      ),
-    ).toBe(true)
-    // A warning, not a refusal: every other configuration starts on it.
-    expect(errors.some(error => error.includes('0.4.1'))).toBe(false)
+    expect(child.status, child.stderr).toBe(0)
+    const messages = JSON.parse(child.stdout) as string[]
+    expect(messages).toHaveLength(2)
+    for (const message of messages) {
+      expect(message).toContain('bubblewrap 0.5.0 이상 필요')
+      expect(message).toContain('0.4.1')
+      expect(message).toContain(binary)
+    }
+    expect(readFileSync(binary + '.asked', 'utf8')).toBe('\n')
   })
 
-  it('says nothing about a bubblewrap new enough for everything', () => {
-    const { warnings } = checkLinuxDependencies({
-      bwrapPath: stubBwrap('new', '0.11.2'),
-    })
-    expect(
-      warnings.some(warning => warning.includes('bubblewrap 0.11.2')),
-    ).toBe(false)
-  })
-
-  it('says nothing when the version cannot be asked for', () => {
-    const path = join(BASE, 'mute')
-    writeFileSync(path, '#!/bin/sh\nexit 3\n', { mode: 0o755 })
-    const { warnings } = checkLinuxDependencies({ bwrapPath: path })
-    expect(
-      warnings.some(warning =>
-        warning.includes(OLDEST_FULLY_SUPPORTED_BWRAP_VERSION),
-      ),
-    ).toBe(false)
-  })
+  it.each([OLDEST_FULLY_SUPPORTED_BWRAP_VERSION, '0.12.0', '1.0.0'])(
+    'uses the checked binary at %s only after a successful probe',
+    async version => {
+      const binary = stub(
+        'supported-' + version,
+        `echo "bubblewrap ${version}"`,
+      )
+      const { errors, warnings } = checkLinuxDependencies({ bwrapPath: binary })
+      expect(errors).toEqual([])
+      expect(warnings.some(w => w.includes('bubblewrap'))).toBe(false)
+      const command = await wrapCommandWithSandboxLinux({
+        bwrapPath: binary,
+        command: 'true',
+        needsNetworkRestriction: false,
+        writeConfig: { allowOnly: [], denyWithinAllow: [] },
+      })
+      expect(command.startsWith(binary + ' ')).toBe(true)
+      expect(command).toContain('--clearenv')
+      expect(readFileSync(binary + '.asked', 'utf8')).toBe('\n')
+    },
+  )
 
   it.each([
-    ['failing', 'exit 3'],
-    ['wordless', 'echo bubblewrap'],
-    ['killed', 'kill -KILL $$'],
-    ['hung', 'exec sleep 20'],
-  ])(
-    'does not ask again after a probe that got no answer: %s',
-    (name, onVersion) => {
-      const path = join(BASE, name)
-      const asked = join(BASE, `${name}.asked`)
-      writeFileSync(
-        path,
-        `#!/bin/sh\n[ "$1" = --version ] || exit 0\necho >> '${asked}'\n${onVersion}\n`,
-        { mode: 0o755 },
-      )
-      for (let ask = 0; ask < 3; ask++) {
-        const { warnings } = checkLinuxDependencies({ bwrapPath: path })
-        expect(
-          warnings.some(warning =>
-            warning.includes(OLDEST_FULLY_SUPPORTED_BWRAP_VERSION),
-          ),
-        ).toBe(false)
+    ['failing', 'echo unavailable >&2; exit 3', /exit 3.*unavailable/],
+    ['wordless', 'echo bubblewrap', /unexpected output/],
+    ['empty', 'exit 0', /empty output/],
+    ['malformed', 'echo "error 2026.1.1"', /unexpected output/],
+    ['killed', 'kill -KILL $$', /SIGKILL|signal 9/],
+    ['hung', 'exec sleep 20', /ETIMEDOUT|timed out|SIGTERM|signal 15/],
+  ] as const)(
+    'fails with the cause and caches the failed probe: %s',
+    (name, answer, reason) => {
+      const binary = stub(name, answer)
+      for (let i = 0; i < 3; i++) {
+        const { errors } = checkLinuxDependencies({ bwrapPath: binary })
+        const error = errors.find(e => e.includes(binary))
+        expect(error).toContain('bubblewrap 0.5.0 이상 필요')
+        expect(error).toMatch(reason)
       }
-      expect(readFileSync(asked, 'utf8')).toBe('\n')
+      expect(readFileSync(binary + '.asked', 'utf8')).toBe('\n')
     },
-    // The hung one blocks for the probe's whole timeout.
     20_000,
   )
 })

@@ -22,7 +22,7 @@
 //! `WinSta0` without an explicit ACE (verified by probe — child
 //! `DLL_INIT_FAILED` without it) — hence
 //! [`grant_sandbox_on_winsta`]: the broker adds attach-level rights
-//! for the `srt-sandbox` **user** SID before resume. The grant is on
+//! for the `theora-sandbox` **user** SID before resume. The grant is on
 //! the user SID (not the per-logon SID) because seclogon stamps the
 //! **broker's** interactive logon SID into the runner's
 //! `TokenGroups` (`whoami /logonid` is identical for broker and
@@ -41,7 +41,7 @@
 //! but cannot create the per-DLL **subdirectory** msys2/cygwin needs
 //! for its shared heap (`NtCreateDirectoryObject … 0xC0000022`).
 //! [`grant_sandbox_on_session_bno`] adds `(A;;DIRECTORY_QUERY|
-//! TRAVERSE|CREATE_OBJECT|CREATE_SUBDIRECTORY;;;<srt-sandbox>)` so
+//! TRAVERSE|CREATE_OBJECT|CREATE_SUBDIRECTORY;;;<theora-sandbox>)` so
 //! the **user** SID carries the create rights independently of the
 //! disabled logon SID. Unlike `WinSta0`, the BNO is an ordinary
 //! object-manager directory whose access check honours user-SID ACEs;
@@ -51,9 +51,9 @@
 //! **Both grants persist for the session — no revoke-on-drop.**
 //! Concurrent brokers (parallel `srt-win exec`, the normal case for a
 //! parallel build) share one station and one BNO; the first to finish
-//! revoking the only `srt-sandbox` ACE would kill the second's
+//! revoking the only `theora-sandbox` ACE would kill the second's
 //! still-running child. The ACE is on a per-logon-session object
-//! (gone at logoff) and grants `srt-sandbox` no more than what
+//! (gone at logoff) and grants `theora-sandbox` no more than what
 //! seclogon would have granted for `lpDesktop = NULL`, so leaving it
 //! is harmless. The grant is idempotent (drop-then-readd), so the
 //! first broker per session does one read+write and later brokers
@@ -125,7 +125,7 @@ const WINSTA_GRANT_MASK: u32 = 0x0002_037F;
 
 /// `DIRECTORY_QUERY | TRAVERSE | CREATE_OBJECT | CREATE_SUBDIRECTORY`
 /// — the rights the broker's logon SID carries on the session BNO,
-/// re-granted to the `srt-sandbox` user SID. NOT `WRITE_DAC`: the
+/// re-granted to the `theora-sandbox` user SID. NOT `WRITE_DAC`: the
 /// sandbox child must not be able to widen the session BNO's DACL.
 const BNO_GRANT_MASK: u32 = 0x0000_000F;
 
@@ -143,10 +143,10 @@ pub struct IsolatedDesk {
 impl IsolatedDesk {
     /// Create a fresh per-exec desktop on the **current** window
     /// station — no `SetProcessWindowStation` dance. Explicit DACL
-    /// `[broker-user, srt-sandbox, SYSTEM] : GENERIC_ALL` so the
-    /// runner and lockdown child (both `srt-sandbox`) can attach.
+    /// `[broker-user, theora-sandbox, SYSTEM] : GENERIC_ALL` so the
+    /// runner and lockdown child (both `theora-sandbox`) can attach.
     ///
-    /// Name = `srt-sb-<pid>-<rand32>` (random suffix so concurrent
+    /// Name = `theora-srt-sb-<pid>-<rand32>` (random suffix so concurrent
     /// execs in the same process — e.g. tests — don't collide; the
     /// kernel-assigned name is read back for the `lpDesktop` path).
     pub fn new(sb_sid: &str) -> Result<Self> {
@@ -166,7 +166,7 @@ impl IsolatedDesk {
             .ok()
             .context("BCryptGenRandom (desktop name suffix)")?;
         let req = format!(
-            "srt-sb-{}-{:08x}",
+            "theora-srt-sb-{}-{:08x}",
             std::process::id(),
             u32::from_le_bytes(r),
         );
@@ -174,7 +174,7 @@ impl IsolatedDesk {
 
         // Explicit DACL — the broker is a different user from the
         // runner/child, so the default DACL (broker's TokenDefaultDacl)
-        // would deny `srt-sandbox`. `OwnedSa` heap-pins the SD; keep
+        // would deny `theora-sandbox`. `OwnedSa` heap-pins the SD; keep
         // it alive until `CreateDesktopW` returns.
         let me = current_user_sid()?;
         let sa = build_allow_dacl(&[
@@ -269,7 +269,7 @@ pub fn grant_sandbox_on_winsta(sb_sid: &str) -> Result<()> {
         },
         |psd| unsafe { SetUserObjectSecurity(h, &si, psd).context("SetUserObjectSecurity(DACL)") },
     )
-    .context("grant srt-sandbox on WinSta0")
+    .context("grant theora-sandbox on WinSta0")
 }
 
 /// Add `(A;;0xF;;;<sb_sid>)` to `\Sessions\<broker-TS>\
@@ -314,7 +314,7 @@ pub fn grant_sandbox_on_session_bno(sb_sid: &str) -> Result<()> {
                 .context("NtSetSecurityObject(DACL)")
         },
     )
-    .context("grant srt-sandbox on session BaseNamedObjects")
+    .context("grant theora-sandbox on session BaseNamedObjects")
 }
 
 /// `NtOpenDirectoryObject(\Sessions\<broker-TS>\BaseNamedObjects,
@@ -441,7 +441,7 @@ pub fn current_winsta_name() -> Result<String> {
 }
 
 /// Name of this thread's current desktop (e.g. `Default`,
-/// `srt-sb-…`). `None` on failure.
+/// `theora-srt-sb-…`). `None` on failure.
 pub fn current_desktop_name() -> Option<String> {
     let d = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.ok()?;
     if d.0.is_null() {
@@ -453,7 +453,7 @@ pub fn current_desktop_name() -> Option<String> {
 /// `true` when this thread is on the interactive `Default` desktop.
 ///
 /// `run_lockdown` **fails closed** when this returns `true`: the
-/// broker passes its `WinSta0\srt-sb-…` desktop via `lpDesktop` to
+/// broker passes its `WinSta0\theora-srt-sb-…` desktop via `lpDesktop` to
 /// `CreateProcessWithLogonW`, so the runner is never on `Default`
 /// in the two-hop path. A `Default` runner means the broker-side
 /// creation failed and the child would share the interactive

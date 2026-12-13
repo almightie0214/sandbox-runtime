@@ -37,11 +37,11 @@ import type { FilesystemPathEntry, SrtWinConfig } from './sandbox-config.js'
  * Windows sandbox backend.
  *
  * Network isolation is enforced by `srt-win.exe` — a Rust helper that
- * provisions a dedicated `srt-sandbox` local user account, installs a
+ * provisions a dedicated `theora-sandbox` local user account, installs a
  * machine-wide WFP filter set keyed on that account's SID, and
  * provides an `exec` subcommand that spawns the target via a two-hop
  * launch (broker → `CreateProcessWithLogonW(runner)` → runner →
- * restricted-token child) under `srt-sandbox`. The sandboxed child
+ * restricted-token child) under `theora-sandbox`. The sandboxed child
  * reaches the host only via the JS mux proxy, which the caller
  * passes in via `--env`.
  *
@@ -49,8 +49,8 @@ import type { FilesystemPathEntry, SrtWinConfig } from './sandbox-config.js'
  * class (schtasks, `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`, BITS,
  * RunAs="Interactive User" COM): the child's token carries a
  * different user SID, so it cannot reach real-user processes, tasks
- * register under `srt-sandbox`, and the user-SID WFP filter fences
- * `srt-sandbox` egress regardless of how the child was spawned.
+ * register under `theora-sandbox`, and the user-SID WFP filter fences
+ * `theora-sandbox` egress regardless of how the child was spawned.
  *
  * This module is a thin wrapper around the `srt-win` CLI; all status
  * comes from live enumeration. There is no marker file.
@@ -124,6 +124,8 @@ export type WindowsSandboxErrorCode =
   | 'acl_stamp_failed'
   /** `srt-win acl grant` exited non-zero. */
   | 'acl_grant_failed'
+  /** Persistent grant exit 27 — cannot change a write root's access list. */
+  | 'acl_write_dac_denied'
   /**
    * A profile read grant is recorded and cannot be relied on (unfinished,
    * older exclusion list, another profile, unreadable record). An ABSENT
@@ -208,8 +210,9 @@ export class WindowsSandboxError extends Error {
 // Types
 // ────────────────────────────────────────────────────────────────────
 
+/** Preferred at install. The installed permit may differ on a customized host. */
 export const DEFAULT_WINDOWS_PROXY_PORT_RANGE: readonly [number, number] = [
-  60080, 60089,
+  48896, 49151,
 ]
 
 /**
@@ -250,6 +253,8 @@ export interface WindowsWfpStatusResult {
   filters: number
   /** `[low, high]` for the loopback PERMIT, when known. */
   portRange?: [number, number]
+  /** Current Windows IPv4 TCP dynamic range, inclusive. */
+  dynamicPortRange?: [number, number]
   /**
    * Whether the installed filter set opens loopback — see
    * {@link WINDOWS_ALLOW_LOOPBACK_EFFECT}.
@@ -332,26 +337,26 @@ export interface WindowsWfpVerifyResult {
 export type WindowsSeclogonState = 'ok' | 'disabled' | 'missing' | 'cannot-read'
 
 /**
- * State of the `srt-sandbox` local account that `srt-win install`
+ * State of the `theora-sandbox` local account that `srt-win install`
  * provisions. The sandboxed child runs **as** this account.
  */
 export interface WindowsSandboxUserStatus {
-  /** The `srt-sandbox` local account exists. */
+  /** The `theora-sandbox` local account exists. */
   provisioned: boolean
-  /** `S-1-5-21-…` of `srt-sandbox`, when provisioned. */
+  /** `S-1-5-21-…` of `theora-sandbox`, when provisioned. */
   sid?: string
-  /** The `sandbox-runtime-users` local group exists. */
+  /** The `theora-sandbox-users` local group exists. */
   groupExists: boolean
-  /** `S-1-5-21-…` of `sandbox-runtime-users`, when it exists. */
+  /** `S-1-5-21-…` of `theora-sandbox-users`, when it exists. */
   groupSid?: string
   inBuiltinUsers: boolean
   inSandboxGroup: boolean
   hiddenFromLogon: boolean
   /**
-   * The credential blob (`HKLM\SOFTWARE\sandbox-runtime\Cred`) is
+   * The credential blob (`HKLM\SOFTWARE\theora-sandbox\Cred`) is
    * present, decryptable, and readable by THIS process. False when
    * not yet written, or when called from inside the sandbox (the
-   * Cred key carries an explicit DENY for `sandbox-runtime-users` —
+   * Cred key carries an explicit DENY for `theora-sandbox-users` —
    * machine-scope DPAPI alone is not a confidentiality boundary).
    */
   credPresent: boolean
@@ -365,7 +370,7 @@ export interface WindowsSandboxUserStatus {
   setupVersion?: number
   /**
    * The calling (real) user's SID — the broker's identity, surfaced
-   * for diagnostics. The DENY-ACE trustee is `srt-sandbox`'s SID
+   * for diagnostics. The DENY-ACE trustee is `theora-sandbox`'s SID
    * ({@link sid}), not this. Always present.
    */
   realUserSid: string
@@ -385,6 +390,7 @@ export interface WindowsSandboxUserStatus {
    */
   persistentGrants?: {
     state: 'present' | 'unknown'
+    createPending?: string[]
     roots: string[]
     reason?: string
   }
@@ -1096,6 +1102,7 @@ type RawWfpStatus = {
   state: WindowsWfpStatus
   filters: number
   port_range?: [number, number]
+  dynamic_port_range?: [number, number]
   allow_loopback?: boolean
   user_sid?: string
   hint?: string
@@ -1112,6 +1119,7 @@ function mapWfpStatus(raw: RawWfpStatus): WindowsWfpStatusResult {
     state: raw.state,
     filters: raw.filters,
     ...(raw.port_range && { portRange: raw.port_range }),
+    ...(raw.dynamic_port_range && { dynamicPortRange: raw.dynamic_port_range }),
     allowLoopback: raw.allow_loopback === true,
     ...(raw.user_sid && { userSid: raw.user_sid }),
     ...(raw.hint && { hint: raw.hint }),
@@ -1139,6 +1147,7 @@ type RawUserStatus = {
   seclogon?: string
   /** Absent from an `srt-win` that keeps no grants between sessions. */
   persistent_grants?: {
+    create_pending?: string[]
     state: string
     roots?: string[]
     reason?: string
@@ -1264,6 +1273,9 @@ function mapUserStatus(raw: RawUserStatus): WindowsSandboxUserStatus {
           state:
             raw.persistent_grants.state === 'present' ? 'present' : 'unknown',
           roots: raw.persistent_grants.roots ?? [],
+          ...(raw.persistent_grants.create_pending?.length && {
+            createPending: raw.persistent_grants.create_pending,
+          }),
           ...(raw.persistent_grants.reason && {
             reason: raw.persistent_grants.reason,
           }),
@@ -1429,11 +1441,10 @@ function windowsInstallFlags(
   force: boolean,
 ): string {
   const [lo, hi] = ctx.proxyPortRange ?? DEFAULT_WINDOWS_PROXY_PORT_RANGE
-  const [defLo, defHi] = DEFAULT_WINDOWS_PROXY_PORT_RANGE
   return (
     (ctx.sublayerGuid ? ` --sublayer-guid ${ctx.sublayerGuid}` : '') +
-    (lo !== defLo || hi !== defHi ? ` --proxy-port-range ${lo}-${hi}` : '') +
-    (ctx.sandboxUser && ctx.sandboxUser !== 'srt-sandbox'
+    (ctx.proxyPortRange ? ` --proxy-port-range ${lo}-${hi}` : '') +
+    (ctx.sandboxUser && ctx.sandboxUser !== 'theora-sandbox'
       ? ` --sandbox-user ${ctx.sandboxUser}`
       : '') +
     (ctx.allowLoopback ? ` --allow-loopback` : '') +
@@ -1443,7 +1454,7 @@ function windowsInstallFlags(
 
 /** The install command, as error messages print it. */
 export const WINDOWS_INSTALL_COMMAND =
-  'npx @anthropic-ai/sandbox-runtime windows-install'
+  'npx @almightie0214/sandbox-runtime windows-install'
 
 function windowsInstallCommand(
   ctx: WindowsInstallContext,
@@ -1640,9 +1651,38 @@ export function interpretWindowsWfpVerify(
   return { target: raw.target, stderr: r.stderr, probes, residuals, warnings }
 }
 
+/** Bind the probe itself so no other listener can take the chosen port. */
+export async function listenOutsideWindowsProxyRange(
+  listener: net.Server,
+  permit: readonly [number, number],
+): Promise<number> {
+  const [lo, hi] = permit
+  // A successful connect must be outside the proxy exception in both
+  // modes. Leave port 1 alone: it is the separate blocked target.
+  for (let port = 65535; port >= 1024; port--) {
+    if (port >= lo && port <= hi) continue
+    try {
+      listener.listen(port, '127.0.0.1')
+      await once(listener, 'listening')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'EADDRINUSE' || code === 'EACCES') continue
+      throw new WindowsSandboxError(
+        'wfp_verify_bind_failed',
+        `verifyWindowsWfpEgress: cannot listen on 127.0.0.1:${port}: ${String(err)}`,
+      )
+    }
+    return port
+  }
+  throw new WindowsSandboxError(
+    'wfp_verify_bind_failed',
+    `verifyWindowsWfpEgress: no free loopback port outside the WFP permit range [${lo},${hi}]`,
+  )
+}
+
 /**
  * Behavioral proof that the WFP egress fence is active for the
- * sandbox user. Binds a local listener on an ephemeral loopback port
+ * sandbox user. Binds a local listener on an explicit loopback port
  * outside the WFP loopback-permit range, then spawns `srt-win
  * runner` as the sandbox user (via `CreateProcessWithLogonW`) to
  * attempt direct TCP connects, one per token shape a sandboxed
@@ -1666,8 +1706,7 @@ export function interpretWindowsWfpVerify(
  * @param opts.target overrides the probe target (skips the local
  *   listener bind).
  * @param opts.proxyPortRange the WFP loopback-permit range the
- *   listener must avoid. Default
- *   {@link DEFAULT_WINDOWS_PROXY_PORT_RANGE}.
+ *   listener must avoid. Defaults to the installed permit.
  * @param opts.allowLoopback the session's `network.allowLocalBinding`;
  *   `srt-win` compares it with the installed loopback mode.
  * @param opts.sublayerGuid, opts.sandboxUser the session's install
@@ -1694,32 +1733,17 @@ export async function verifyWindowsWfpEgress(
   let target = opts.target
   let server: net.Server | undefined
   if (!target) {
-    // Bind ephemeral; retry if it lands inside the WFP
-    // loopback-permit range (a port in-range would be PERMITted
-    // even with the fence active → false `connected`).
-    const [lo, hi] = opts.proxyPortRange ?? DEFAULT_WINDOWS_PROXY_PORT_RANGE
-    for (let i = 0; i < 5; i++) {
-      // A connect that gets through is accepted while `srt-win` runs:
-      // drop it, and keep its errors from being uncaught.
-      const s = net.createServer(c => c.on('error', () => {}).destroy())
-      s.listen(0, '127.0.0.1')
-      await once(s, 'listening')
-      const p = (s.address() as net.AddressInfo).port
-      if (p < lo || p > hi) {
-        server = s
-        target = `127.0.0.1:${p}`
-        break
-      }
-      s.close()
-    }
-    if (!target) {
+    const permit =
+      opts.proxyPortRange ?? (await getWindowsWfpStatusAsync(opts)).portRange
+    if (!permit) {
       throw new WindowsSandboxError(
         'wfp_verify_bind_failed',
-        `verifyWindowsWfpEgress: could not bind a loopback ` +
-          `listener outside the WFP permit range [${lo},${hi}] in ` +
-          `5 attempts`,
+        'Cannot determine the installed proxy port range. Re-run windows-install --force.',
       )
     }
+    server = net.createServer(c => c.on('error', () => {}).destroy())
+    const port = await listenOutsideWindowsProxyRange(server, permit)
+    target = `127.0.0.1:${port}`
   }
   const args = ['wfp', 'verify', '--target', target]
   if (opts.anonymousEgress) args.push('--anonymous-egress')
@@ -1867,13 +1891,13 @@ function checkTrustCaResult(caCertPath: string, r: RunResult): void {
 }
 
 /**
- * The machine-wide state directory `%ProgramData%\sandbox-runtime`,
+ * The machine-wide state directory `%ProgramData%\theora-sandbox`,
  * mirroring `srt-win`'s `state_db::machine_store_dir()` exactly.
  * Since the registry move it hosts only the managed CA key material
  * (`ca\`), which must stay on the filesystem because the broker's
  * unelevated generate-if-absent self-heal rewrites it; the
  * credential, marker, and CA record live in
- * `HKLM\SOFTWARE\sandbox-runtime`. Created and ACL'd by the
+ * `HKLM\SOFTWARE\theora-sandbox`. Created and ACL'd by the
  * elevated `srt-win install`: Administrators own it, BUILTIN\Users
  * have modify, and the sandbox group carries an explicit
  * `(OI)(CI)` DENY.
@@ -1881,7 +1905,7 @@ function checkTrustCaResult(caCertPath: string, r: RunResult): void {
 export function windowsStateDir(): string {
   const programData = process.env.ProgramData
   if (!programData) throw new Error('ProgramData is not set')
-  return path.win32.join(programData, 'sandbox-runtime')
+  return path.win32.join(programData, 'theora-sandbox')
 }
 
 /** Result of {@link ensurePersistentWindowsCa}. */
@@ -1939,7 +1963,7 @@ export type WindowsPersistentCa = {
  * **Key custody is broker-side.** The MITM proxy runs as the real
  * user, so the sandbox user never needs to read the key. The `ca/`
  * subdirectory inherits the machine store's `(OI)(CI)` DACL, which
- * carries an explicit `sandbox-runtime-users` DENY (see
+ * carries an explicit `theora-sandbox-users` DENY (see
  * {@link windowsStateDir}), so `ca.json`/`key.pem` are unreadable
  * from inside the sandbox with no per-file ACL work here. The key
  * IS readable (and replaceable) by other REAL local users — an
@@ -2127,7 +2151,7 @@ export async function ensurePersistentWindowsCa(
   } catch {
     // sweep is best-effort; a leftover tmp is harmless.
   }
-  const gen = generateCa({ cn: 'sandbox-runtime persistent CA' })
+  const gen = generateCa({ cn: 'theora-sandbox persistent CA' })
   atomicWrite(
     jsonPath,
     JSON.stringify({ certPem: gen.certPem, keyPem: gen.keyPem }),
@@ -2148,9 +2172,8 @@ export interface WindowsInstallOptions {
   /** WFP sublayer GUID. Omit for srt-win's compile-time default. */
   sublayerGuid?: string
   /**
-   * Loopback PERMIT port range. Must match what
-   * `SandboxRuntimeConfig.windows.proxyPortRange` will be set to.
-   * Default {@link DEFAULT_WINDOWS_PROXY_PORT_RANGE}.
+   * Loopback PERMIT port range. When omitted, the installer prefers
+   * {@link DEFAULT_WINDOWS_PROXY_PORT_RANGE} and avoids dynamic and excluded ports.
    */
   proxyPortRange?: readonly [number, number]
   /**
@@ -2161,7 +2184,7 @@ export interface WindowsInstallOptions {
   allowLoopback?: boolean
   /**
    * Name for the sandbox user account (created if absent, adopted
-   * if it already exists as a local user). Default `srt-sandbox`.
+   * if it already exists as a local user). Default `theora-sandbox`.
    */
   sandboxUser?: string
   /**
@@ -2343,13 +2366,13 @@ function throwOnInstallFailure(r: RunResult): void {
 }
 
 /**
- * One-shot install: provisions the `srt-sandbox` user account and
+ * One-shot install: provisions the `theora-sandbox` user account and
  * installs the user-SID-keyed WFP filter set — all in a single
  * self-elevating process (one UAC prompt). Idempotent; re-running
  * rotates the sandbox user's password.
  *
  * Network for the calling user is **not disrupted**: the filters key
- * on the `srt-sandbox` user's SID, so the broker, services, and
+ * on the `theora-sandbox` user's SID, so the broker, services, and
  * every other principal fall through to default-permit. No logout
  * is required.
  *
@@ -2561,7 +2584,7 @@ function throwInstallProfileGrantFailure(e: unknown): never {
 
 /**
  * Remove the WFP filter set under `sublayerGuid` and the
- * `srt-sandbox` account, its credential file, and the setup marker
+ * `theora-sandbox` account, its credential file, and the setup marker
  * (one UAC prompt). Idempotent.
  *
  * @returns `{cancelled: true}` if the user dismissed UAC.
@@ -2810,6 +2833,7 @@ export function windowsGrantsBeneathDenies(
 
 /** What `srt-win` is handed: see {@link rankWindowsFsAccess}. */
 export interface WindowsFsAccessSet {
+  grantCreate?: string[]
   grantRead: string[]
   grantWrite: string[]
   denyRead: string[]
@@ -2838,12 +2862,13 @@ export interface WindowsFsAccessSet {
  * each gets the deny at its own path, where `srt-win` puts DENY first.
  */
 export function rankWindowsFsAccess(lists: {
+  allowCreate?: readonly string[]
   allowRead: readonly string[]
   allowWrite: readonly string[]
   denyRead: readonly string[]
   denyWrite: readonly string[]
   credentialDeny: readonly string[]
-  held?: Pick<WindowsFsAccessSet, 'grantRead' | 'grantWrite'>
+  held?: Pick<WindowsFsAccessSet, 'grantRead' | 'grantWrite' | 'grantCreate'>
 }): WindowsFsAccessSet {
   const credentialDenyOver = coveringWindowsPath(lists.credentialDeny)
   const writeDenyOver = coveringWindowsPath(lists.denyWrite)
@@ -2868,11 +2893,18 @@ export function rankWindowsFsAccess(lists: {
   }
   for (const p of lists.allowRead) rank('allowRead', p)
   for (const p of lists.allowWrite) rank('allowWrite', p)
+  const grantCreate = (lists.allowCreate ?? []).filter(
+    p => credentialDenyOver(p) === undefined && writeDenyOver(p) === undefined,
+  )
   const heldRead = lists.held?.grantRead ?? []
-  const heldWrite = lists.held?.grantWrite ?? []
+  const heldWrite = [
+    ...(lists.held?.grantWrite ?? []),
+    ...(lists.held?.grantCreate ?? []),
+  ]
   return {
     grantRead: [...grantRead],
     grantWrite: [...grantWrite],
+    ...(grantCreate.length && { grantCreate }),
     denyRead: [
       ...new Set([
         ...lists.denyRead,
@@ -3238,6 +3270,7 @@ export function grantWindowsAcl(opts: WindowsAclGrantOptions): void {
  */
 export async function grantWindowsAclPersistent(
   opts: WindowsAclGrantOptions & {
+    create?: readonly string[]
     denyRead: readonly string[]
     denyWrite: readonly string[]
   },
@@ -3246,6 +3279,7 @@ export async function grantWindowsAclPersistent(
   const stdin = JSON.stringify({
     read: opts.read,
     write: opts.write,
+    ...(opts.create?.length && { create: opts.create }),
     denyRead: opts.denyRead,
     denyWrite: opts.denyWrite,
   })
@@ -3269,7 +3303,7 @@ export async function grantWindowsAclPersistent(
   )
   if (r.status !== 0) {
     throw new WindowsSandboxError(
-      'acl_grant_failed',
+      r.status === 27 ? 'acl_write_dac_denied' : 'acl_grant_failed',
       `srt-win acl grant --persistent exited ${r.status} ` +
         (r.status === 2 ? '(partial — some inputs skipped)' : '(failed)') +
         `: ${r.stderr || r.stdout}`,
@@ -4494,7 +4528,7 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
     )
   }
 
-  // The two-hop runner starts with a FRESH `srt-sandbox` profile
+  // The two-hop runner starts with a FRESH `theora-sandbox` profile
   // env (`lpEnvironment = NULL` + `LOGON_WITH_PROFILE`), so the
   // broker process's environment never reaches the child. The
   // returned `env` is the spawn env for the broker (srt-win)
@@ -4614,7 +4648,7 @@ export function windowsInstallInstructions(
     `Windows sandbox needs a one-time install (one UAC prompt):\n` +
     windowsInstallCommandLines(windowsInstallFlags(ctx ?? {}, force)) +
     `No logout is needed: the WFP filter keys on the dedicated ` +
-    `\`srt-sandbox\` user's SID, so your network is unaffected.`
+    `\`theora-sandbox\` user's SID, so your network is unaffected.`
   )
 }
 
@@ -4750,6 +4784,37 @@ function interpretDependencyProbes(
     warnings.push(WINDOWS_ALLOW_LOOPBACK_EFFECT)
   }
 
+  if (fenced) {
+    const permit = ws.portRange
+    const pool = ws.dynamicPortRange
+    const configured = install.proxyPortRange
+    const reinstall = windowsInstallCommand(install, true)
+    if (!permit || !pool) {
+      errors.push(
+        `Cannot determine the installed WFP permit and dynamic TCP ranges. Update srt-win and re-run: ${reinstall}`,
+      )
+    } else if (
+      configured &&
+      configured[0] <= pool[1] &&
+      pool[0] <= configured[1]
+    ) {
+      errors.push(
+        `windows.proxyPortRange ${configured.join('-')} overlaps the Windows dynamic TCP range ${pool.join('-')}. Remove it or choose a disjoint range and reinstall.`,
+      )
+    } else if (permit[0] <= pool[1] && pool[0] <= permit[1]) {
+      errors.push(
+        `Installed WFP permit ${permit.join('-')} overlaps the Windows dynamic TCP range ${pool.join('-')}. Re-run: ${reinstall}`,
+      )
+    } else if (
+      configured &&
+      (configured[0] < permit[0] || configured[1] > permit[1])
+    ) {
+      errors.push(
+        `windows.proxyPortRange ${configured.join('-')} must be within the installed WFP permit ${permit.join('-')}. Omit it or re-run: ${reinstall}`,
+      )
+    }
+  }
+
   return result()
 }
 
@@ -4798,6 +4863,10 @@ export function checkWindowsDependencies(
  */
 export async function checkWindowsDependenciesAsync(
   opts: WindowsInstallContext & { srtWin?: SrtWinSpawn } = {},
+  onUser?: (
+    user: WindowsSandboxUserStatus,
+    permit?: readonly [number, number],
+  ) => void,
 ): Promise<SandboxDependencyCheck> {
   let srtWin: SrtWinSpawn
   try {
@@ -4810,5 +4879,10 @@ export async function checkWindowsDependenciesAsync(
     getWindowsSandboxUserStatusAsync({ srtWin }),
     getWindowsWfpStatusAsync({ sublayerGuid: opts.sublayerGuid, srtWin }),
   ])
+  if (user.status === 'fulfilled')
+    onUser?.(
+      user.value,
+      wfp.status === 'fulfilled' ? wfp.value.portRange : undefined,
+    )
   return interpretDependencyProbes(opts, user, () => wfp)
 }

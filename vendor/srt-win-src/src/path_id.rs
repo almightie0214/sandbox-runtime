@@ -144,6 +144,26 @@ pub fn strip_extended_prefix(p: &str) -> &str {
     p
 }
 
+/// Expand 8.3 components without resolving away the spelling of a
+/// junction. A final path obtained from the open handle alone would
+/// identify only the new destination.
+pub(crate) fn long_spelling(path: &str) -> Result<String> {
+    use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+    let wide = wstr(path);
+    let mut buf = vec![0u16; wide.len() + 16];
+    loop {
+        let n = unsafe { GetLongPathNameW(pcwstr(&wide), Some(&mut buf)) } as usize;
+        if n == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("expand short names in '{path}'"));
+        }
+        if n < buf.len() {
+            return String::from_utf16(&buf[..n]).context("invalid UTF-16 in long path");
+        }
+        buf.resize(n, 0);
+    }
+}
+
 /// Resolve `path` to its kernel-canonical form via
 /// `GetFinalPathNameByHandleW` (handles symlinks, junctions, 8.3
 /// short names, drive-letter case). Returns the `\\?\`-prefixed

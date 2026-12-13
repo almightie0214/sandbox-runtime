@@ -4,15 +4,15 @@
 //!
 //! TWO stores, split by scope and by writer:
 //!
-//! - SESSION store (`%LOCALAPPDATA%\sandbox-runtime\state.db`,
+//! - SESSION store (`%LOCALAPPDATA%\theora-sandbox\state.db`,
 //!   per-user): brokers / ace_holders / working_aces, and the
 //!   holderless `persistent_*` tables of `crate::persist`. These rows
 //!   DRIVE ACL mutations on the owning user's files, so they are
 //!   only trustworthy while only that user (and admins) can write
 //!   them — the directory is stamped real-user-only on every open.
-//! - MACHINE state (`HKLM\SOFTWARE\sandbox-runtime` — see
+//! - MACHINE state (`HKLM\SOFTWARE\theora-sandbox` — see
 //!   `crate::reg` — plus the `ca\` key material under
-//!   `%ProgramData%\sandbox-runtime`): install-owned, admin-written,
+//!   `%ProgramData%\theora-sandbox`): install-owned, admin-written,
 //!   read unprivileged. Not this module's concern beyond
 //!   [`machine_store_dir`] and the recompose ambient fold-in.
 //!
@@ -127,6 +127,14 @@ CREATE TABLE IF NOT EXISTS placeholders (
 -- Write roots whose grant is kept between sessions (`persist.rs`):
 -- the root's capability SID, keyed by canonical path, valid for the
 -- object with this file id. No holders: removed by `acl forget`.
+CREATE TABLE IF NOT EXISTS create_roots (
+  canonical_path TEXT PRIMARY KEY, file_id BLOB NOT NULL, capability_sid TEXT NOT NULL,
+  sandbox_sid TEXT NOT NULL, group_sid TEXT NOT NULL, added INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS create_children (
+  root TEXT NOT NULL REFERENCES create_roots(canonical_path) ON DELETE CASCADE,
+  name TEXT NOT NULL, file_id INTEGER NOT NULL, PRIMARY KEY(root, name)
+);
 CREATE TABLE IF NOT EXISTS persistent_roots (
   canonical_path TEXT PRIMARY KEY,
   file_id        BLOB NOT NULL,
@@ -462,7 +470,7 @@ fn live_holders_with(
 /// A waitable handle on the live process `pid` if it is recorded as a
 /// session; `None` if it is not recorded or gone (the command then holds
 /// for itself); an error if it is recorded, alive and cannot be watched.
-pub fn watch_session(pid: u32) -> Result<Option<crate::util::OwnedHandle>> {
+pub fn watch_session(pid: u32) -> Result<Option<(crate::util::OwnedHandle, Option<String>)>> {
     let Ok(Some(conn)) = open_db_ro() else {
         return Ok(None);
     };
@@ -508,7 +516,7 @@ pub fn watch_session(pid: u32) -> Result<Option<crate::util::OwnedHandle>> {
     if created != recorded || unsafe { WaitForSingleObject(h.raw(), 0) } == WAIT_OBJECT_0 {
         return Ok(None);
     }
-    Ok(Some(h))
+    Ok(Some((h, guard_sid(&conn, pid)?)))
 }
 
 /// Open (creating if needed) the per-user SESSION DB. Stamps the
@@ -528,7 +536,7 @@ pub fn open_db() -> Result<Connection> {
     // granted root. `SetNamedSecurityInfoW` is
     // idempotent, so re-stamping an already-correct dir is a no-op.
     // Best-effort: if it fails we proceed (the `%LOCALAPPDATA%`
-    // default DACL already excludes the separate `srt-sandbox`
+    // default DACL already excludes the separate `theora-sandbox`
     // user; the explicit stamp + sandbox-users DENY below is
     // belt-and-braces against a working-tree ALLOW grant covering
     // this directory) and warn so the test harness can assert. We
@@ -587,13 +595,20 @@ pub fn open_db() -> Result<Connection> {
 }
 
 /// Filter on `release_aces` for the deny-ACE lifecycle.
-pub const KIND_DENY: &[&str] = &["deny", "deny_fdc", "deny_delete", KIND_DENY_SATISFIED];
+pub const KIND_DENY: &[&str] = &[
+    "deny",
+    "deny_fdc",
+    "deny_delete",
+    KIND_DENY_SATISFIED,
+    "session_write",
+    "session_fdc",
+];
 /// A read deny that could not be written (access denied) on an object
 /// whose own access list gave the sandbox account no read at the time.
 /// No ACE and no `working_aces` row stand behind the row.
 pub const KIND_DENY_SATISFIED: &str = "deny_satisfied";
 /// Filter on `release_aces` for the grant lifecycle.
-pub const KIND_GRANT: &[&str] = &["grant"];
+pub const KIND_GRANT: &[&str] = &["grant", "traverse"];
 /// Holder rows with no ACE behind them: a session is running on a kept
 /// write root (`kept_root`) or exists at all (`profile`). They go when the
 /// session releases, or when crash recovery finds the holder dead.
@@ -839,9 +854,9 @@ pub(crate) fn open_memory_db_for_tests() -> Connection {
     .expect("in-memory session database")
 }
 
-/// The machine-wide store dir: `%ProgramData%\sandbox-runtime` —
+/// The machine-wide store dir: `%ProgramData%\theora-sandbox` —
 /// since the move of credential/marker/identity/CA-record/ambient
-/// state to `HKLM\SOFTWARE\sandbox-runtime` ([`crate::reg`]), this
+/// state to `HKLM\SOFTWARE\theora-sandbox` ([`crate::reg`]), this
 /// hosts only the managed CA key material (`ca\`), which must stay
 /// on the filesystem because the broker's unelevated
 /// generate-if-absent self-heal rewrites it. Created (and ACL'd) by
@@ -852,7 +867,7 @@ pub fn machine_store_dir() -> Result<PathBuf> {
     state_dir_from_base(std::env::var_os("ProgramData"), "ProgramData")
 }
 
-/// The per-user SESSION dir: `%LOCALAPPDATA%\sandbox-runtime` —
+/// The per-user SESSION dir: `%LOCALAPPDATA%\theora-sandbox` —
 /// ACL-bookkeeping state (`state.db`: brokers/holders/working
 /// ACEs). Per-user by design: these rows DRIVE ACL mutations on the
 /// owning user's files, so they must only be writable by that user
@@ -872,7 +887,7 @@ fn state_dir_from_base(base: Option<std::ffi::OsString>, var: &str) -> Result<Pa
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| anyhow!("{var} not set or empty"))?;
-    let dir = base.join("sandbox-runtime");
+    let dir = base.join("theora-sandbox");
     if !dir.is_absolute() {
         bail!(
             "state-DB directory '{}' is not absolute \
@@ -1077,6 +1092,102 @@ impl Locked {
         Ok(())
     }
 
+    /// A random restricting SID unique to this holder. A DENY for it
+    /// does not match any other session sharing the sandbox account.
+    pub fn session_writes(&self, targets: &[(String, SbAce)]) -> Result<Option<String>> {
+        let writes: Vec<_> = targets
+            .iter()
+            .filter(|(_, a)| *a == SbAce::Deny(acl::DenyMask::WriteDeny))
+            .collect();
+        if writes.is_empty() {
+            return Ok(None);
+        }
+        self.register_broker()?;
+        let pid = self.holder_pid.0;
+        let sid = match guard_sid(&self.conn, pid)? {
+            Some(s) => s,
+            None => crate::persist::new_session_deny_sid()?,
+        };
+        let mut seen = std::collections::HashSet::new();
+        for (p, _) in writes {
+            let (_, links, dir) = path_id::capture_id_and_links(p)?;
+            if !dir && links > 1 {
+                bail!("denyWrite '{p}' has multiple hard links");
+            }
+            for (path, kind) in [
+                (Some(p.clone()), "session_write"),
+                (path_id::canonical_parent_of(p), "session_fdc"),
+            ] {
+                let Some(path) = path else { continue };
+                if !seen.insert((path.clone(), kind)) {
+                    continue;
+                }
+                self.conn.execute("INSERT OR IGNORE INTO ace_holders(canonical_path,kind,pid,want_mask) VALUES (?,?,?,?)",params![path,kind,pid,sid])?;
+                acl::session_entry(&path, &sid, kind, true)
+                    .with_context(|| format!("denyWrite '{path}'"))?;
+            }
+        }
+        Ok(Some(sid))
+    }
+
+    /// Add precisely traverse and attribute-read, once per parent and
+    /// with the same lifetimes as the grants needing that parent.
+    pub fn grant_ancestors(&self, targets: &[(String, bool)], sandbox: &str) -> Result<()> {
+        let mut visited = std::collections::HashSet::new();
+        let mut registered = false;
+        for (p, _) in targets {
+            for dir in std::path::Path::new(p).ancestors().skip(1) {
+                let path = dir.to_string_lossy().into_owned();
+                if !visited.insert(path.clone()) {
+                    break;
+                }
+                let prior:Option<String>=self.conn.query_row("SELECT want_mask FROM ace_holders WHERE canonical_path=? AND kind='traverse' LIMIT 1",[&path],|r|r.get(0)).optional()?;
+                let id = match path_id::capture_file_id(&path) {
+                    Ok(id) => id,
+                    Err(_) => continue,
+                };
+                let entry = crate::persist::MarkerRoot {
+                    path: path.clone(),
+                    file_id: id,
+                    create: false,
+                }
+                .encode();
+                if let Some(old) = prior {
+                    if old != entry {
+                        bail!("ancestor '{path}' changed while held");
+                    }
+                } else {
+                    let Ok(aces) = acl::read_aces(&path) else {
+                        continue;
+                    };
+                    if aces.iter().any(|a| {
+                        !a.deny
+                            && a.flags & 8 == 0
+                            && (a.sid == sandbox
+                                || matches!(
+                                    a.sid.as_str(),
+                                    "S-1-1-0" | "S-1-5-11" | "S-1-5-32-545"
+                                ))
+                            && a.mask & 0xa0 == 0xa0
+                    }) {
+                        continue;
+                    }
+                    if let Err(e) = acl::open_to_write_dacl(&path) {
+                        eprintln!("srt-win: cannot grant traversal on '{path}': {e:#}");
+                        continue;
+                    }
+                }
+                if !registered {
+                    self.register_broker()?;
+                    registered = true;
+                }
+                self.conn.execute("INSERT OR IGNORE INTO ace_holders(canonical_path,kind,pid,want_mask) VALUES (?,'traverse',?,?)",params![path,self.holder_pid.0,entry])?;
+                acl::session_entry(&path, sandbox, "traverse", true)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Drop the holder's kept-grant holds (its session, or its one
     /// command, is ending). The broker row goes with the last hold of
     /// any kind.
@@ -1090,7 +1201,7 @@ impl Locked {
         if self.my_ace_holds(None)?.is_empty() {
             self.unregister_broker()?;
         }
-        Ok(())
+        crate::create::retry_unheld(&self.conn)
     }
 
     /// The live sessions, other than the holder's own, that run on a
@@ -1263,6 +1374,90 @@ impl Locked {
         })
     }
 
+    /// Canonicalization would otherwise follow a newly substituted
+    /// junction and miss the old grant under the original spelling.
+    pub fn check_read_spelling(&self, raw: &str, canonical: &str) -> Result<()> {
+        let absolute = std::path::absolute(raw)?;
+        let raw_path = absolute.to_str().context("non-Unicode read grant path")?;
+        let key = |s: &str| {
+            path_id::strip_extended_prefix(s)
+                .trim_start_matches('\\')
+                .to_lowercase()
+        };
+        let requested = key(raw_path);
+        let resolved = key(canonical);
+        if requested == resolved {
+            return Ok(());
+        }
+        let paths: Vec<String> = query_vec(
+            &self.conn,
+            "SELECT canonical_path FROM working_aces WHERE kind='grant'",
+            [],
+            |r| r.get(0),
+        )?;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let expanded = key(&path_id::long_spelling(raw_path)?);
+        if expanded != resolved
+            && paths.iter().any(|p| {
+                let held = key(p);
+                held == requested || held == expanded
+            })
+        {
+            bail!("'{raw}': 그 경로의 파일이 바뀌었습니다 (reparse point or redirected path)");
+        }
+        Ok(())
+    }
+
+    fn replace_read_file(&self, canon: &str, old: FileId, cur: FileId) -> Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        for p in std::path::Path::new(canon).ancestors() {
+            if std::fs::symlink_metadata(p)?.file_attributes() & 0x400 != 0 {
+                bail!("reparse point '{}'", p.display());
+            }
+        }
+        let mut roots = crate::persist::kept_roots(&self.conn)?;
+        roots.extend(crate::create::paths(&self.conn)?);
+        roots.extend(query_vec(
+            &self.conn,
+            "SELECT canonical_path FROM working_aces WHERE kind='grant' AND mask='modify'",
+            [],
+            |r| r.get::<_, String>(0),
+        )?);
+        if crate::persist::covering_root(&roots, canon).is_some() {
+            bail!("inside a sandbox write root");
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let only_read: bool = tx.query_row(
+            "SELECT mask='read' FROM working_aces WHERE canonical_path=? AND kind='grant'",
+            [canon],
+            |r| r.get(0),
+        )?;
+        if !only_read || path_id::capture_file_id(canon)? != cur {
+            bail!("not a stable read-only replacement");
+        }
+        match path_id::locate_by_file_id(&old) {
+            path_id::Located::Gone => {
+                for table in ["working_aces", "ace_holders"] {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE canonical_path=? AND kind='grant'"),
+                        [canon],
+                    )?;
+                }
+            }
+            path_id::Located::At(at) if at != canon && path_id::capture_file_id(&at)? == old => {
+                // Retain the old holders against the relocated identity.
+                for table in ["working_aces", "ace_holders"] {
+                    tx.execute(&format!("UPDATE {table} SET canonical_path=? WHERE canonical_path=? AND kind='grant'"),params![at,canon])?;
+                }
+            }
+            _ => bail!("previous file could not be located"),
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Disk-first single-ACE converge. Record-first upsert (holder
     /// row plus `working_aces` row) then [`recompose_at`] so a
     /// crash between leaves a row whose ACE hasn't been written —
@@ -1298,11 +1493,14 @@ impl Locked {
         if let Some(fid) = &prior
             && FileId::from_bytes(fid)? != cur_id
         {
-            bail!(
-                "'{canon}': file_id changed since prior {} — path \
-                 was substituted (refusing)",
-                want.kind()
-            );
+            if want != SbAce::Grant(acl::GrantMask::ReadOnly) || is_dir || links != 1 {
+                bail!(
+                    "'{canon}': 그 경로의 파일이 바뀌었습니다 (file_id changed since prior {} — path was substituted, refusing)",
+                    want.kind()
+                );
+            }
+            self.replace_read_file(canon,FileId::from_bytes(fid)?,cur_id)
+                .with_context(||format!("'{canon}': 그 경로의 파일이 바뀌었습니다 (file_id changed since prior grant)"))?;
         }
         // Holder row first (`want_mask` is THIS holder's request,
         // independent of what other holders want — `effective_ace`
@@ -1650,6 +1848,20 @@ fn delete_holder(conn: &Connection, holder: Option<i64>, canon: &str, kind: &str
     Ok(())
 }
 
+fn guard_sid(conn: &Connection, pid: u32) -> Result<Option<String>> {
+    let sid: Option<String> = conn.query_row(
+        "SELECT want_mask FROM ace_holders WHERE pid=? AND kind IN ('session_write','session_fdc') LIMIT 1",
+        [pid], |r|r.get(0)
+    ).optional()?;
+    if sid
+        .as_deref()
+        .is_some_and(|s| !crate::persist::is_session_deny_sid(s))
+    {
+        bail!("invalid session deny SID");
+    }
+    Ok(sid)
+}
+
 /// Release `holder`'s hold on `(canon, kind)` (`None`: a holderless
 /// row). Where the ACE is now is established before any row changes,
 /// and the row changes commit only after the converge succeeded.
@@ -1662,6 +1874,44 @@ fn release_hold(
     disk: &Disk,
     force: bool,
 ) -> Result<AceRelease> {
+    if let Some(pid) = holder
+        && matches!(kind, "session_write" | "session_fdc" | "traverse")
+    {
+        let value: String = conn.query_row(
+            "SELECT want_mask FROM ace_holders WHERE canonical_path=? AND kind=? AND pid=?",
+            params![canon, kind, pid],
+            |r| r.get(0),
+        )?;
+        if kind == "traverse" {
+            let other:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM ace_holders WHERE canonical_path=? AND kind='traverse' AND pid<>?)",params![canon,pid],|r|r.get(0))?;
+            if !other {
+                let id = crate::persist::MarkerRoot::decode(&value)?.file_id;
+                let at = if path_id::capture_file_id(canon).ok() == Some(id) {
+                    Some(canon.to_string())
+                } else {
+                    match path_id::locate_by_file_id(&id) {
+                        path_id::Located::At(p) => Some(p),
+                        path_id::Located::Gone => None,
+                        _ => return Ok(AceRelease::Unreadable),
+                    }
+                };
+                if let Some(p) = at {
+                    acl::session_entry(&p, sandbox_sid, kind, false)?;
+                }
+            }
+        } else {
+            if !crate::persist::is_session_deny_sid(&value) {
+                bail!("invalid holder deny SID");
+            }
+            if let Err(e) = acl::session_entry(canon, &value, kind, false)
+                && !path_id::is_not_found(&e)
+            {
+                return Err(e);
+            }
+        }
+        delete_holder(conn, holder, canon, kind)?;
+        return Ok(AceRelease::Revoked);
+    }
     let row: Option<(Vec<u8>, String)> = conn
         .prepare_cached(
             "SELECT file_id, mask FROM working_aces \
@@ -1784,6 +2034,9 @@ fn crash_recovery(conn: &Connection, force: bool) -> Result<RecoveryReport> {
     let report = recover_with(conn, sb.as_deref(), &DISK, force)?;
     // Persistent-grant DACL writes that were started and not seen to
     // finish (they have no holder, so nothing above covers them).
+    if let Err(e) = crate::create::retry_unheld(conn) {
+        eprintln!("srt-win: WARNING: {e:#}");
+    }
     crate::persist::replay_pending(conn);
     Ok(report)
 }
@@ -1997,7 +2250,7 @@ fn listed_alive(all: &std::collections::HashMap<u32, i64>, pid: u32, recorded: i
 /// [`is_process_alive`] over ONE reading of the process list, for a query
 /// that judges a holder per row. Fails, rather than guess, if the list
 /// cannot be read.
-fn alive_by_one_snapshot() -> Result<impl Fn(u32, i64) -> bool> {
+pub(crate) fn alive_by_one_snapshot() -> Result<impl Fn(u32, i64) -> bool> {
     let all = process_create_times().context(
         "cannot tell which sandbox sessions are running (the system's process list could \
          not be read); nothing was changed",
@@ -2186,7 +2439,7 @@ mod tests {
         );
         assert_eq!(
             ok.unwrap(),
-            PathBuf::from(r"C:\Users\u\AppData\Local\sandbox-runtime")
+            PathBuf::from(r"C:\Users\u\AppData\Local\theora-sandbox")
         );
     }
 
@@ -2275,6 +2528,158 @@ mod tests {
 
     const TREE: &str = r"\\?\C:\tree";
     const SECRET: &str = r"\\?\C:\tree\secret";
+    #[test]
+    fn fork_session_entries_are_independent_and_do_not_list_parents() {
+        with_mem_db(|db| {
+            let dir = std::env::temp_dir().join(crate::persist::new_capability_sid().unwrap());
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join("private.txt");
+            std::fs::write(&file, b"data").unwrap();
+            let path = path_id::canonicalize_path(file.to_str().unwrap())
+                .unwrap()
+                .0;
+            let parent = path_id::canonical_parent_of(&path).unwrap();
+            let sid = "S-1-5-21-8-4-1-1002";
+            acl::session_entry(&parent, sid, "traverse", true).unwrap();
+            let ace = acl::read_aces(&parent)
+                .unwrap()
+                .into_iter()
+                .find(|a| a.sid == sid)
+                .unwrap();
+            assert_eq!((ace.mask, ace.flags), (0xa0, 0));
+            let target = [(path.clone(), SbAce::Deny(acl::DenyMask::WriteDeny))];
+            let me = db.holder_pid;
+            let own = db.session_writes(&target).unwrap().unwrap();
+            let mut other = std::process::Command::new("cmd.exe")
+                .args(["/d", "/q"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            db.holder_pid = HolderPid(other.id());
+            let second = db.session_writes(&target).unwrap().unwrap();
+            assert_ne!(own, second);
+            let entries = || acl::read_aces(&path).unwrap();
+            assert!(!entries().iter().any(|a| a.sid == sid));
+            assert!(entries().iter().any(|a| a.sid == own && a.deny));
+            assert!(entries().iter().any(|a| a.sid == second && a.deny));
+            assert_eq!(db.release_aces(sid, KIND_DENY).unwrap().1, 0);
+            drop(other.stdin.take());
+            other.wait().unwrap();
+            assert!(!entries().iter().any(|a| a.sid == second));
+            assert!(entries().iter().any(|a| a.sid == own));
+            db.holder_pid = me;
+            assert_eq!(db.release_aces(sid, KIND_DENY).unwrap().1, 0);
+            assert!(!entries().iter().any(|a| a.sid == own));
+            acl::session_entry(&parent, sid, "traverse", false).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn fork_junction_cannot_redirect_a_live_read_grant() {
+        with_mem_db(|db| {
+            let root = std::env::temp_dir().join(crate::persist::new_capability_sid().unwrap());
+            let tool = root.join("bin");
+            let other = root.join("other");
+            std::fs::create_dir_all(&tool).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            for dir in [&tool, &other] {
+                std::fs::write(dir.join("worker.exe"), b"tool").unwrap();
+            }
+            let raw = tool.join("worker.exe");
+            let canon = path_id::canonicalize_path(raw.to_str().unwrap()).unwrap().0;
+            // Use the actual short spelling where the volume supplies
+            // one. Both spellings must still work before the redirection.
+            let short = crate::profile::short_path(raw.to_str().unwrap()).unwrap();
+            let sid = "S-1-5-21-8-4-1-1002";
+            db.register_broker().unwrap();
+            let _ = db
+                .ensure_ace(&canon, SbAce::Grant(acl::GrantMask::ReadOnly), sid)
+                .unwrap();
+            db.check_read_spelling(&short, &canon).unwrap();
+            std::fs::rename(&tool, root.join("old")).unwrap();
+            let result = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&tool)
+                .arg(&other)
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            let (redirected, _) = path_id::canonicalize_path(raw.to_str().unwrap()).unwrap();
+            assert_ne!(canon, redirected);
+            for spelling in [raw.to_str().unwrap(), short.as_str(), canon.as_str()] {
+                let err = db.check_read_spelling(spelling, &redirected).unwrap_err();
+                assert!(err.to_string().contains(spelling), "{err:#}");
+            }
+            std::fs::remove_dir(&tool).unwrap();
+            assert_eq!(db.release_aces(sid, KIND_GRANT).unwrap().1, 0);
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn fork_replace_only_regular_read_grant_outside_write_roots() {
+        with_mem_db(|db| {
+            let dir = std::env::temp_dir().join(crate::persist::new_capability_sid().unwrap());
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join("tool.exe");
+            let old = dir.join("old.exe");
+            std::fs::write(&file, b"old").unwrap();
+            let path = path_id::canonicalize_path(file.to_str().unwrap())
+                .unwrap()
+                .0;
+            let read = SbAce::Grant(acl::GrantMask::ReadOnly);
+            let sid = "S-1-5-21-8-4-1-1002";
+            db.register_broker().unwrap();
+            let _ = db.ensure_ace(&path, read, sid).unwrap();
+            std::fs::rename(&file, &old).unwrap();
+            std::fs::write(&file, b"new").unwrap();
+            let parent = path_id::canonical_parent_of(&path).unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO working_aces VALUES (?,'grant',?,'modify')",
+                    params![
+                        parent,
+                        path_id::capture_file_id(&parent)
+                            .unwrap()
+                            .as_bytes()
+                            .as_slice()
+                    ],
+                )
+                .unwrap();
+            assert!(db.ensure_ace(&path, read, sid).is_err());
+            db.conn
+                .execute("DELETE FROM working_aces WHERE canonical_path=?", [parent])
+                .unwrap();
+            let before = db.holder_pid;
+            let mut other = std::process::Command::new("cmd.exe")
+                .args(["/d", "/q"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            db.holder_pid = HolderPid(other.id());
+            db.register_broker().unwrap();
+            let _ = db.ensure_ace(&path, read, sid).unwrap();
+            let has = |p: &std::path::Path| {
+                acl::read_aces(p.to_str().unwrap())
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.sid == sid)
+            };
+            assert!(has(&file) && has(&old));
+            assert_eq!(db.release_aces(sid, KIND_GRANT).unwrap().1, 0);
+            drop(other.stdin.take());
+            other.wait().unwrap();
+            assert!(!has(&file) && has(&old));
+            db.holder_pid = before;
+            assert_eq!(db.release_aces(sid, KIND_GRANT).unwrap().1, 0);
+            assert!(!has(&old));
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
     const SID: &str = "S-1-5-21-1";
 
     /// Every probe answers "all good".

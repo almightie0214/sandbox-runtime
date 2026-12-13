@@ -23,7 +23,7 @@
 //! `CreateProcessAsUserW` was observed to resolve `CurrentUser` (both
 //! `HKCU` and crypt32's logical `CurrentUser` store) to the **host
 //! process's** hive, not the sandbox user's — despite the token's user
-//! SID being `srt-sandbox` and `HKU\<srt-sandbox-SID>` being mounted
+//! SID being `theora-sandbox` and `HKU\<theora-sandbox-SID>` being mounted
 //! and containing the runner's write. On Windows 11 desktop the same
 //! sequence resolves to the sandbox user's hive and the cert is
 //! visible (verified by direct probe). The `HKU\<SID>` write here is
@@ -39,7 +39,7 @@
 //!
 //! **Lifecycle = sandbox-user lifecycle.** Called once from `srt-win
 //! user trust-ca` via a one-shot
-//! `CreateProcessWithLogonW(srt-sandbox, "srt-win runner")` with
+//! `CreateProcessWithLogonW(theora-sandbox, "srt-win runner")` with
 //! [`crate::runner::RunnerCmd::InstallCa`]. The cert lives in the
 //! **sandbox user's** hive — isolated from the real user — and is
 //! removed when `srt-win uninstall` calls `DeleteProfileW`. `srt-win

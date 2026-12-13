@@ -476,7 +476,7 @@ export type GeneratedCa = {
  * (`ensurePersistentWindowsCa`).
  *
  * @param opts.cn subject/issuer commonName. Default
- *   `'sandbox-runtime ephemeral CA'`.
+ *   `'theora-sandbox ephemeral CA'`.
  * @param opts.validityDays certificate `notAfter` in days from now.
  *   Default 825 (the CA/B Forum limit for publicly-trusted leaves; not
  *   binding on a private CA, but a reasonable rotation horizon).
@@ -491,8 +491,8 @@ export function generateCa(
   cert.validity.notBefore = daysFromNow(-1)
   cert.validity.notAfter = daysFromNow(opts.validityDays ?? 825)
   const subject = [
-    { name: 'commonName', value: opts.cn ?? 'sandbox-runtime ephemeral CA' },
-    { name: 'organizationName', value: 'sandbox-runtime' },
+    { name: 'commonName', value: opts.cn ?? 'theora-sandbox ephemeral CA' },
+    { name: 'organizationName', value: 'theora-sandbox' },
   ]
   cert.setSubject(subject)
   cert.setIssuer(subject)

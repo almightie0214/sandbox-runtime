@@ -251,7 +251,7 @@ describe('tls-terminate-proxy: end-to-end with ephemeral CA', () => {
       const parsed = JSON.parse(r.body)
       expect(parsed.echoed).toBe('from-ephemeral')
       expect(parsed.path).toBe('/hello?a=1')
-      expect(r.stderr).toMatch(/issuer:.*sandbox-runtime ephemeral CA/)
+      expect(r.stderr).toMatch(/issuer:.*theora-sandbox ephemeral CA/)
     } finally {
       await new Promise<void>(r => proxy.close(() => r()))
       await new Promise<void>(r => upstream.close(() => r()))
@@ -409,7 +409,7 @@ describe('tls-terminate-proxy: per-host termination opt-out (mTLS upstream)', ()
       }
       // The cert curl saw was the upstream's real one, not a MITM leaf.
       expect(r.stderr).toMatch(/issuer:.*srt-test-ca/)
-      expect(r.stderr).not.toMatch(/sandbox-runtime ephemeral CA/)
+      expect(r.stderr).not.toMatch(/theora-sandbox ephemeral CA/)
       expect(seen).toContainEqual(['127.0.0.1', upstreamPort])
     } finally {
       await new Promise<void>(r => proxy.close(() => r()))
@@ -539,7 +539,7 @@ describe('tls-terminate-proxy: extraCaCertPaths lets the client verify an exclud
       expect(r.body).toBe('site-local ok')
       // curl saw the upstream's REAL certificate, not a MITM leaf.
       expect(r.stderr).toMatch(/issuer:.*srt-test-ca/)
-      expect(r.stderr).not.toMatch(/sandbox-runtime ephemeral CA/)
+      expect(r.stderr).not.toMatch(/theora-sandbox ephemeral CA/)
     } finally {
       await new Promise<void>(r => proxy.close(() => r()))
       await disposeMitmCA(mitmCA)
@@ -562,7 +562,7 @@ describe('tls-terminate-proxy: extraCaCertPaths lets the client verify an exclud
       expect(r.exit).toBe(0)
       expect(r.status).toBe(200)
       // On the terminated path curl saw the proxy-minted leaf.
-      expect(r.stderr).toMatch(/sandbox-runtime ephemeral CA/)
+      expect(r.stderr).toMatch(/theora-sandbox ephemeral CA/)
     } finally {
       await new Promise<void>(r => proxy.close(() => r()))
       await disposeMitmCA(mitmCA)

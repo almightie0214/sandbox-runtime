@@ -449,6 +449,39 @@ fn list_dir_raw(h: HANDLE) -> Result<Vec<RawEntry>> {
     Ok(out)
 }
 
+/// Directory identities returned by Windows, without opening any
+/// pre-existing child or traversing reparse points.
+pub(crate) fn create_listing(h: HANDLE) -> Result<Vec<(String, i64, bool)>> {
+    list_dir_raw(h)?
+        .into_iter()
+        .map(|e| {
+            if !e.valid_name || e.file_id == 0 {
+                bail!("directory entry has no usable name or file ID");
+            }
+            Ok((e.long, e.file_id, e.attrs & ATTR_DIRECTORY != 0))
+        })
+        .collect()
+}
+
+pub(crate) fn open_create_object(
+    path: &str,
+    access: u32,
+    list: bool,
+) -> Result<(OwnedHandle, FileId)> {
+    let o = open_no_follow(
+        path,
+        access | FILE_READ_ATTRIBUTES | if list { FILE_LIST_DIRECTORY } else { 0 },
+    )?;
+    verify_location(&o, path)?;
+    if list && !o.is_dir {
+        bail!("'{path}' is not a directory");
+    }
+    if let Some(reason) = skip_reason(o.attrs, o.is_dir) {
+        bail!("cannot process '{path}': {reason}");
+    }
+    Ok((o.h, o.id))
+}
+
 /// The profile on disk, for [`plan::plan`]. A directory is listed
 /// only after it was opened without following a link, found to be a
 /// plain directory, and found to be where its path says.
@@ -1268,6 +1301,7 @@ pub const CAPABILITIES: &[&str] = &[
     "read-deny-except",
     "exec-holder",
     "profile-retry-stale",
+    "allow-create",
 ];
 
 /// The recorded paths that carry an allow of their own, for working
@@ -1829,7 +1863,28 @@ const COPIES_NAMED: usize = 8;
 /// unusable name has its own access list read and is not gone into, and a
 /// directory with an entry of the group's own is that entry's business.
 fn copies_beneath(dir: &str, ids: &Ids) -> Vec<String> {
-    let group = |sid: &str| is_group_sid(ids, sid);
+    scan_copies(
+        dir,
+        |a| is_group_sid(ids, &a.sid) && !a.deny,
+        |a| is_group_sid(ids, &a.sid),
+    )
+}
+
+/// A separate group entry does not cut off inheritance of a capability,
+/// OWNER RIGHTS or real-user entry. Check all of them down the tree.
+pub(crate) fn write_copies_beneath(dir: &str, ids: &Ids) -> Vec<String> {
+    scan_copies(
+        dir,
+        |a| acl::is_persistent_ace(a, &ids.trustees()),
+        |_| false,
+    )
+}
+
+fn scan_copies(
+    dir: &str,
+    matches: impl Fn(&acl::AceView) -> bool,
+    stops: impl Fn(&acl::AceView) -> bool,
+) -> Vec<String> {
     let mut found = Vec::new();
     let mut pending = vec![dir.to_owned()];
     while let Some(d) = pending.pop() {
@@ -1853,11 +1908,11 @@ fn copies_beneath(dir: &str, ids: &Ids) -> Vec<String> {
                     if plan::descends_for_copies(
                         e.is_dir,
                         e.skip.is_some(),
-                        aces.iter().any(|a| group(&a.sid) && !a.inherited),
+                        aces.iter().any(|a| !a.inherited && stops(a)),
                     ) {
                         pending.push(p.clone());
                     }
-                    aces.iter().any(|a| group(&a.sid) && a.inherited && !a.deny)
+                    aces.iter().any(|a| a.inherited && matches(a))
                 }
                 Err(e) => !path_id::is_not_found(&e),
             };
@@ -3415,7 +3470,7 @@ fn covered(paths: &[Recorded], path: &str) -> bool {
 /// keeps for it (`GetShortPathNameW`), for a value a launcher takes
 /// unquoted. A name the volume keeps no short form of stays as it is;
 /// `None` when the lookup fails.
-fn short_path(path: &str) -> Option<String> {
+pub(crate) fn short_path(path: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::GetShortPathNameW;
     let wide = wstr(path);
     let mut buf = vec![0u16; wide.len() + 16];
@@ -3769,7 +3824,7 @@ mod tests {
     use super::*;
     use crate::acl::{self, AceView};
 
-    const TEST_KEY: &str = r"Software\sandbox-runtime\ProfileGrantTest";
+    const TEST_KEY: &str = r"Software\theora-sandbox\ProfileGrantTest";
     /// A run that drops the exclusions earlier runs added.
     const REPLACE_EXCLUDES: Added<'static> = Added {
         exclude: &[],
@@ -4298,7 +4353,7 @@ mod tests {
     /// without one the test stops there.
     #[test]
     fn a_cargo_home_moved_inside_the_profile_has_its_credentials_protected() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestCargoHome";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestCargoHome";
         let base = scratch("cargohome");
         let prof = base.join("profile");
         write(&prof, r"tools\cargo\credentials.toml");
@@ -5230,7 +5285,7 @@ mod tests {
     /// note still says `StaleAllow`, and copies may be left beneath it.
     #[test]
     fn a_pending_revoke_keeps_its_warning_once_the_entry_itself_is_gone() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestKilledRetry";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestKilledRetry";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout) = granted_documents("killed-retry", KEY, &conn);
         let store = Store {
@@ -5283,7 +5338,7 @@ mod tests {
     /// later forget still takes its entry off.
     #[test]
     fn a_kept_path_only_the_registry_held_stays_on_the_record() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestRegistryOnly";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestRegistryOnly";
         let base = scratch("registry-only");
         let prof = base.join("profile");
         write(&prof, ".npmrc");
@@ -5341,7 +5396,7 @@ mod tests {
 
     #[test]
     fn copies_beneath_names_inherited_copies_and_stops_at_an_entry_of_its_own() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestCopies";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestCopies";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout) = granted_documents("copies", KEY, &conn);
         let docs = canon(&prof.join("Documents"));
@@ -5368,7 +5423,7 @@ mod tests {
 
     #[test]
     fn a_revoke_an_earlier_run_could_not_finish_is_walked_again_and_cannot_write_the_entry_back() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestUnfinished";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestUnfinished";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout) = granted_documents("unfinished", KEY, &conn);
         let store = Store {
@@ -5404,7 +5459,7 @@ mod tests {
 
     #[test]
     fn forget_reports_a_path_on_a_lost_volume_it_could_never_find_again() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestLostVolume";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestLostVolume";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (_prof, _layout) = granted_documents("lost-volume", KEY, &conn);
         let store = Store {
@@ -5428,7 +5483,7 @@ mod tests {
 
     #[test]
     fn a_retry_on_a_budget_is_not_repeated_until_one_is_due() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestRetryDue";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestRetryDue";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout) = granted_documents("retry-due", KEY, &conn);
         let store = Store {
@@ -5449,7 +5504,7 @@ mod tests {
 
     #[test]
     fn copies_left_beneath_stand_in_status_though_the_directory_is_clean() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestBeneath";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestBeneath";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout) = granted_documents("beneath", KEY, &conn);
         let store = Store {
@@ -5485,7 +5540,7 @@ mod tests {
 
     #[test]
     fn a_placeholder_that_left_the_grant_goes_if_empty() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestPlaceholder";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestPlaceholder";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout) = granted_documents("placeholder", KEY, &conn);
         let store = Store {
@@ -5509,7 +5564,7 @@ mod tests {
 
     #[test]
     fn the_record_says_which_operation_last_wrote_it() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestOperation";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestOperation";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout) = granted_documents("operation", KEY, &conn);
         let store = Store {
@@ -5548,7 +5603,7 @@ mod tests {
 
     #[test]
     fn a_recorded_object_that_is_gone_is_dropped_and_holds_no_refresh_back() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestGone";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestGone";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout) = granted_documents("gone", KEY, &conn);
         let store = Store {
@@ -5567,7 +5622,7 @@ mod tests {
 
     #[test]
     fn a_recorded_object_moved_elsewhere_has_its_entry_taken_off_there() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestMoved";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestMoved";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout) = granted_documents("moved", KEY, &conn);
         let store = Store {
@@ -5638,7 +5693,7 @@ mod tests {
 
     #[test]
     fn copies_beneath_reads_a_link_and_does_not_go_into_it() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestCopiesLink";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestCopiesLink";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, _layout) = granted_documents("copieslink", KEY, &conn);
         let store = Store {
@@ -5660,7 +5715,7 @@ mod tests {
 
     #[test]
     fn a_run_resuming_a_cut_short_grant_does_not_redo_what_it_finished() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestResume";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestResume";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout) = granted_documents("resume", KEY, &conn);
         let store = Store {
@@ -5697,7 +5752,7 @@ mod tests {
 
     #[test]
     fn a_read_back_of_what_left_the_plan_finds_only_what_is_there() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestReadBack";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestReadBack";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, _layout) = granted_documents("readback", KEY, &conn);
         let docs = canon(&prof.join("Documents"));
@@ -5722,7 +5777,7 @@ mod tests {
 
     #[test]
     fn a_retry_drops_a_narrowed_path_only_when_it_is_gone_for_good() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestRetryGone";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestRetryGone";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, _layout) = granted_documents("retrygone", KEY, &conn);
         let store = Store {
@@ -5767,7 +5822,7 @@ mod tests {
 
     #[test]
     fn a_revoke_waiting_for_its_volume_stays_reported_across_grants() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestWaiting";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestWaiting";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout) = granted_documents("waiting", KEY, &conn);
         let store = Store {
@@ -5795,7 +5850,7 @@ mod tests {
 
     #[test]
     fn a_retry_covers_a_revoke_that_reaches_an_exclusion_and_removes_its_placeholder() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestRetryOurs";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestRetryOurs";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, _layout, docs) = stale_documents("retryours", KEY, &conn);
         let store = Store {
@@ -5848,7 +5903,7 @@ mod tests {
 
     #[test]
     fn a_retry_revokes_a_noted_path_and_touches_nothing_else() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestRetry";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestRetry";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout, docs) = stale_documents("retry", KEY, &conn);
         let store = Store {
@@ -5873,7 +5928,7 @@ mod tests {
 
     #[test]
     fn a_retry_with_nothing_noted_changes_nothing_and_an_unfinished_run_is_left_alone() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestRetryNone";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestRetryNone";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, _layout) = granted_documents("retrynone", KEY, &conn);
         let store = Store {
@@ -5903,7 +5958,7 @@ mod tests {
 
     #[test]
     fn a_retry_of_a_path_still_in_the_grant_leaves_its_new_entry_on_it() {
-        const KEY: &str = r"Software\sandbox-runtime\ProfileGrantTestRetryPlan";
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestRetryPlan";
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, _layout, docs) = stale_documents("retryplan", KEY, &conn);
         let store = Store {

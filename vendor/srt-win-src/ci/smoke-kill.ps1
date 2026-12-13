@@ -27,8 +27,8 @@ $ErrorActionPreference = 'Stop'
 
 # Fixed test-only sublayer; distinct from the other smoke scripts.
 # Referenced verbatim by the workflow's always()-cleanup step.
-$Sublayer  = '4c1f7a2e-8b9d-4e3a-9f6c-1d7e5a0b8c4f'
-$PortRange = '60080-60089'
+$Sublayer  = '823ab9ee-c5a6-4666-9ec3-98ccad31a08f'
+$PortRange = '48896-49151'
 
 function Run { param([string[]] $argv)
   & $Exe @argv
@@ -141,6 +141,13 @@ try {
   Stop-Process -Id $t.broker -Force
   Assert-Gone -Pids $t.pids -Tag 'K1' -WaitSec 5
 
+  # Direct termination by the caller should also close the inner job.
+  $t = Start-Tree
+  $target = @(Get-TreePids $t.broker | Where-Object { $_.Name -ieq 'cmd.exe' })
+  if ($target.Count -ne 1) { throw 'K3: expected a single cmd child' }
+  Stop-Process -Id $target[0].ProcessId -Force -ErrorAction Stop
+  Assert-Gone -Pids $t.pids -Tag 'K3' -WaitSec 5
+
   # ── K2: graceful broker exit → whole tree gone ────────────────────
   # Short leaf (~7s): the child finishes, the runner returns its
   # exit code, the broker's armed guard no-ops on the already-dead
@@ -157,4 +164,4 @@ finally {
   & $Exe uninstall --sublayer-guid $Sublayer 2>&1 | Out-Null
 }
 
-Write-Host 'smoke-kill: PASS (K1/K2)'
+Write-Host 'smoke-kill: PASS (K1/K2/K3)'

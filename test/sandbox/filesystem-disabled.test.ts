@@ -148,6 +148,22 @@ describe.if(isSupportedPlatform)('filesystem.disabled', () => {
     expect(result.stdout).toBe(marker)
   })
 
+  it('leaves an absent TMPDIR absent and an empty TMPDIR empty', async () => {
+    await SandboxManager.reset()
+    await SandboxManager.initialize(baseConfig(true))
+    const wrapped = await SandboxManager.wrapWithSandbox(
+      'printf %s "${TMPDIR-missing}"',
+    )
+    for (const value of [undefined, '']) {
+      const env = { ...process.env }
+      if (value === undefined) delete env.TMPDIR
+      else env.TMPDIR = value
+      const result = spawnSync(wrapped, { shell: true, encoding: 'utf8', env })
+      expect(result.status).toBe(0)
+      expect(result.stdout).toBe(value ?? 'missing')
+    }
+  })
+
   it('overrides TMPDIR when disabled is false (control)', async () => {
     await SandboxManager.reset()
     await SandboxManager.initialize(baseConfig(false))

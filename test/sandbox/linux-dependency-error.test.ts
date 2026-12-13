@@ -40,7 +40,7 @@ const capabilityProbes = (): unknown[] =>
 
 beforeEach(() => {
   whichSpy = spyOn(which, 'whichSync').mockImplementation(
-    (bin: string) => `/usr/bin/${bin}`,
+    (bin: string) => `/mock-linux-deps/${bin}`,
   )
   applySpy = spyOn(seccomp, 'getApplySeccompBinaryPath').mockReturnValue(
     '/path/to/apply-seccomp',
@@ -50,9 +50,11 @@ beforeEach(() => {
   euidSpy = process.geteuid
     ? spyOn(process, 'geteuid').mockReturnValue(1000)
     : undefined
-  spawnSyncSpy = spyOn(childProcess, 'spawnSync').mockReturnValue(
-    bwrapExiting(0),
-  )
+  spawnSyncSpy = spyOn(childProcess, 'spawnSync').mockReturnValue({
+    status: 0,
+    stdout: 'bubblewrap 0.11.1\n',
+    stderr: '',
+  } as never)
 })
 
 afterEach(() => {
@@ -74,7 +76,7 @@ describe('checkLinuxDependencies', () => {
 
   test('returns error when bwrap missing', () => {
     whichSpy.mockImplementation((bin: string) =>
-      bin === 'bwrap' ? null : `/usr/bin/${bin}`,
+      bin === 'bwrap' ? null : `/mock-linux-deps/${bin}`,
     )
 
     const result = checkLinuxDependencies()
@@ -85,7 +87,7 @@ describe('checkLinuxDependencies', () => {
 
   test('returns error when socat missing', () => {
     whichSpy.mockImplementation((bin: string) =>
-      bin === 'socat' ? null : `/usr/bin/${bin}`,
+      bin === 'socat' ? null : `/mock-linux-deps/${bin}`,
     )
 
     const result = checkLinuxDependencies()
@@ -121,7 +123,7 @@ describe('checkLinuxDependencies', () => {
     () => {
       euidSpy?.mockReturnValue(0)
       whichSpy.mockImplementation((bin: string) =>
-        bin === 'bwrap' ? '/usr/bin/bwrap-wiring' : `/usr/bin/${bin}`,
+        bin === 'bwrap' ? '/usr/bin/bwrap-wiring' : `/mock-linux-deps/${bin}`,
       )
 
       const result = checkLinuxDependencies()
@@ -135,7 +137,7 @@ describe('checkLinuxDependencies', () => {
   test('a missing bwrap is blamed on the binary, not on capabilities', () => {
     euidSpy?.mockReturnValue(0)
     whichSpy.mockImplementation((bin: string) =>
-      bin === 'bwrap' ? null : `/usr/bin/${bin}`,
+      bin === 'bwrap' ? null : `/mock-linux-deps/${bin}`,
     )
 
     const result = checkLinuxDependencies()
@@ -182,9 +184,13 @@ describe('checkLinuxDependencies', () => {
     expect(whichSpy).not.toHaveBeenCalledWith('socat')
   })
 
-  test('explicit bwrapPath: ok when path is executable', () => {
-    // /bin/sh exists and is executable on every Linux system
-    const result = checkLinuxDependencies({ bwrapPath: '/bin/sh' })
+  test('explicit bwrapPath: checks the version of that executable', () => {
+    // An executable on every host. The spawn stub supplies its version.
+    const result = checkLinuxDependencies({ bwrapPath: process.execPath })
+    expect(spawnSyncSpy.mock.calls[0]?.slice(0, 2)).toEqual([
+      process.execPath,
+      ['--version'],
+    ])
 
     expect(result.errors).toEqual([])
     expect(whichSpy).not.toHaveBeenCalledWith('bwrap')
@@ -378,7 +384,7 @@ describe('getLinuxDependencyStatus', () => {
 
   test('reports bwrap unavailable when not installed', () => {
     whichSpy.mockImplementation((bin: string) =>
-      bin === 'bwrap' ? null : `/usr/bin/${bin}`,
+      bin === 'bwrap' ? null : `/mock-linux-deps/${bin}`,
     )
 
     const status = getLinuxDependencyStatus()
@@ -389,7 +395,7 @@ describe('getLinuxDependencyStatus', () => {
 
   test('reports socat unavailable when not installed', () => {
     whichSpy.mockImplementation((bin: string) =>
-      bin === 'socat' ? null : `/usr/bin/${bin}`,
+      bin === 'socat' ? null : `/mock-linux-deps/${bin}`,
     )
 
     const status = getLinuxDependencyStatus()

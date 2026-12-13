@@ -16,21 +16,18 @@
 //! survives and the rewrite is a no-op for same-user children.
 //!
 //! Called by both the **broker** (real user, before
-//! `CreateProcessWithLogonW`) and the **runner** (`srt-sandbox`,
+//! `CreateProcessWithLogonW`) and the **runner** (`theora-sandbox`,
 //! before [`crate::launch::run_lockdown`]) — with DIFFERENT
 //! `extra_allow`:
 //!
 //!   - **broker** passes `Some(real-user-SID)`: the broker runs as
 //!     the real user; adding `<real-user>:FA` lets non-elevated
 //!     sibling tools (debuggers, task managers) open/query it. The
-//!     child runs as `srt-sandbox`, so this ACE does not match the
+//!     child runs as `theora-sandbox`, so this ACE does not match the
 //!     child.
-//!   - **runner** passes `None`: the runner runs as `srt-sandbox`
-//!     and so does the locked-down child. An `srt-sandbox:FA` ACE
-//!     here would let the child `OpenProcess(PROCESS_CREATE_PROCESS,
-//!     runner)` and parent-spawn under the runner's unrestricted
-//!     token — exactly what self-protection exists to close. The
-//!     runner DACL is therefore `[SY, BA, OW:RC]` only.
+//!   - **runner** adds only PROCESS_TERMINATE for the real broker
+//!     account. No matching permission is granted to the sandbox
+//!     account, which also owns the locked-down child.
 //!
 //! The runner reaches itself via the `GetCurrentProcess()`
 //! pseudo-handle (which bypasses the DACL).
@@ -99,6 +96,14 @@ const SID_BUILTIN_ADMINS: &str = "S-1-5-32-544";
 /// `None` (see module doc). Idempotent — safe to call once per
 /// `srt-win exec` / `runner` invocation.
 pub fn install_broker_dacl(extra_allow: Option<&str>) -> Result<()> {
+    protect_process(extra_allow, PROCESS_ALL_ACCESS.0)
+}
+
+pub(crate) fn install_runner_dacl(broker: Option<&str>) -> Result<()> {
+    protect_process(broker, crate::acl::Mask::PROCESS_TERMINATE.bits())
+}
+
+fn protect_process(extra_allow: Option<&str>, mask: u32) -> Result<()> {
     // RAII over `ConvertStringSidToSidW` → freed via `LocalFree` on
     // drop.
     let system = LocalPsid::from_string(SID_SYSTEM)?;
@@ -106,12 +111,11 @@ pub fn install_broker_dacl(extra_allow: Option<&str>) -> Result<()> {
     let owner_rights = LocalPsid::from_string(SID_OWNER_RIGHTS)?;
     let extra = extra_allow.map(LocalPsid::from_string).transpose()?;
 
-    // (sid, mask) — SYSTEM/Admins (and the optional extra SID) get
-    // full access; OWNER_RIGHTS gets READ_CONTROL only.
+    // SYSTEM and Admins get full access. OWNER RIGHTS gets READ_CONTROL only.
     let mut aces: Vec<(windows::Win32::Security::PSID, u32)> = Vec::with_capacity(4);
     aces.push((system.as_psid(), PROCESS_ALL_ACCESS.0));
     if let Some(ref e) = extra {
-        aces.push((e.as_psid(), PROCESS_ALL_ACCESS.0));
+        aces.push((e.as_psid(), mask));
     }
     aces.push((admins.as_psid(), PROCESS_ALL_ACCESS.0));
     aces.push((owner_rights.as_psid(), READ_CONTROL));

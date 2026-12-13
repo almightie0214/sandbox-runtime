@@ -1847,7 +1847,16 @@ describe('finishInTurns', () => {
     try {
       mkdirSync(join(root, 'a', 'b'), { recursive: true })
       writeFileSync(join(root, 'a', 'b', 'id.pem'), '')
-      symlinkSync(join(root, 'a'), join(root, 'link'))
+      const target = join(root, 'a')
+      const link = join(root, 'link')
+      try {
+        symlinkSync(target, link, 'dir')
+      } catch (e) {
+        // A non-elevated Windows account may only create directory junctions.
+        if (!isWindows || (e as NodeJS.ErrnoException).code !== 'EPERM') throw e
+        symlinkSync(target, link, 'junction')
+      }
+      expect(realpathSync(link)).toBe(realpathSync(target))
       const opts = { followSymlinkedDirectories: true, withDirectoryForm: true }
       const pattern = join(root, '**/*.pem')
       const inTurns = await finishInTurns(walkGlobPatternSteps(pattern, opts))
@@ -2305,7 +2314,7 @@ describe.if(isWindows)('expandWindowsFsPaths UNC pass-raw', () => {
 describe('parseWindowsSandboxError', () => {
   it('parses mapped_drive_cwd JSON line among noise', () => {
     const stderr = [
-      'srt-win: launching runner as srt-sandbox (overlay=12 var(s))',
+      'srt-win: launching runner as theora-sandbox (overlay=12 var(s))',
       '{"code":"mapped_drive_cwd","drive":"Z:\\\\","message":"the sandbox cannot start with a mapped/network-drive working directory (Z:\\\\ is DRIVE_REMOTE)"}',
       '',
     ].join('\n')

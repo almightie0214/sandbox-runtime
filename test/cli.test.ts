@@ -34,7 +34,7 @@ function runCli(
     ...(options?.debug ? { SRT_DEBUG: 'true' } : {}),
   }
   // npm exports npm_package_version to its lifecycle scripts, so it is set
-  // whenever the suite runs under `npm test`. The CLI under test is a `srt`
+  // whenever the suite runs under `npm test`. The CLI under test is a `theora-srt`
   // binary a user installed, which has no such variable.
   delete env.npm_package_version
   const result = spawnSync('bun', ['run', getCliPath(), ...args], {
@@ -169,7 +169,7 @@ describe('CLI', () => {
     test('refuses to run when an explicit --settings file does not exist', () => {
       const result = runCli([
         '--settings',
-        '/nonexistent/srt-settings.json',
+        '/nonexistent/theora-srt-settings.json',
         'echo',
         'should-not-run',
       ])
@@ -201,7 +201,7 @@ describe('CLI', () => {
   })
 
   describe('default settings file error handling', () => {
-    // Same rule for the default ~/.srt-settings.json: it is optional, but
+    // Same rule for the default ~/.theora-srt-settings.json: it is optional, but
     // one that is there and does not load must not fall through to the
     // built-in defaults, which are a different config rather than a weaker
     // one — falling back would drop every rule the file did hold.
@@ -218,7 +218,7 @@ describe('CLI', () => {
       withHome(home => {
         // Valid JSON, but missing required network/filesystem fields
         writeFileSync(
-          join(home, '.srt-settings.json'),
+          join(home, '.theora-srt-settings.json'),
           JSON.stringify({ network: {} }),
         )
         const result = runCli(['echo', 'should-not-run'], { home })
@@ -235,7 +235,7 @@ describe('CLI', () => {
       withHome(home => {
         // A file truncated to nothing: falling back to the defaults here
         // would drop rules that were in force before the truncation.
-        writeFileSync(join(home, '.srt-settings.json'), '')
+        writeFileSync(join(home, '.theora-srt-settings.json'), '')
         const result = runCli(['echo', 'should-not-run'], { home })
         expect(result.status).toBe(1)
         expect(result.stderr).toContain('is empty')
@@ -245,7 +245,7 @@ describe('CLI', () => {
 
     test('refuses to run when the default settings file is whitespace only', () => {
       withHome(home => {
-        writeFileSync(join(home, '.srt-settings.json'), '   \n\t  ')
+        writeFileSync(join(home, '.theora-srt-settings.json'), '   \n\t  ')
         const result = runCli(['echo', 'should-not-run'], { home })
         expect(result.status).toBe(1)
         expect(result.stderr).toContain('is empty')
@@ -258,7 +258,7 @@ describe('CLI', () => {
         // A directory where the file should be: readFileSync fails with
         // EISDIR, which is not "no settings file" and must not be treated
         // as one.
-        mkdirSync(join(home, '.srt-settings.json'))
+        mkdirSync(join(home, '.theora-srt-settings.json'))
         const result = runCli(['echo', 'should-not-run'], { home })
         expect(result.status).toBe(1)
         expect(result.stderr).toContain('could not be read')

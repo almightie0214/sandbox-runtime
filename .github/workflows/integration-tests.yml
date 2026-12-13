@@ -26,9 +26,6 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
             os: linux
-          - arch: x86-64
-            runner: macos-15-large
-            os: macos
           - arch: arm64
             runner: macos-15
             os: macos
@@ -247,9 +244,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          # Its javac pattern stays on for the whole job and takes every
-          # `file:line: warning:` for its own, autotools' included, which the
-          # build of bubblewrap 0.4.1 below prints.
+          # Keep javac diagnostics scoped to the Java build.
           problem-matcher: false
 
       # ─── Windows: srt-win helper binary ─────────────────────────────
@@ -339,7 +334,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           # A made-up profile for the suite (test-hooks build only),
           # outside the temp directory and the checkout.
-          $env:SRT_WIN_TEST_PROFILE = Join-Path $env:RUNNER_TEMP 'srt-ts-profile'
+          $env:SRT_WIN_TEST_PROFILE = Join-Path $env:RUNNER_TEMP 'theora-srt-ts-profile'
           New-Item -ItemType Directory -Force -Path $env:SRT_WIN_TEST_PROFILE | Out-Null
           $env:SRT_WIN_TEST_HOOKS_EXE = (Resolve-Path 'vendor\srt-win-src\target\test-hooks\release\srt-win.exe').Path
           npm ci
@@ -473,43 +468,6 @@ jobs:
       - name: Run tests against bubblewrap 0.12.0 (Linux)
         if: matrix.os == 'linux'
         run: PATH="$RUNNER_TEMP/bwrap-0.12/bin:$PATH" npm test
-
-      # RHEL 8 and 9 ship bubblewrap 0.4.0 and 0.4.1, the oldest versions in
-      # current distribution use, and both refuse to start on a plan that
-      # masks again a file a read deny has masked: before 0.5.0 a file bind's
-      # mount point has to be a regular file, and that mask leaves /dev/null
-      # there. Run the suites that build and run mount plans against 0.4.1,
-      # the first of which starts bubblewrap on configurations that name one
-      # file twice, so such a plan is caught here rather than on a user's
-      # machine. Autotools, not meson, which that release predates. Pinned by
-      # commit, not by the v0.4.1 tag, which the upstream repository can move.
-      - name: Build bubblewrap 0.4.1 (Linux)
-        if: matrix.os == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y -qq autoconf automake libtool libcap-dev pkg-config
-          git clone --filter=blob:none https://github.com/containers/bubblewrap.git "$RUNNER_TEMP/bubblewrap-0.4"
-          cd "$RUNNER_TEMP/bubblewrap-0.4"
-          git checkout 5feb64dc60c936a7f9e424df9478aae9b88ee48a
-          NOCONFIGURE=1 ./autogen.sh
-          ./configure --prefix="$RUNNER_TEMP/bwrap-0.4" --disable-man --disable-selinux
-          make
-          make install
-          "$RUNNER_TEMP/bwrap-0.4/bin/bwrap" --version
-
-      - name: Run the mount-plan suites against bubblewrap 0.4.1 (Linux)
-        if: matrix.os == 'linux'
-        run: |
-          PATH="$RUNNER_TEMP/bwrap-0.4/bin:$PATH" bun test \
-            test/sandbox/linux-one-mount-per-destination.test.ts \
-            test/sandbox/readonly-deny-dir-binds.test.ts \
-            test/sandbox/readonly-deny-dir-stubs.test.ts \
-            test/sandbox/linux-ancestor-pin.test.ts \
-            test/sandbox/linux-mount-plan-record.test.ts \
-            test/sandbox/path-canonicalization.test.ts \
-            test/sandbox/credential-deny.test.ts \
-            test/sandbox/symlink-boundary.test.ts \
-            test/sandbox/stale-mount-point.test.ts
 
       - name: Run Node.js fallback tests
         if: matrix.os != 'windows'

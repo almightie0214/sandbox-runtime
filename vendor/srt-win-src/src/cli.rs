@@ -10,7 +10,7 @@
 //!
 //! Subcommands:
 //!   install | uninstall                — provision/remove the
-//!                                         `srt-sandbox` user account +
+//!                                         `theora-sandbox` user account +
 //!                                         user-SID-keyed WFP filters
 //!                                         (one UAC prompt)
 //!   status                             — combined `{user, wfp}` JSON
@@ -85,6 +85,10 @@ where
     }
     match run(Cli::parse_from(&args), &args) {
         Ok(()) => 0,
+        Err(e) if e.is::<srt_win::persist::WriteDacDenied>() => {
+            eprintln!("srt-win: error: {e:#}");
+            srt_win::persist::EXIT_WRITE_DAC_DENIED
+        }
         // Kept out by a profile grant or forget in progress: its own
         // exit code and one line of JSON, so the caller can say so.
         Err(e) if e.is::<srt_win::state_db::ProfileBusy>() => {
@@ -114,7 +118,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Provision the dedicated `srt-sandbox` user account + the
+    /// Provision the dedicated `theora-sandbox` user account + the
     /// user-SID-keyed WFP filter set in one elevated step.
     ///
     /// Self-elevates via UAC if not already running as admin (one
@@ -136,7 +140,7 @@ enum Cmd {
         /// Sublayer GUID (default: compile-time constant).
         #[arg(long)]
         sublayer_guid: Option<String>,
-        /// Loopback port range (`LOW-HIGH`, default 60080-60089).
+        /// Loopback port range (`LOW-HIGH`, prefers 48896-49151 outside dynamic and excluded ports).
         #[arg(long, value_name = "LOW-HIGH")]
         proxy_port_range: Option<String>,
         /// Open loopback: the sandbox account may connect to
@@ -152,7 +156,7 @@ enum Cmd {
         #[arg(long)]
         allow_loopback: bool,
         /// Name for the sandbox user account. Default:
-        /// `srt-sandbox`. srt-win only manages an account it
+        /// `theora-sandbox`. srt-win only manages an account it
         /// created — a name that already resolves to a principal
         /// srt-win didn't provision is refused (exit 14).
         #[arg(long)]
@@ -163,18 +167,16 @@ enum Cmd {
         force: bool,
     },
     /// Remove the srt-win WFP filters under the sublayer and the
-    /// `srt-sandbox` account, its credential file, and the setup
+    /// `theora-sandbox` account, its credential file, and the setup
     /// marker (unless `--keep-user`). Self-elevates via UAC if not
-    /// already admin. Best-effort also removes the legacy
-    /// `sandbox-runtime-net` discriminator group if a prior install
-    /// left it behind. Unless `--keep-user`, the calling user's
+    /// already admin. Unless `--keep-user`, the calling user's
     /// persistent write grants (`acl grant --persistent`) are removed
     /// first, as by `acl forget --all`, and so is their profile read
     /// grant, as by `profile forget`.
     Uninstall {
         #[arg(long)]
         sublayer_guid: Option<String>,
-        /// Keep the `srt-sandbox` account, its credential file,
+        /// Keep the `theora-sandbox` account, its credential file,
         /// and the setup marker. Without this flag they are all
         /// removed (the credential is useless without the
         /// account and vice versa, so they're treated as one
@@ -230,7 +232,7 @@ enum Cmd {
     ///
     /// Two-hop launch: this process (the broker, real user) reads
     /// the credential then `CreateProcessWithLogonW`s `srt-win
-    /// runner` under the `srt-sandbox` account. The runner builds a
+    /// runner` under the `theora-sandbox` account. The runner builds a
     /// restricted token (LUA, Admins flipped deny-only, Medium IL,
     /// all privs stripped except SeChangeNotify), self-protects,
     /// assigns the child to a kill-on-close job with full UI
@@ -358,7 +360,7 @@ enum Cmd {
     /// Inside-the-logon half of `exec`. Reads a length-prefixed
     /// `RunnerCmd` from stdin and dispatches as the current user —
     /// which, when launched by the broker via
-    /// `CreateProcessWithLogonW`, is `srt-sandbox`. Not intended to
+    /// `CreateProcessWithLogonW`, is `theora-sandbox`. Not intended to
     /// be invoked directly.
     #[command(hide = true)]
     Runner,
@@ -567,7 +569,7 @@ enum UserCmd {
     /// password) to stdout. The broker uses this for
     /// `CreateProcessWithLogonW`. Fails when run as the sandbox
     /// user itself — the state-DB directory carries an explicit
-    /// DENY for `sandbox-runtime-users`, and machine-scope DPAPI
+    /// DENY for `theora-sandbox-users`, and machine-scope DPAPI
     /// is **not** a confidentiality boundary without that DENY.
     ReadCred,
     /// Install (or replace) the MITM CA in the **sandbox user's**
@@ -635,11 +637,13 @@ enum AclCmd {
         /// when the session ends — `acl revoke` does not touch them,
         /// `acl forget` removes them. A root already granted costs
         /// one DACL read. stdin may also carry `denyRead` /
-        /// `denyWrite`: targets under a persistent root are stamped
-        /// for the sandbox group and kept with it; the others, and
-        /// the `read` paths, are per-session as without this flag.
+        /// `denyWrite`. Only read denies under a kept root persist.
+        /// Write denies require existing paths and match this holder's
+        /// restricted token. Use `exec --held-by <PID>` for that session.
         /// Pass each root to `exec` as `--write-root`.
         ///
+        /// The optional create list grants creation at directory roots only, until the last holder releases them.
+        /// Exits **27** if a write root denies WRITE_DAC, before recording any root.
         /// Exits **15** unless the install's setup marker is this
         /// build's: no grant is kept on a machine where a build of
         /// another setup version would still launch the sandbox
@@ -770,6 +774,8 @@ struct AclGrantInput {
     read: Vec<String>,
     #[serde(default)]
     write: Vec<String>,
+    #[serde(default)]
+    create: Vec<String>,
     /// `--persistent` only — see `acl grant`.
     #[serde(default)]
     deny_read: Vec<String>,
@@ -864,13 +870,18 @@ fn canonicalize_ace_targets(
         .iter()
         .flat_map(|(list, ace)| list.iter().map(move |p| (p, *ace)))
         .collect();
-    flat.sort_by_cached_key(|(p, _)| {
-        std::cmp::Reverse(
-            strip_extended_prefix(p)
-                .trim_end_matches(['\\', '/'])
-                .bytes()
-                .filter(|b| *b == b'\\' || *b == b'/')
-                .count(),
+    // Resolve write denials before any missing read target can
+    // materialize the same name. Preserve deepest-first order per class.
+    flat.sort_by_cached_key(|(p, a)| {
+        (
+            *a != SbAce::Deny(srt_win::acl::DenyMask::WriteDeny),
+            std::cmp::Reverse(
+                strip_extended_prefix(p)
+                    .trim_end_matches(['\\', '/'])
+                    .bytes()
+                    .filter(|b| *b == b'\\' || *b == b'/')
+                    .count(),
+            ),
         )
     });
     for (p, ace) in flat {
@@ -880,6 +891,13 @@ fn canonicalize_ace_targets(
                 return Err(anyhow!(
                     "Windows fs {label} requires explicit file \
                      or directory paths; got glob '{p}'."
+                ));
+            }
+            Err(CanonError::NotFound(_))
+                if ace == SbAce::Deny(srt_win::acl::DenyMask::WriteDeny) =>
+            {
+                return Err(anyhow!(
+                    "denyWrite '{p}': target does not exist. Windows directory permissions cannot block one missing name. No placeholder was created."
                 ));
             }
             Err(CanonError::NotFound(_)) if matches!(ace, SbAce::Deny(_)) => {
@@ -934,6 +952,9 @@ fn canonicalize_ace_targets(
                 continue;
             }
         };
+        if ace == SbAce::Grant(srt_win::acl::GrantMask::ReadOnly) {
+            db.check_read_spelling(p, &canon)?;
+        }
         targets.push((canon.clone(), ace));
         // A read deny holds against the profile read grant only if it is
         // also on each recorded path beneath it that carries its own allow.
@@ -1046,6 +1067,7 @@ fn remove_fence(sublayer: &windows::core::GUID) -> anyhow::Result<usize> {
     use anyhow::Context;
     use srt_win::{install, wfp};
     let n = wfp::uninstall_filters(sublayer)?;
+    install::record_proxy_range(sublayer, None).context("clear the recorded proxy range")?;
     install::clear_loopback_mode(sublayer).context("clear the recorded loopback mode")?;
     Ok(n)
 }
@@ -1054,7 +1076,14 @@ fn remove_fence(sublayer: &windows::core::GUID) -> anyhow::Result<usize> {
 /// the `wfp` object both status commands print.
 fn wfp_status(sublayer: &windows::core::GUID) -> anyhow::Result<srt_win::wfp::WfpStatus> {
     use srt_win::{install, wfp};
-    let st = wfp::filter_status(sublayer)?;
+    let mut st = wfp::filter_status(sublayer)?;
+    if st.state == "cannot-read" {
+        st.port_range = install::read_proxy_range(sublayer)?.map(|(lo, hi)| [lo, hi]);
+    }
+    if st.port_range.is_some() {
+        let (lo, hi) = crate::ports::dynamic()?;
+        st.dynamic_port_range = Some([lo, hi]);
+    }
     // An unreadable record is treated as none here; `wfp verify` and
     // `exec` fail on it and say why.
     let recorded = install::read_loopback_mode(sublayer).ok().flatten();
@@ -1197,7 +1226,7 @@ enum WfpCmd {
         sublayer_guid: Option<String>,
     },
     /// Behavioral egress-block probe — the non-elevated readiness
-    /// check for the WFP fence. Spawns the runner as `srt-sandbox`
+    /// check for the WFP fence. Spawns the runner as `theora-sandbox`
     /// (via `CreateProcessWithLogonW`), which attempts direct TCP
     /// connects under each token shape a sandboxed process can
     /// present (`srt_win::probe`).
@@ -1326,7 +1355,7 @@ enum WfpCmd {
         )]
         write_root: Vec<String>,
     },
-    /// Remove every srt-win-tagged WFP filter under the sublayer.
+    /// Remove every theora-srt-win-tagged WFP filter under the sublayer.
     /// Self-elevates via UAC if not already admin.
     Uninstall {
         #[arg(long)]
@@ -1358,11 +1387,14 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             use srt_win::{install, user};
             // The range is validated before the elevation prompt: one
             // that will be refused should not cost a prompt.
-            let range = match &proxy_port_range {
-                Some(s) => wfp::parse_port_range(s)
-                    .with_context(|| format!("invalid --proxy-port-range '{s}'"))?,
-                None => wfp::DEFAULT_PROXY_PORT_RANGE,
-            };
+            let requested = proxy_port_range
+                .as_deref()
+                .map(|s| {
+                    wfp::parse_port_range(s)
+                        .with_context(|| format!("invalid --proxy-port-range '{s}'"))
+                })
+                .transpose()?;
+            let range = crate::ports::for_install(requested)?;
             // The proxy PERMIT would open the port the fence check needs blocked.
             if allow_loopback && range.0 <= wfp::LOOPBACK_PROBE_PORT {
                 return Err(anyhow!(
@@ -1459,6 +1491,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     && mv == Some(install::SETUP_VERSION)
                     && st.state == "installed"
                     && st.allow_loopback == allow_loopback
+                    && install::read_proxy_range(&sl)? == Some(range)
                     && install::read_loopback_mode(&sl)
                         .ok()
                         .flatten()
@@ -1480,6 +1513,10 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                                 "srt-win: warning: re-asserting logon denials: {e:#} — completing full install",
                             );
                         } else {
+                            user::ensure_profile(
+                                name,
+                                us.sid.as_deref().context("sandbox user SID")?,
+                            )?;
                             eprintln!(
                                 "srt-win: already installed (sublayer={sl:?}, \
                          port_range={}-{}, sandbox_user='{name}', \
@@ -1540,6 +1577,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     .context("provision machine state store")?;
                 install::write_setup(&pu)
                     .context("write sandbox credential + setup marker to state DB")?;
+                user::ensure_profile(name, &pu.sid)?;
                 Ok(pu)
             })() {
                 Ok(pu) => pu,
@@ -1595,23 +1633,21 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 eprintln!("srt-win: error: mark the loopback mode as changing: {e:#}");
                 std::process::exit(12);
             }
+            // Never leave an old permit recorded beside new filters on failure.
+            if install::read_proxy_range(&sl)? != Some(range) {
+                install::record_proxy_range(&sl, None)?;
+            }
             if let Err(e) = wfp::install_filters(&sl, &pu.sid, range, allow_loopback) {
                 eprintln!("srt-win: error: WFP install: {e:#}");
                 std::process::exit(12);
             }
             // Only now that the filters are committed: the non-elevated
             // broker goes by this record, as it cannot enumerate them.
+            install::record_proxy_range(&sl, Some(range)).context("record the WFP proxy range")?;
             if let Err(e) = install::write_loopback_mode(&sl, allow_loopback) {
                 eprintln!("srt-win: error: record loopback mode: {e:#}");
                 std::process::exit(12);
             }
-            // Best-effort migration: a pre-v2-e install left the
-            // legacy `sandbox-runtime-net` discriminator group.
-            // Remove it now (idempotent on NERR_GroupNotFound).
-            // Uninstall does the same; doing it here means the
-            // upgrade path (re-run install) cleans up without a
-            // separate uninstall step.
-            let _ = srt_win::sam::delete_local_group("sandbox-runtime-net");
             eprintln!(
                 "srt-win: installed (sublayer={sl:?}, \
                  proxy_port_range={}-{}, loopback={}, \
@@ -1738,10 +1774,6 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 srt_win::install::clear_setup().context("clear credential + setup marker")?;
                 "Sandbox user, credential, and setup marker removed."
             };
-            // Migration: best-effort remove the legacy
-            // discriminator group if a prior install left it.
-            // Idempotent on already-absent.
-            let _ = srt_win::sam::delete_local_group("sandbox-runtime-net");
             eprintln!("srt-win: uninstalled ({n} filter(s) removed). {user_note}");
             // Started elevated by the user, so no hop: this process is
             // also the calling user's half.
@@ -1902,6 +1934,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     argv.push("--allow-loopback".to_owned());
                 }
                 runner::RunnerCmd::Exec(runner::RunnerSpec {
+                    broker_sid: Some(srt_win::sid::current_user_sid()?),
                     argv,
                     env_overlay: Vec::new(),
                     write_restricted_token: true,
@@ -2117,6 +2150,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             }
             let input: AclGrantInput =
                 serde_json::from_str(&buf).context("parse stdin JSON {read:[…], write:[…]}")?;
+            if !persistent && !input.create.is_empty() {
+                return Err(anyhow!("allowCreate needs --persistent"));
+            }
             let has_denies = !input.deny_read.is_empty() || !input.deny_write.is_empty();
             if has_denies && !persistent {
                 return Err(anyhow!(
@@ -2137,7 +2173,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     )?;
                     // At every session start, for every path, kept roots included:
                     // no grant may reach what the profile read grant excludes.
-                    let grants: Vec<(String, bool)> = at
+                    let mut grants: Vec<(String, bool)> = at
                         .targets
                         .iter()
                         .filter_map(|(p, a)| match a {
@@ -2145,6 +2181,8 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                             _ => None,
                         })
                         .collect();
+                    let create = srt_win::create::canonical_roots(&input.create)?;
+                    grants.extend(create.iter().map(|p| (p.clone(), true)));
                     srt_win::profile::check_session_grants(&grants, &allow_profile_exclusion)?;
                     if !persistent {
                         // These grants are for the ordinary token.
@@ -2154,6 +2192,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                         for (p, e) in &at.bad_inputs {
                             eprintln!("srt-win: skipped: '{p}': {e}");
                         }
+                        db.grant_ancestors(&grants, &sandbox_user_sid)?;
                         let (w, f) = db.apply_aces(&sandbox_user_sid, &at.targets)?;
                         // A session exists from here: recorded, so that the profile
                         // grant is not made or removed beside it.
@@ -2167,6 +2206,14 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                              sandbox user"
                         ));
                     }
+                    let modify = acl::SbAce::Grant(acl::GrantMask::Modify);
+                    let mut roots: Vec<String> = at
+                        .targets
+                        .iter()
+                        .filter(|(_, a)| *a == modify)
+                        .map(|(p, _)| p.clone())
+                        .collect();
+                    srt_win::create::preflight(db, &create, &roots)?;
                     // A read deny is not carried onto a recorded profile path
                     // that this same call allows more specifically.
                     let allowed: Vec<String> = grants.iter().map(|(p, _)| p.clone()).collect();
@@ -2186,17 +2233,13 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     for (p, e) in &at.bad_inputs {
                         eprintln!("srt-win: skipped: '{p}': {e}");
                     }
-                    let modify = acl::SbAce::Grant(acl::GrantMask::Modify);
-                    let roots: Vec<String> = at
-                        .targets
-                        .iter()
-                        .filter(|(_, a)| *a == modify)
-                        .map(|(p, _)| p.clone())
-                        .collect();
                     let (kept, per_session_denies) =
                         persist::apply(db, &ids, &roots, &denies.targets)?;
+                    db.grant_ancestors(&grants, &sandbox_user_sid)?;
                     // The session row is taken whether or not a profile
                     // grant is recorded: none is made or changed beside it.
+                    srt_win::create::grant(db, &ids, &create)?;
+                    roots.extend(create);
                     db.hold_kept(&roots, Some(state_db::KEPT_PROFILE_PATH))?;
                     // Per session, for the sandbox user SID: the read
                     // grants, and the denies under no persistent root.
@@ -2399,8 +2442,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             let ((entries, failed), report) = state_db::with_init_lock(holder, false, |db| {
                 // The session is ending: it no longer runs on the
                 // kept grants either.
+                let result = db.release_aces(&sandbox_user_sid, state_db::KIND_GRANT)?;
                 db.release_kept()?;
-                db.release_aces(&sandbox_user_sid, state_db::KIND_GRANT)
+                Ok(result)
             })?;
             // Grants whose ACE may still be on disk (rows kept).
             let pending: Vec<&str> = entries
@@ -2861,7 +2905,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
 
             // Without the flag nothing may run while a persistent grant
             // exists: its sandbox-group ACE is all the ordinary token needs.
-            let capability_sids = if write_restricted_token {
+            let mut capability_sids = if write_restricted_token {
                 srt_win::persist::capability_sids_for(&write_root).context("exec --write-root")?
             } else if let Some(why) = srt_win::persist::unrestricted_block_reason() {
                 eprintln!(
@@ -2917,6 +2961,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 Some(pid) => srt_win::state_db::watch_session(pid)?,
                 None => None,
             };
+            if write_restricted_token && let Some((_, Some(sid))) = &session {
+                capability_sids.push(sid.clone());
+            }
             let self_hold: Option<Vec<String>> = session.is_none().then(|| {
                 write_root
                     .iter()
@@ -2962,7 +3009,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     if let Some((p, e)) = at.bad_inputs.first() {
                         return Err(anyhow!("per-exec --deny-*: '{p}': {e}"));
                     }
-                    let (w, f) = db.apply_aces_and(&sb_sid, &at.targets, &at.also_read_deny)?;
+                    let mut rest = at.targets.clone();
+                    if write_restricted_token && let Some(guard) = db.session_writes(&at.targets)? {
+                        capability_sids.push(guard);
+                        rest.retain(|(_, a)| *a != acl::SbAce::Deny(acl::DenyMask::WriteDeny));
+                    }
+                    let (w, f) = db.apply_aces_and(&sb_sid, &rest, &at.also_read_deny)?;
                     Ok((at, w, f))
                 })
                 .context("per-exec deny-ace")?;
@@ -2991,7 +3043,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             // Self-protect the BROKER (real user) before the logon.
             // The runner self-protects too; this covers the
             // broker→child hop. `extra_allow = real-user SID` — the
-            // child runs as `srt-sandbox`, so this ACE doesn't match
+            // child runs as `theora-sandbox`, so this ACE doesn't match
             // it; non-elevated real-user siblings can still
             // query/debug the broker. Best-effort.
             let real_user = srt_win::sid::current_user_sid()?;
@@ -3033,13 +3085,14 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 &sb_sid,
                 cwd.as_deref(),
                 &runner::RunnerCmd::Exec(runner::RunnerSpec {
+                    broker_sid: Some(real_user),
                     argv: target,
                     env_overlay,
                     write_restricted_token,
                     capability_sids,
                 }),
                 quiet,
-                session.as_ref().map(|h| h.raw()),
+                session.as_ref().map(|(h, _)| h.raw()),
             ) {
                 Ok(c) => c,
                 // The session ended first: the tree is gone. What this

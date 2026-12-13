@@ -397,10 +397,10 @@ describe.if(isLinux)('env extract no-match onExtractNoMatch on Linux', () => {
     expect(warnSpy).toHaveBeenCalled()
     expect(warnSpy.mock.calls[0]![0] as string).toContain('UNPROTECTED')
     warnSpy.mockRestore()
-    // Neither --setenv nor --unsetenv is emitted for the variable — the
-    // entry is skipped entirely.
-    expect(wrapped).not.toContain(`--setenv ${VAR}`)
+    // The launcher forwards the named value without embedding the secret.
+    expect(wrapped).not.toContain(SECRET)
     expect(wrapped).not.toContain(`--unsetenv ${VAR}`)
+    expect(SandboxManager.getSentinelRegistry().size).toBe(0)
     const result = spawnSync(wrapped, {
       shell: true,
       encoding: 'utf8',
@@ -411,6 +411,15 @@ describe.if(isLinux)('env extract no-match onExtractNoMatch on Linux', () => {
     // variable is inherited as-is.
     expect(result.status).toBe(0)
     expect(result.stdout.trim()).toBe(SECRET)
+    // No shell evaluation or tokenization of the launcher's actual value.
+    const special = 'sp ace "$(echo unexpected)"$HOME'
+    const changed = spawnSync(wrapped, {
+      shell: true,
+      encoding: 'utf8',
+      env: { ...process.env, [VAR]: special },
+    })
+    expect(changed.status).toBe(0)
+    expect(changed.stdout.trim()).toBe(special)
   })
 
   test('"deny": variable unset inside the sandbox (fail-closed)', async () => {

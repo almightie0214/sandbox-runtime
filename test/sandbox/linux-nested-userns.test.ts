@@ -167,10 +167,13 @@ describe.if(isLinux)(
     const hostConfig = () =>
       readFileSync(join(PROJECT, '.git', 'config'), 'utf8')
 
-    // A stand-in for bubblewrap that prints `help` whatever it is asked.
+    // Version and optional-feature detection are separate probes.
     function fakeBwrap(name: string, help: string, mode = 0o755): string {
       const path = join(BASE, name)
-      writeFileSync(path, `#!/bin/sh\ncat <<'EOF'\n${help}\nEOF\n`)
+      writeFileSync(
+        path,
+        `#!/bin/sh\nif [ "$1" = --version ]; then echo "bubblewrap 0.11.1"; exit; fi\ncat <<'EOF'\n${help}\nEOF\n`,
+      )
       // Not through writeFileSync's mode, which the umask would trim.
       chmodSync(path, mode)
       return path

@@ -22,8 +22,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # Fixed test-only sublayer; referenced by cleanup.ps1.
-$Sublayer  = '9e4b2d7a-6c05-4f18-8a3d-2b9e7c1f5a0d'
-$PortRange = '60080-60089'
+$Sublayer  = '1746846e-00e4-4521-b7ee-c44c83767844'
+$PortRange = '48896-49151'
 
 function Run { param([string[]] $argv)
   & $Exe @argv
@@ -126,7 +126,7 @@ try {
   }
   # The account is gone, so assert ACE removal via icacls, not exec.
   $pdAcl = icacls $env:ProgramData | Out-String
-  if ($pdAcl -match [regex]::Escape($sbSid) -or $pdAcl -match 'srt-sandbox') {
+  if ($pdAcl -match [regex]::Escape($sbSid) -or $pdAcl -match 'theora-sandbox:') {
     throw 'AM5: sandbox-SID ACE still on %ProgramData% after full uninstall'
   }
   Write-Host 'AM5 ok: full uninstall removed the ambient denies'

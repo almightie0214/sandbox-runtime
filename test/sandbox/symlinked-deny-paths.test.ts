@@ -301,8 +301,6 @@ describe.if(isLinux)('Symlinked deny paths (resolve-before-mask)', () => {
   })
 
   it('emits the symlink mask only once for several denies sharing a cyclic ancestor', async () => {
-    // Two --ro-bind /dev/null onto the same dest make bwrap's ensure_file()
-    // fall through to creat() on a read-only mount.
     const claudeLink = join(PROJ, '.claude')
     const other = join(PROJ, '.claude-x')
     symlinkSync(other, claudeLink)

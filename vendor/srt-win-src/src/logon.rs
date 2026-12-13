@@ -1,7 +1,7 @@
 //! Broker-side `CreateProcessWithLogonW` wrapper for the
 //! broker→runner two-hop launch.
 //!
-//! Spawns `srt-win.exe runner` under the `srt-sandbox` account
+//! Spawns `srt-win.exe runner` under the `theora-sandbox` account
 //! (via the Secondary Logon service — no
 //! `SeAssignPrimaryTokenPrivilege` needed on the broker), wires
 //! three pipes to its stdio, writes the
@@ -69,7 +69,7 @@ use crate::winsta::{IsolatedDesk, grant_sandbox_on_session_bno, grant_sandbox_on
 /// Typed error for [`spawn_runner`] with a mapped/network-drive
 /// working directory. Per-user drive mappings and SMB share
 /// authentication belong to the **real** user's logon session; the
-/// `srt-sandbox` logon that seclogon creates for
+/// `theora-sandbox` logon that seclogon creates for
 /// `CreateProcessWithLogonW` has neither, so `lpCurrentDirectory`
 /// pointing at a mapped drive fails inside seclogon with
 /// `ERROR_DIRECTORY` (`0x8007010B`). A mechanism failure, not a
@@ -337,7 +337,7 @@ const STDIN_CLIENT_FLAGS: FILE_FLAGS_AND_ATTRIBUTES =
 /// others out); it only has to be unique and hard to squat.
 fn stdin_pipe_name(pid: u32, rand: &[u8; 16]) -> String {
     let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
-    format!(r"\\.\pipe\srt-win-stdin-{pid}-{hex}")
+    format!(r"\\.\pipe\theora-srt-stdin-{pid}-{hex}")
 }
 
 /// The runner's stdin pipe, with the runner holding the CLIENT end: the broker
@@ -470,7 +470,7 @@ pub fn spawn_runner(
     let stderr = make_output_pipe()?;
 
     // Broker-side per-exec desktop on `WinSta0` with an explicit
-    // `[broker, srt-sandbox, SY]:GA` DACL. The broker (interactive
+    // `[broker, theora-sandbox, SY]:GA` DACL. The broker (interactive
     // user) has `WINSTA_CREATEDESKTOP` non-elevated; the runner does
     // not — so this MUST happen here, not inside the runner. Held
     // open until the runner exits so the kernel object survives the
@@ -517,7 +517,7 @@ pub fn spawn_runner(
     si.hStdInput = stdin.runner.raw();
     si.hStdOutput = stdout.runner.raw();
     si.hStdError = stderr.runner.raw();
-    // `lpDesktop = "WinSta0\srt-sb-…"`. The runner never touches
+    // `lpDesktop = "WinSta0\theora-srt-sb-…"`. The runner never touches
     // `Default`; `run_lockdown` fail-closes if it somehow lands there.
     si.lpDesktop = PWSTR(desk.desktop_name_ptr());
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
@@ -596,14 +596,14 @@ pub fn spawn_runner(
     // has already exited and the terminate is a no-op on the held
     // handle. It cannot cover an external kill of the broker —
     // that is the Job's role; if a build ever regresses the assign
-    // above, elevated `taskkill /F /FI "USERNAME eq srt-sandbox"`
+    // above, elevated `taskkill /F /FI "USERNAME eq theora-sandbox"`
     // is the operator fallback (admins hold SeDebugPrivilege and
     // BA is in every sandbox process's DACL — the by-user-filter
     // denial is non-elevated-only). Declared after `job` so it
     // drops first: terminate before job-close.
     let child = SpawnedChild::new(pi);
 
-    // Grant `srt-sandbox` on the broker's `WinSta0` (with a non-NULL
+    // Grant `theora-sandbox` on the broker's `WinSta0` (with a non-NULL
     // `lpDesktop`, seclogon skips its station auto-grant for the new
     // logon, so the runner can't attach without this) and on the
     // session `BaseNamedObjects` directory (so the lockdown child —
@@ -887,7 +887,7 @@ mod tests {
         let n = stdin_pipe_name(1234, &[0xab; 16]);
         assert_eq!(
             n,
-            r"\\.\pipe\srt-win-stdin-1234-abababababababababababababababab"
+            r"\\.\pipe\theora-srt-stdin-1234-abababababababababababababababab"
         );
         let mut r = [0u8; 16];
         r[15] = 0x0f;

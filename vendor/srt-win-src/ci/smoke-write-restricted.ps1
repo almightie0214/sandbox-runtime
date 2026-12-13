@@ -22,10 +22,10 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # Fixed test-only sublayer; referenced by cleanup.ps1.
-$Sublayer  = 'c8f3a1d5-2e6b-4a97-b0c4-5d1e7f9a3b62'
-$PortRange = '60080-60089'
-$PortLo    = 60080
-$PortHi    = 60089
+$Sublayer  = 'db91c9db-0a83-4a58-8cfc-92f106c905fb'
+$PortRange = '48896-49151'
+$PortLo    = 48896
+$PortHi    = 49151
 
 # Absolute: sandboxed children run these binaries and do not share our cwd.
 $ExeAbs = (Resolve-Path $Exe).Path
@@ -78,16 +78,8 @@ function Bind-Listener { param([int[]] $Candidates)
   }
   throw "no free port among: $($Candidates -join ',')"
 }
-# An ephemeral loopback listener OUTSIDE the WFP permit range.
 function Bind-OutOfRange {
-  do {
-    $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-    $l.Start()
-    $p = $l.LocalEndpoint.Port
-    $inPermit = $p -ge $PortLo -and $p -le $PortHi
-    if ($inPermit) { $l.Stop() }
-  } while ($inPermit)
-  return $l
+  return Bind-Listener (($PortLo - 1)..($PortLo - 256))
 }
 
 # The broker forwards only what it is told via --env, so pass PATH/PATHEXT.
@@ -153,7 +145,7 @@ function End-Session {
 }
 function Sddl { param([string] $p) (Get-Acl -LiteralPath $p).Sddl }
 # Whether a path's DACL names a capability SID or the sandbox group.
-$CapPrefix = 'S-1-0-1936880739-'
+$CapPrefix = 'S-1-0-{0}-' -f 0x74736278 # tsbx
 function Has-Persistent { param([string] $p)
   $sd = Sddl $p
   return ($sd -match [regex]::Escape($CapPrefix)) -or ($sd -match [regex]::Escape($script:grpSid))
@@ -172,7 +164,7 @@ try { Start-Service seclogon -ea Stop } catch {
 }
 
 # Each test directory gets a protected DACL written whole, so nothing is inherited from the drive root.
-$root = Join-Path "$env:SystemDrive\" "srt-wr-smoke-$([guid]::NewGuid().ToString('N'))"
+$root = Join-Path "$env:SystemDrive\" "srt-wr-smoke-$([guid]::NewGuid().ToString('N'))-theora"
 $adm  = @('(A;OICI;FA;;;BA)', '(A;OICI;FA;;;SY)')
 # Read for BUILTIN\Users on the root only, so a sandboxed process can look a child up by name.
 $rootAces = $adm + @('(A;;0x1200a9;;;BU)')
@@ -413,11 +405,11 @@ try {
 
   $n = [guid]::NewGuid().ToString('N')
   $ps = "Write-Output D-PS-OK; " +
-        "`$m = New-Object System.Threading.Mutex(`$false, 'Local\srt-wr-m-$n'); " +
-        "`$m2 = [System.Threading.Mutex]::OpenExisting('Local\srt-wr-m-$n'); " +
+        "`$m = New-Object System.Threading.Mutex(`$false, 'Local\theora-srt-wr-m-$n'); " +
+        "`$m2 = [System.Threading.Mutex]::OpenExisting('Local\theora-srt-wr-m-$n'); " +
         "if (`$m2) { Write-Output D-MUTEX-OK }; " +
-        "`$e = New-Object System.Threading.EventWaitHandle(`$false, [System.Threading.EventResetMode]::ManualReset, 'Local\srt-wr-e-$n'); " +
-        "`$e2 = [System.Threading.EventWaitHandle]::OpenExisting('Local\srt-wr-e-$n'); " +
+        "`$e = New-Object System.Threading.EventWaitHandle(`$false, [System.Threading.EventResetMode]::ManualReset, 'Local\theora-srt-wr-e-$n'); " +
+        "`$e2 = [System.Threading.EventWaitHandle]::OpenExisting('Local\theora-srt-wr-e-$n'); " +
         "[void]`$e2.Set(); if (`$e.WaitOne(0)) { Write-Output D-EVENT-OK }"
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $r = SbOn @($pwsh, '-NoProfile', '-Command', $ps) 300
@@ -437,7 +429,7 @@ try {
     else { Fail "D: node did not start. exit=$($r.exit) raw: $($r.raw)" }
 
     # libuv creates the pipe with the default descriptor from the token's default DACL.
-    $pipe = "srt-wr-pipe-$n"
+    $pipe = "theora-srt-wr-pipe-$n"
     $srvJs = @'
 const n=require('net');const p=String.raw`\\.\pipe\NAME`;const s=n.createServer(c=>{c.on('data',d=>{console.log('PIPE-SRV-GOT:'+d);c.end('pong');s.close()})});s.on('error',e=>{console.log('PIPE-SRV-ERR:'+e.code);process.exit(5)});s.listen(p,()=>console.log('PIPE-SRV-LISTENING'));setTimeout(()=>process.exit(7),90000).unref()
 '@.Replace('NAME', $pipe).Trim()
@@ -483,6 +475,80 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
     Write-Host "E-obs: option OFF (not asserted): $($r.out.Trim())"
   }
 
+  # Traversal is granted on this directory only. An unreadable
+  # sibling stays hidden and the directory cannot be enumerated.
+  $parentOnly = New-AclDir 'parentOnly' @()
+  $tool = Join-Path $parentOnly 'tool.txt'
+  Set-Content $tool 'allowed'
+  Set-Content "$parentOnly\other.txt" 'hidden'
+  Stdin @('acl','grant','--persistent','--holder-pid',$PID,'--sandbox-user-sid',$sbSid) (ConvertTo-Json -Compress @{read=@($tool)})
+  $probe = 'const fs=require("fs"),p=process.argv[1];fs.lstatSync(p);fs.readFileSync(p+"/tool.txt");for(const f of [()=>fs.readdirSync(p),()=>fs.readFileSync(p+"/other.txt")]){try{f();process.exit(9)}catch(e){if(!["EACCES","EPERM"].includes(e.code))throw e}}'
+  $r = SbOn @((Get-Command node.exe).Source,'-e',$probe,$parentOnly)
+  if ($r.exit -ne 0) { Fail "parent stat/list isolation failed: $($r.raw)" }
+  End-Session
+  if ((Sddl $parentOnly) -match [regex]::Escape(";;;$sbSid)")) { Fail 'parent traversal entry left behind' }
+
+  # Creation only: repeat after an unrelated grant propagates the ACL.
+  $cr = New-AclDir 'create' @()
+  $existing = Join-Path $cr 'existing'
+  New-Item -ItemType Directory -Path "$existing\.git\hooks" -Force | Out-Null
+  'KEEP' | Set-Content -LiteralPath "$cr\old.txt"
+  $oldAcl = Dacl $existing
+  $request = @{ create=@($cr) } | ConvertTo-Json -Compress
+  Stdin @('acl','grant','--persistent','--holder-pid',$PID,'--sandbox-user-sid',$sbSid) $request
+  if ((Dacl $existing) -ne $oldAcl) { Fail 'create: granting changed an old child' }
+  $nodeCreate = (Get-Command node.exe -ErrorAction Stop).Source
+  $checks = @'
+const fs = require('fs'), path = require('path')
+const at = p => path.join(process.argv[1],p)
+const tag = process.argv[2]
+fs.writeFileSync(at(tag+'.txt'),'new')
+fs.mkdirSync(at(tag))
+fs.mkdirSync(at(tag+'/inner'))
+fs.writeFileSync(at(tag+'/inner/file'),'ok')
+fs.appendFileSync(at(tag+'/inner/file'),'!')
+for (const op of [
+  () => fs.writeFileSync(at('existing/child'),'bad'),
+  () => fs.writeFileSync(at('existing/.git/hooks/x'),'bad'),
+  () => fs.writeFileSync(at('old.txt'),'bad'),
+  () => fs.unlinkSync(at('old.txt')),
+  () => fs.renameSync(at('old.txt'),at('moved')),
+  () => fs.renameSync(at('existing'),at('changed')),
+]) {
+  try { op() } catch (e) {
+    if (['EPERM','EACCES'].includes(e.code)) continue
+    throw e
+  }
+  throw new Error('unexpected write: '+op)
+}
+'@
+  foreach ($stage in 'first','again') {
+    if ($stage -eq 'again') {
+      & icacls $cr /grant '*S-1-5-32-545:(OI)(CI)(RX)' | Out-Null
+      if ($LASTEXITCODE -ne 0 -or (Dacl $existing) -eq $oldAcl) { throw 'create: failed to propagate' }
+    }
+    $r = SbRoots @($cr) @($nodeCreate,'-e',$checks,$cr,$stage)
+    if ($r.exit -ne 0) { throw "create $stage failed: $($r.raw)" }
+    $created = "$cr\$stage\inner\file"
+    if ((Get-Acl $created).GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sbSid) {
+      Fail "create: expected sandbox owner of $created"
+    }
+    $r = SbRoots @($cr) @((Join-Path $env:SystemRoot 'System32\icacls.exe'),$created,'/grant','*S-1-1-0:(F)')
+    if ($r.exit -eq 0) { Fail 'create: sandbox owner rewrote access list' }
+  }
+  Run @('acl','revoke','--holder-pid',$PID,'--sandbox-user-sid',$sbSid)
+  $real = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  foreach ($stage in 'first','again') {
+    foreach ($p in @("$cr\$stage.txt","$cr\$stage","$cr\$stage\inner","$cr\$stage\inner\file")) {
+      if ((Sddl $p) -match [regex]::Escape(";;;$sbSid)") -or
+          (Get-Acl $p).GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $real) {
+        Fail "create: ownership or sandbox ACE left on $p"
+      }
+    }
+  }
+  if ((Has-Persistent $cr) -or (Persist-Status).state -ne 'none') { Fail 'create: grant still recorded' }
+  if ((Get-Content "$cr\old.txt") -ne 'KEEP') { Fail 'create: existing file changed' }
+
   # ══ Write grants kept between sessions ═══════════════════════════
   $pa = New-AclDir 'pa' @()
   $pb = New-AclDir 'pb' @()
@@ -493,7 +559,7 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
   else { Fail "P: user status reports persistent_grants=$($st | ConvertTo-Json -Compress) before any was made" }
 
   # ── P0: no kept grant on an install of the previous setup version ─
-  $reg = 'HKLM:\SOFTWARE\sandbox-runtime'
+  $reg = 'HKLM:\SOFTWARE\theora-sandbox'
   $curMarker = (Get-ItemProperty $reg).MarkerVersion
   Set-ItemProperty $reg -Name MarkerVersion -Value ($curMarker - 1)
   try {
@@ -716,7 +782,7 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
     $line = "echo $tag>> `"$denyF`" & echo $tag>> `"$sbOwned`" & " +
             "icacls `"$sbOwned`" /remove:d *$($script:grpSid) & icacls `"$sbOwned`" /grant *${sbSid}:(F) & " +
             "echo $tag-2>> `"$sbOwned`" & del /q `"$denyF`" `"$sbOwned`" & echo $tag-SIB> `"$pa\$tag.txt`""
-    $r = SbRoots @($pa) @($cmd, '/d', '/s', '/c', $line)
+    $r = Wait-Sb (Start-Sb @('--write-restricted-token','--held-by',"$PID",'--write-root',$pa,'--',$cmd,'/d','/s','/c',$line))
     $bad = @()
     foreach ($f in @($denyF, $sbOwned)) {
       if (-not (Test-Path $f)) { $bad += "$f deleted" }
@@ -728,17 +794,20 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
   $t = Try-Denied 'P4-DURING'
   if ($t.bad.Count -eq 0) { Ok 'P4: deny targets in PA (one real-user-owned, one sandbox-owned) hold during a session; the owner cannot take the deny off' }
   else { Fail "P4: during the session: $($t.bad -join '; '). raw: $($t.raw)" }
-  # Between sessions: the next start writes nothing and the ACEs still hold.
+  # Same root and account, different holder. The first session's DENY
+  # must not match a command holding the root independently.
+  $denyAce = '\(D;[^)]*;;;S-1-0-' + ([uint32]0x74646e79) + '-'
+  if ((Sddl $denyF) -notmatch $denyAce) { Fail 'P4: session denial missing' }
+  $r = SbRoots @($pa) @($cmd,'/c',"echo SECOND>> $denyF")
+  if ((Get-Content -Raw $denyF) -notmatch 'SECOND') { Fail "P4: unrelated holder blocked $($r.raw)" }
   End-Session
-  $denyAce = '\(D;[^)]*;;;' + [regex]::Escape($script:grpSid) + '\)'
-  foreach ($f in @($denyF, $sbOwned)) {
-    if ((Sddl $f) -notmatch $denyAce) { Fail "P4: $f lost its sandbox-group deny ACE after the session ended: $(Sddl $f)" }
+  foreach ($f in @($denyF,$sbOwned)) {
+    if ((Sddl $f) -match $denyAce) { Fail "P4: session deny still on $f" }
   }
   $g = Grant-P @($pa)
-  if ($g.exit -ne 0 -or $g.writes -ne 0) { Fail "P4: the next session start: exit=$($g.exit), DACL writes=$($g.writes) (want 0)" }
-  $t = Try-Denied 'P4-AFTER'
-  if ($t.bad.Count -eq 0) { Ok 'P4: the deny targets still hold in the next session, with zero DACL writes at its start' }
-  else { Fail "P4: in the next session: $($t.bad -join '; '). raw: $($t.raw)" }
+  $r = SbRoots @($pa) @($cmd,'/c',"echo NEXT>> $denyF")
+  if ((Get-Content -Raw $denyF) -notmatch 'NEXT') { Fail 'P4: next holder blocked' }
+  else { Ok 'P4: denyWrite belongs only to its holder' }
 
   # ── P5: the real user and their own file ─────────────────────────
   $pc = Join-Path $root 'pc'
@@ -786,7 +855,7 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
     & $Exe acl grant --holder-pid $PID --sandbox-user-sid $sbSid 2>&1 | Out-String
   if ($LASTEXITCODE -ne 0 -and (Sddl $pb) -notmatch [regex]::Escape(";;;$sbSid)")) { Ok 'P8: a per-session acl grant is refused while a persistent grant exists' }
   else { Fail "P8: a per-session acl grant was not refused (exit=$LASTEXITCODE): $raw" }
-  $dbDir = Join-Path $env:LOCALAPPDATA 'sandbox-runtime'
+  $dbDir = Join-Path $env:LOCALAPPDATA 'theora-sandbox'
   Remove-Item (Join-Path $dbDir 'state.db*') -Force -ErrorAction SilentlyContinue
   if (Test-Path (Join-Path $dbDir 'state.db')) { Fail 'P8: could not delete the state database — the next rows prove less' }
   Refused 'after the state database is deleted'
@@ -832,7 +901,7 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
 
   # ── P10: a grant neither store records ───────────────────────────
   $g = Grant-P @($pb)
-  Remove-Item 'HKCU:\Software\sandbox-runtime\PersistentGrants' -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item 'HKCU:\Software\theora-sandbox\PersistentGrants' -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item (Join-Path $dbDir 'state.db*') -Force -ErrorAction SilentlyContinue
   if ($g.exit -ne 0 -or -not (Has-Persistent $pb)) { Fail 'P10: setup — PB is not carrying a persistent grant' }
   else {
@@ -853,7 +922,7 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
   else {
     End-Session
     & $Exe uninstall --sublayer-guid $Sublayer 2>&1 | Out-String | Write-Host
-    $left = @((Get-ItemProperty 'HKCU:\Software\sandbox-runtime\PersistentGrants' -ErrorAction SilentlyContinue).Roots |
+    $left = @((Get-ItemProperty 'HKCU:\Software\theora-sandbox\PersistentGrants' -ErrorAction SilentlyContinue).Roots |
       Where-Object { $_ })
     if (Has-Persistent $pb) {
       Fail "P11: PB still carries persistent ACEs after uninstall: $(Sddl $pb)"
