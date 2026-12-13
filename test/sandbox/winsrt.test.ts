@@ -4283,15 +4283,63 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
         cfg.filesystem.denyWrite = [git]
         await SandboxManager.initialize(cfg)
         const input = acl[0].stdin as Record<string, string[]>
-        expect(input.create).toEqual([create])
-        expect(input.write).toEqual([write])
-        expect(input.denyWrite).toContain(git)
-        expect(verifyCalls[0]?.writeRoots).toEqual([write, create])
+        const realCreate = realpathSync.native(create)
+        const realWrite = realpathSync.native(write)
+        expect(input.create).toEqual([realCreate])
+        expect(input.write).toEqual([realWrite])
+        expect(input.denyWrite).toContain(realpathSync.native(git))
+        expect(verifyCalls[0]?.writeRoots).toEqual([realWrite, realCreate])
         const { argv } = await SandboxManager.wrapWithSandboxArgv('echo x')
         const roots = argv.filter((_, i) => argv[i - 1] === '--write-root')
-        expect(roots).toEqual([write, create])
+        expect(roots).toEqual([realWrite, realCreate])
       })
     }
+
+    it('rejects an allowCreate directory also granted by a write glob or a junction', async () => {
+      capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
+      const cfg = config()
+      const child = join(dir, 'child')
+      const alias = join(dir, 'alias')
+      mkdirSync(child)
+      symlinkSync(child, alias, 'junction')
+      cfg.filesystem.allowCreate = [child]
+      cfg.filesystem.allowWrite = [join(dir, 'ch*')]
+      expect((await rejection(cfg)).message).toContain(
+        'allowCreate and allowWrite',
+      )
+      cfg.filesystem.allowWrite = [{ path: alias, literal: true }]
+      expect((await rejection(cfg)).message).toContain(
+        'allowCreate and allowWrite',
+      )
+      cfg.filesystem.allowWrite = [child]
+      cfg.filesystem.allowCreate = [alias]
+      expect((await rejection(cfg)).message).toContain(
+        'allowCreate and allowWrite',
+      )
+      expect(acl).toHaveLength(0)
+    })
+
+    it('requires existing literal creation directories without broadening or dropping them', async () => {
+      capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
+      const cfg = config()
+      const file = join(dir, 'file')
+      writeFileSync(file, 'existing')
+      const literal = join(dir, '[project]')
+      mkdirSync(literal)
+      cfg.filesystem.allowWrite = []
+      for (const invalid of [join(dir, 'missing'), file, join(dir, '*')]) {
+        cfg.filesystem.allowCreate = [literal, invalid]
+        const error = await rejection(cfg)
+        expect(error.message).toContain('allowCreate')
+        expect(error.message).toContain(invalid)
+      }
+      expect(acl).toHaveLength(0)
+      cfg.filesystem.allowCreate = [literal, literal]
+      await SandboxManager.initialize(cfg)
+      expect(acl[0].stdin).toMatchObject({
+        create: [realpathSync.native(literal)],
+      })
+    })
 
     it('allowCreate uses a distinct grant but the same token and holder', async () => {
       capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']

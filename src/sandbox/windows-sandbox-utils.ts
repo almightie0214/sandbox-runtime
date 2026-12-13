@@ -2818,6 +2818,36 @@ function windowsPathKeyOf(p: string, resolved: ResolvedWindowsPath): string {
   )
 }
 
+/** Creation roots name existing directories, never patterns. Check the
+ * same expanded grants that the session will use, before deny ranking. */
+export function expandWindowsWriteGrants(
+  write: readonly FilesystemPathEntry[],
+  create: readonly string[] = [],
+) {
+  const allowWrite = expandWindowsFsPaths(write, { mode: 'grant' })
+  if (!create.length) return { allowWrite }
+
+  const writes = new Set(allowWrite.map(windowsPathKey))
+  const dirs = new Map<string, string>()
+  for (const root of create) {
+    // A missing allowWrite can be dropped. Silently losing a requested
+    // creation root would start the session without the requested grant.
+    const [dir] = expandWindowsFsPaths([{ path: root, literal: true }], {
+      mode: 'grant',
+    })
+    // UNC literals stay unprobed here. srt-win validates them at grant time.
+    if (!dir || (!isUncPath(dir) && !fs.statSync(dir).isDirectory())) {
+      throw new Error('allowCreate requires an existing directory: ' + root)
+    }
+    const key = windowsPathKey(dir)
+    if (writes.has(key)) {
+      throw new Error('allowCreate and allowWrite cannot share a path: ' + root)
+    }
+    dirs.set(key, dir)
+  }
+  return { allowWrite, allowCreate: [...dirs.values()] }
+}
+
 /** The one of `dirs` that a path is, or lies beneath. */
 export function coveringWindowsPath(
   dirs: readonly string[],

@@ -80,6 +80,7 @@ import {
   wrapCommandWithSandboxWindows,
   parseWindowsBinShell,
   expandWindowsFsPaths,
+  expandWindowsWriteGrants,
   rankWindowsFsAccess,
   restoreWindowsAcl,
   grantWindowsAclPersistent,
@@ -1231,7 +1232,7 @@ async function initializeOnce(
   }
 }
 
-function checkCreateConfig(c: SandboxRuntimeConfig): void {
+function checkCreateConfig(c: SandboxRuntimeConfig) {
   const roots = c.filesystem.allowCreate
   if (!roots?.length) return
   if (c.filesystem.disabled)
@@ -1244,10 +1245,10 @@ function checkCreateConfig(c: SandboxRuntimeConfig): void {
       'filesystem.allowCreate requires srt-win',
     )
   }
-  const key = (p: string) => {
-    const n = normalizePathForSandbox(p, { literal: true })
-    return getPlatform() === 'windows' ? n.toLowerCase() : n
+  if (getPlatform() === 'windows') {
+    return expandWindowsWriteGrants(c.filesystem.allowWrite, roots)
   }
+  const key = (p: string) => normalizePathForSandbox(p, { literal: true })
   const writes = new Set(
     c.filesystem.allowWrite.map(p => key(typeof p === 'string' ? p : p.path)),
   )
@@ -1255,6 +1256,7 @@ function checkCreateConfig(c: SandboxRuntimeConfig): void {
     if (!root || writes.has(key(root)))
       throw new Error('allowCreate and allowWrite cannot share a path: ' + root)
   }
+  return undefined
 }
 
 async function initializeSteps(
@@ -1277,7 +1279,7 @@ async function initializeSteps(
     }
   }
 
-  checkCreateConfig(runtimeConfig)
+  const checkedGrants = checkCreateConfig(runtimeConfig)
   // Store config for use by other functions
   config = runtimeConfig
   configInstalls++
@@ -1679,7 +1681,11 @@ async function initializeSteps(
       } catch {
         // onExtractNoMatch: "error" is thrown by every wrap, so nothing runs.
       }
-      const acc = computeWindowsFsAccessSet(runtimeConfig, maskedFiles)
+      const acc = computeWindowsFsAccessSet(
+        runtimeConfig,
+        maskedFiles,
+        checkedGrants,
+      )
       // No path the session grants, in any form, may reach what the
       // profile read grant excludes.
       const ownRead = mitmCA ? [dirname(mitmCA.trustBundlePath)] : []
@@ -2437,6 +2443,7 @@ function getFsWriteConfig(): FsWriteRestrictionConfig {
 function computeWindowsFsAccessSet(
   c: SandboxRuntimeConfig,
   maskedFiles: readonly string[],
+  checkedGrants?: ReturnType<typeof expandWindowsWriteGrants>,
 ): WindowsFsAccessSet {
   const fs = c.filesystem
   // filesystem.disabled bypasses ALL filesystem rule generation —
@@ -2461,10 +2468,9 @@ function computeWindowsFsAccessSet(
   // nothing is meaningless).
   return rankWindowsFsAccess({
     allowRead: expand(fs?.allowRead ?? [], { mode: 'grant' }),
-    allowWrite: expand(fs?.allowWrite ?? [], { mode: 'grant' }),
-    allowCreate: fs.allowCreate?.map(p =>
-      normalizePathForSandbox(p, { literal: true }),
-    ),
+    // Reuse exactly the grants checked for collisions before initialization.
+    ...(checkedGrants ??
+      expandWindowsWriteGrants(fs.allowWrite, fs.allowCreate)),
     denyRead: expand(fs?.denyRead ?? [], { mode: 'deny' }),
     denyWrite: expand(fs?.denyWrite ?? [], { mode: 'deny' }),
     credentialDeny: [
