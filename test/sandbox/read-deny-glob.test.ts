@@ -1577,8 +1577,7 @@ describe.if(isLinux)(
     it('re-applies one mask for a file denied through a symlinked directory', async () => {
       // writeRoot/lnk -> real, denyRead [writeRoot/lnk/secret], denyWrite
       // [writeRoot]: the mask sits on writeRoot/real/secret alone, so the
-      // bind of writeRoot re-exposes one file and one mask goes back (a
-      // second on the same inode aborts bwrap before 0.5).
+      // bind of writeRoot re-exposes one file and one mask goes back.
       const writeRoot = join(ROOT, 's10', 'W')
       mkdirSync(join(writeRoot, 'real'), { recursive: true })
       writeFileSync(join(writeRoot, 'real', 'secret'), 'S')

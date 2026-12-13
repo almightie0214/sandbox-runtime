@@ -234,8 +234,7 @@ describe.if(!isWindows)('precedence between the read lists', () => {
       })
     }
 
-    // Linux: an older bubblewrap refuses the mount this makes on /dev/null.
-    it.if(isMacOS).each<[Kind, string]>([
+    it.each<[Kind, string]>([
       ['denyRead', NULL_LINK],
       ['credential deny', NULL_LINK],
       ['credential mask', NULL_LINK],

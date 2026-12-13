@@ -1352,6 +1352,17 @@ export function checkLinuxDependencies(
     warnings.push('seccomp not available - unix socket access not restricted')
   }
 
+  // A failed version check rules out the binary before we ask it
+  // to create any namespaces, including the uid-0 diagnostic probe.
+  if (usableBwrap !== null) {
+    usableBwrap = path.resolve(usableBwrap)
+    const error = bwrapVersionError(usableBwrap)
+    if (error !== null) {
+      errors.push(error)
+      usableBwrap = null
+    }
+  }
+
   const uid0Error = uid0SandboxError({
     euid: process.geteuid?.(),
     hasSetfcap: processHasBoundingCapability(CAP_SETFCAP),
@@ -1359,44 +1370,50 @@ export function checkLinuxDependencies(
   })
   if (uid0Error !== null) errors.push(uid0Error)
 
-  const outdated = outdatedBwrapWarning(usableBwrap)
-  if (outdated !== null) warnings.push(outdated)
-
   return { warnings, errors }
 }
 
-/**
- * The oldest bubblewrap on which everything this library does holds. Mount
- * plans start on 0.4.0 and later, but before 0.5.0 `ensure_file()` takes
- * only a regular file as a file bind's mount point, so a mask on a fifo,
- * socket or device node blocks or fails.
- */
+// --clearenv is unconditional. Newer optional features such as
+// --disable-userns are separately checked before use.
 export const OLDEST_FULLY_SUPPORTED_BWRAP_VERSION = '0.5.0'
 
-// Keyed by path, so a caller that passes an explicit bwrapPath is not
-// answered for another binary. A probe that got no answer is kept too, as
-// null: it can block for the whole timeout, and callers ask several times
-// during one start-up.
-// INVARIANT: the version decides a warning and nothing else. No mount plan may
-// rest on it: one slow start would then decide for the life of the process.
-const bwrapVersions = new Map<string, string | null>()
+// Success (null) and failures are both final for this path in this process.
+const bwrapVersionErrors = new Map<string, string | null>()
 
-/** The version `bwrap --version` reports, or null when it could not be asked. */
-function probeBwrapVersion(bwrap: string): string | null {
-  const cached = bwrapVersions.get(bwrap)
+function bwrapVersionError(bwrap: string): string | null {
+  const cached = bwrapVersionErrors.get(bwrap)
   if (cached !== undefined) return cached
 
   const probe = spawnSync(bwrap, ['--version'], {
     timeout: 5000,
-    stdio: ['ignore', 'pipe', 'ignore'],
     encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
   })
-  const version =
-    probe.error === undefined && probe.status === 0
-      ? (/\d+(?:\.\d+)*/.exec(probe.stdout ?? '')?.[0] ?? null)
-      : null
-  bwrapVersions.set(bwrap, version)
-  return version
+  const output = probe.stdout?.trim() ?? ''
+  const version = /^bubblewrap\s+(\d+\.\d+\.\d+)(?:[-+~][\w.+~-]+)?$/.exec(
+    output,
+  )?.[1]
+  const required = `bubblewrap ${OLDEST_FULLY_SUPPORTED_BWRAP_VERSION} 이상 필요`
+  let error: string | null = null
+  if (probe.error || probe.status !== 0 || !version) {
+    const reason =
+      probe.error?.message ??
+      (probe.signal
+        ? `signal ${probe.signal}`
+        : probe.status !== 0
+          ? `exit ${probe.status}`
+          : output
+            ? `unexpected output ${JSON.stringify(output.slice(0, 200))}`
+            : 'empty output')
+    const detail = probe.stderr?.trim().split('\n')[0]?.slice(0, 200)
+    error = `${required} (${bwrap} --version failed: ${reason}${detail ? ': ' + detail : ''})`
+  } else if (
+    compareVersions(version, OLDEST_FULLY_SUPPORTED_BWRAP_VERSION) < 0
+  ) {
+    error = `${required} (installed: ${version}, path: ${bwrap})`
+  }
+  bwrapVersionErrors.set(bwrap, error)
+  return error
 }
 
 /** Negative when `a` is the older version. A missing or unreadable component
@@ -1414,29 +1431,6 @@ function compareVersions(a: string, b: string): number {
     if (difference !== 0) return difference
   }
   return 0
-}
-
-/**
- * A warning naming a bubblewrap older than
- * OLDEST_FULLY_SUPPORTED_BWRAP_VERSION, and what that costs. Not an error:
- * the sandbox starts and enforces on it. A version that could not be asked
- * for is not reported: a guess would be noise on every run.
- */
-function outdatedBwrapWarning(bwrap: string | null): string | null {
-  if (bwrap === null) return null
-  const version = probeBwrapVersion(bwrap)
-  if (
-    version === null ||
-    compareVersions(version, OLDEST_FULLY_SUPPORTED_BWRAP_VERSION) >= 0
-  ) {
-    return null
-  }
-  return (
-    `bubblewrap ${version} at ${bwrap} is older than ` +
-    `${OLDEST_FULLY_SUPPORTED_BWRAP_VERSION}: a denyRead entry or credential ` +
-    `mask naming a path that is not a regular file (a fifo, socket or device ` +
-    `node) cannot be applied on it. Everything else is unaffected`
-  )
 }
 
 /**
@@ -2638,9 +2632,7 @@ async function generateFilesystemArgs(
     // against it on both sides of the await above, the only one here.
     if (workingDirectory() !== startedIn) throw new WorkingDirectoryChanged()
 
-    // Duplicate deny entries must be collapsed: a duplicate
-    // --ro-bind /dev/null <dest> hits a char device on the second pass and
-    // bwrap's ensure_file() falls through to creat() on a read-only mount.
+    // Multiple spellings of the same deny need only one mount.
     const seenDenyWrite = new Set<string>()
     // Every directory a deny path lies beneath, there or not.
     const denyPathAncestors = new Set<string>()
@@ -3150,11 +3142,8 @@ async function generateFilesystemArgs(
     credentialMaskFakes.set(canonicalForm(realPath), fakePath)
   }
   // Destinations a file mask has been placed at, or will be: one mount per
-  // destination. A second file mount lands on what the first put there, a
-  // character device for a /dev/null mask, which bubblewrap before 0.5.0
-  // does not take as a mount point: it refuses to start ("Can't create file
-  // at <dest>: Permission denied"). Seeded with the credential landings,
-  // which are emitted after this loop and win where both name one file.
+  // destination. Seed with the credential landings, which are emitted
+  // after this loop and win where both name one file.
   const fileMaskLandings = new Set(credentialMaskFakes.keys())
 
   // Every location the read section hides, each one where its mount lands:
@@ -3615,6 +3604,14 @@ export async function wrapCommandWithSandboxLinux(
     observeSocketPath,
     abortSignal,
   } = params
+  // The low-level wrapper can also be called without initialize().
+  // Run exactly the binary checked here, even if PATH later changes.
+  const found = bwrapPath ?? whichSync('bwrap')
+  if (!found) throw new Error('bubblewrap (bwrap) not installed')
+  const bwrap = path.resolve(found)
+  const versionError = bwrapVersionError(bwrap)
+  if (versionError !== null) throw new Error(versionError)
+
   // bubblewrap takes no patterns, so every path here is a name. The literal
   // lists are folded into the lists they belong to, once, so that nothing
   // below can read a list and miss them; a pattern in `allowOnly` that is no
@@ -3928,10 +3925,7 @@ export async function wrapCommandWithSandboxLinux(
       applySeccompPrefix === undefined &&
       allowNestedUserNamespaces !== true
     ) {
-      const bwrap = enableWeakerNestedSandbox
-        ? null
-        : (bwrapPath ?? whichSync('bwrap'))
-      if (bwrap !== null && bwrapCanDisableUserns(bwrap)) {
+      if (!enableWeakerNestedSandbox && bwrapCanDisableUserns(bwrap)) {
         bwrapArgs.push('--disable-userns')
       } else if (!noUsernsLimitLogged) {
         noUsernsLimitLogged = true
@@ -3981,7 +3975,7 @@ export async function wrapCommandWithSandboxLinux(
     }
 
     const wrappedCommand = renderBwrapInvocation(
-      bwrapPath ?? 'bwrap',
+      bwrap,
       bwrapArgs,
       mounts,
       passThrough,

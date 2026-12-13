@@ -3,7 +3,7 @@ import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
 import { wrapCommandWithSandboxLinux } from '../../src/sandbox/linux-sandbox-utils.js'
 import { wrapCommandWithSandboxMacOS } from '../../src/sandbox/macos-sandbox-utils.js'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { isLinux, isMacOS, isSupportedPlatform } from '../helpers/platform.js'
@@ -317,16 +317,24 @@ describe('restriction pattern semantics', () => {
 
   describe('explicit binary paths (Linux)', () => {
     it.if(isLinux)('uses bwrapPath for the outer command', async () => {
-      const result = await wrapCommandWithSandboxLinux({
-        command,
-        needsNetworkRestriction: false,
-        readConfig: { denyOnly: [] },
-        writeConfig: { allowOnly: ['/tmp'], denyWithinAllow: [] },
-        bwrapPath: '/opt/bw/bwrap',
-      })
-
-      expect(result.startsWith('/opt/bw/bwrap ')).toBe(true)
-      expect(result.startsWith('bwrap ')).toBe(false)
+      const dir = mkdtempSync(join(tmpdir(), 'bwrap-path-'))
+      const binary = join(dir, 'custom-bwrap')
+      try {
+        writeFileSync(binary, '#!/bin/sh\necho "bubblewrap 0.11.1"\n', {
+          mode: 0o755,
+        })
+        const result = await wrapCommandWithSandboxLinux({
+          command,
+          needsNetworkRestriction: false,
+          readConfig: { denyOnly: [] },
+          writeConfig: { allowOnly: ['/tmp'], denyWithinAllow: [] },
+          bwrapPath: binary,
+        })
+        expect(result.startsWith(binary + ' ')).toBe(true)
+        expect(result.startsWith('bwrap ')).toBe(false)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
     })
 
     it.if(isLinux)('uses socatPath inside the sandbox script', async () => {
@@ -722,8 +730,6 @@ describe('allowWrite glob suffix handling', () => {
 
   // Regression: two denyWrite entries that converge to the same path after
   // normalizePathForSandbox() produced a duplicate --ro-bind /dev/null <dest>.
-  // Second bind finds a char device at <dest>; bwrap's ensure_file() doesn't
-  // short-circuit on S_ISCHR and falls through to creat() on a read-only mount.
   it.if(isLinux)(
     'dedups denyWrite entries that normalize to the same path (Linux)',
     async () => {
