@@ -858,7 +858,7 @@ export const NetworkConfigSchema = z.object({
             'configured to trust this CA, and the TLS-terminating proxy uses ' +
             'it to sign per-host certificates. If omitted, on Windows SRT ' +
             'generates-if-absent a persistent CA under ' +
-            '%ProgramData%\\sandbox-runtime\\ca\\ and trusts it in the ' +
+            '%ProgramData%\\theora-sandbox\\ca\\ and trusts it in the ' +
             "sandbox user's Root store; on other platforms SRT generates " +
             'an ephemeral CA into a temp directory for the lifetime of the ' +
             'session.',
@@ -1092,7 +1092,7 @@ export const WindowsConfigSchema = z.object({
     .optional()
     .describe(
       'Name for the dedicated sandbox user account that `srt-win install` ' +
-        'creates and the sandboxed child runs as. Default: `srt-sandbox`. ' +
+        'creates and the sandboxed child runs as. Default: `theora-sandbox`. ' +
         'Install refuses if an account by this name already exists and ' +
         'srt-win did not create it (it will not rotate the password of an ' +
         'account it does not own). Must match what `srt-win install ' +
@@ -1121,7 +1121,7 @@ export const WindowsConfigSchema = z.object({
     .describe(
       'Inclusive [low, high] port range the JS mux proxy listeners bind ' +
         'inside. MUST match the range passed to `srt-win install ' +
-        '--proxy-port-range` (default 60080–60089) — the WFP loopback ' +
+        '--proxy-port-range` (default 60180–60189) — the WFP loopback ' +
         'permit only covers ports in that range.',
     ),
   srtWin: SrtWinConfigSchema.optional().describe(

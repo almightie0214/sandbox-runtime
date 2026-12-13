@@ -1,10 +1,10 @@
 <#
   Additive-DENY-ACE lifecycle smoke (the A-row equivalents from
   the deleted smoke-acl.ps1, re-expressed for the separate-user
-  model: trustee = `srt-sandbox`'s SID, mechanism = additive
+  model: trustee = `theora-sandbox`'s SID, mechanism = additive
   explicit DENY ACE, refcount = `ace_holders` table).
 
-  Self-contained: provisions the `srt-sandbox` account + WFP
+  Self-contained: provisions the `theora-sandbox` account + WFP
   filters under a fixed test-only sublayer GUID (distinct from
   smoke.ps1 / smoke-exec.ps1) and grants a scratch tree to the
   sandbox user so the child can read test files at all.
@@ -18,8 +18,8 @@ $ErrorActionPreference = 'Stop'
 
 # Fixed test-only sublayer; distinct from smoke.ps1 and smoke-exec.ps1.
 # Referenced verbatim by the workflow's always()-cleanup step.
-$Sublayer  = 'd3a85b1c-7e92-4f6a-b1d4-8e0c5f2a9b3e'
-$PortRange = '60080-60089'
+$Sublayer  = 'e3ad2ae0-4ddf-406b-be09-8e1e3e0e74cc'
+$PortRange = '60180-60189'
 
 function Run { param([string[]] $argv)
   & $Exe @argv
@@ -51,7 +51,7 @@ try { Start-Service seclogon -ea Stop } catch {
 
 Run @('install','--sublayer-guid',$Sublayer,'--proxy-port-range',$PortRange)
 $us = J @('user','status')
-if (-not $us.user.exists) { throw 'srt-sandbox not provisioned' }
+if (-not $us.user.exists) { throw 'theora-sandbox not provisioned' }
 $sbSid = $us.marker_user_sid
 if (-not $sbSid) { throw 'setup marker missing user_sid' }
 Write-Host "smoke-aces: sandbox user sid=$sbSid"

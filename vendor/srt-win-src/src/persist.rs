@@ -1,9 +1,9 @@
 //! Write grants kept between sessions, for the write-restricted token.
 //! Each write root gets its own capability SID,
-//! `S-1-0-1936880739-<a>-<b>-<c>-<d>` (128 random bits; no account can
+//! `S-1-0-<tag>-<a>-<b>-<c>-<d>` (128 random bits; no account can
 //! hold it), and its ACEs ([`crate::acl::persistent_aces`]) allow
 //! writing only to a token with that SID among its restricting SIDs.
-//! A marker under `HKCU\Software\sandbox-runtime\PersistentGrants` lists
+//! A marker under `HKCU\Software\theora-sandbox\PersistentGrants` lists
 //! every root that may carry a grant. While it or the session database
 //! lists a root, nothing may run the sandbox account under the ordinary
 //! token ([`unrestricted_block_reason`]). A root whose volume is away
@@ -20,11 +20,12 @@ use crate::state_db::Locked;
 
 // ─── Capability SIDs ────────────────────────────────────────────────
 
-/// First sub-authority of every capability SID: ASCII `"srtc"`.
-const CAPABILITY_TAG: u32 = 0x7372_7463;
+/// First sub-authority of every capability SID: ASCII `"tsbx"`.
+const CAPABILITY_TAG: u32 = 0x7473_6278;
 
 /// What every capability SID starts with — see the module doc.
-pub const CAPABILITY_SID_PREFIX: &str = "S-1-0-1936880739-";
+pub static CAPABILITY_SID_PREFIX: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("S-1-0-{CAPABILITY_TAG}-"));
 
 /// The capability SID made of `random` (four little-endian `u32`s).
 pub fn capability_sid_from(random: [u8; 16]) -> String {
@@ -48,7 +49,7 @@ pub fn new_capability_sid() -> Result<String> {
 /// Whether `sid` is a capability SID in its canonical spelling: the
 /// prefix and exactly four decimal `u32` sub-authorities.
 pub fn is_capability_sid(sid: &str) -> bool {
-    let Some(rest) = sid.strip_prefix(CAPABILITY_SID_PREFIX) else {
+    let Some(rest) = sid.strip_prefix(CAPABILITY_SID_PREFIX.as_str()) else {
         return false;
     };
     let mut n = 0;
@@ -60,7 +61,7 @@ pub fn is_capability_sid(sid: &str) -> bool {
 
 // ─── Marker ─────────────────────────────────────────────────────────
 
-pub(crate) const MARKER_KEY: &str = r"Software\sandbox-runtime\PersistentGrants";
+pub(crate) const MARKER_KEY: &str = r"Software\theora-sandbox\PersistentGrants";
 const MARKER_ROOTS: &str = "Roots";
 const MARKER_EVER: &str = "EverEnabled";
 const MARKER_PENDING: &str = "Pending";
@@ -1658,11 +1659,11 @@ mod tests {
     #[test]
     fn the_denies_of_a_write_record_are_read_back() {
         const GROUP: &str = "S-1-5-21-1-2-3-1002";
-        const CAP: &str = "S-1-0-1936880739-1-2-3-4";
+        let cap = capability_sid_from([1; 16]);
         let want = acl::persistent_aces(&PersistentWant {
             group_sid: GROUP,
             real_user_sid: "S-1-5-21-1-2-3-1000",
-            capability_sid: Some(CAP),
+            capability_sid: Some(&cap),
             deny: Some(acl::DenyMask::WriteDeny),
             deny_fdc: true,
             deny_delete: true,
@@ -1732,9 +1733,9 @@ mod tests {
             0xff, 0xff, 0xff, 0xff, // u32::MAX
             0, 0, 0, 0, // 0
         ]);
-        assert_eq!(sid, "S-1-0-1936880739-1-256-4294967295-0");
-        assert!(sid.starts_with(CAPABILITY_SID_PREFIX));
-        assert_eq!(CAPABILITY_TAG.to_be_bytes(), *b"srtc");
+        assert_eq!(sid, format!("S-1-0-{CAPABILITY_TAG}-1-256-4294967295-0"));
+        assert!(sid.starts_with(CAPABILITY_SID_PREFIX.as_str()));
+        assert_eq!(CAPABILITY_TAG.to_be_bytes(), *b"tsbx");
         assert!(is_capability_sid(&sid));
         let p = crate::sid::LocalPsid::from_string(&sid).unwrap();
         let b = p.as_bytes();
@@ -1756,26 +1757,28 @@ mod tests {
     #[test]
     fn only_the_exact_layout_is_a_capability_sid() {
         for not in [
-            "S-1-0-0",                           // Nobody
-            "S-1-1-0",                           // Everyone
-            "S-1-5-12",                          // RESTRICTED
-            "S-1-3-4",                           // OWNER RIGHTS
-            "S-1-5-32-545",                      // BUILTIN\Users
-            "S-1-5-21-1-2-3-1001",               // an account
-            "S-1-15-3-1024-1-2-3-4-5-6-7-8",     // a package capability
-            "S-1-0-1936880739-1-2-3",            // three random parts
-            "S-1-0-1936880739-1-2-3-4-5",        // five
-            "S-1-0-1936880739-1-2-3-4294967296", // not a u32
-            "S-1-0-1936880739-01-2-3-4",         // not canonical
-            "S-1-0-1936880739-1-2-3-",           // empty part
-            "S-1-0-1936880738-1-2-3-4",          // another tag
-            "S-1-5-1936880739-1-2-3-4",          // another authority
-            "s-1-0-1936880739-1-2-3-4",          // not canonical
+            "S-1-0-0",                                           // Nobody
+            "S-1-1-0",                                           // Everyone
+            "S-1-5-12",                                          // RESTRICTED
+            "S-1-3-4",                                           // OWNER RIGHTS
+            "S-1-5-32-545",                                      // BUILTIN\Users
+            "S-1-5-21-1-2-3-1001",                               // an account
+            "S-1-15-3-1024-1-2-3-4-5-6-7-8",                     // a package capability
+            &format!("S-1-0-{CAPABILITY_TAG}-1-2-3"),            // three random parts
+            &format!("S-1-0-{CAPABILITY_TAG}-1-2-3-4-5"),        // five
+            &format!("S-1-0-{CAPABILITY_TAG}-1-2-3-4294967296"), // not a u32
+            &format!("S-1-0-{CAPABILITY_TAG}-01-2-3-4"),         // not canonical
+            &format!("S-1-0-{CAPABILITY_TAG}-1-2-3-"),           // empty part
+            "S-1-0-1936880739-1-2-3-4",                          // upstream srtc
+            &format!("S-1-5-{CAPABILITY_TAG}-1-2-3-4"),          // another authority
+            &format!("s-1-0-{CAPABILITY_TAG}-1-2-3-4"),          // not canonical
             "",
         ] {
             assert!(!is_capability_sid(not), "{not}");
         }
-        assert!(is_capability_sid("S-1-0-1936880739-1-2-3-4"));
+        assert!(is_capability_sid(&format!(
+            "S-1-0-{CAPABILITY_TAG}-1-2-3-4"
+        )));
     }
 
     #[test]

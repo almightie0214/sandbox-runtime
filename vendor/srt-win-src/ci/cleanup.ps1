@@ -13,23 +13,23 @@ param(
   [Parameter(Mandatory = $true)]
   [string]$Exe,
   # Must match smoke.ps1's default.
-  [string]$InstallSublayer = 'b2e8a6c4-1f73-4d09-9e25-c7b0d3a48f61',
+  [string]$InstallSublayer = 'c83372bf-e12f-4c6c-965c-e021d97a2e9d',
   # Must match smoke-exec.ps1's default.
-  [string]$ExecSublayer = '5b0e64f4-09f1-4c2e-8c97-4d2c0f4e9b7d',
+  [string]$ExecSublayer = 'e33e8071-d570-4dec-b97d-cb615dd8ea71',
   # Must match smoke-aces.ps1's default.
-  [string]$AcesSublayer = 'd3a85b1c-7e92-4f6a-b1d4-8e0c5f2a9b3e',
+  [string]$AcesSublayer = 'e3ad2ae0-4ddf-406b-be09-8e1e3e0e74cc',
   # Must match smoke-kill.ps1's default.
-  [string]$KillSublayer = '4c1f7a2e-8b9d-4e3a-9f6c-1d7e5a0b8c4f',
+  [string]$KillSublayer = '823ab9ee-c5a6-4666-9ec3-98ccad31a08f',
   # Must match test/sandbox/winsrt.test.ts.
-  [string]$TsSublayer = '7c1f0e90-3a2b-4f5d-9e8c-1d2e3f4a5b6c',
+  [string]$TsSublayer = '6c75dae0-717d-48e9-a3c7-175fb348ebb0',
 
-  [string]$AmbientSublayer = '9e4b2d7a-6c05-4f18-8a3d-2b9e7c1f5a0d',
+  [string]$AmbientSublayer = '1746846e-00e4-4521-b7ee-c44c83767844',
   # Must match smoke-machine-store.ps1.
-  [string]$MachineStoreSublayer = '4c7d9b21-3e58-4a06-9d17-8f2a6c40be93',
+  [string]$MachineStoreSublayer = '16fb9ab7-82e6-43db-b438-7e5d9abd221d',
   # Must match smoke-write-restricted.ps1.
-  [string]$WriteRestrictedSublayer = 'c8f3a1d5-2e6b-4a97-b0c4-5d1e7f9a3b62',
+  [string]$WriteRestrictedSublayer = 'db91c9db-0a83-4a58-8cfc-92f106c905fb',
   # Must match smoke-profile-read.ps1.
-  [string]$ProfileReadSublayer = 'e1a47c93-5d28-4b6f-a3c1-7f0e9d2b4a58'
+  [string]$ProfileReadSublayer = '9061553b-de99-4395-acff-8d013e35e847'
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -51,10 +51,10 @@ if (-not (Test-Path $Exe)) {
 # winsrt.test.ts installWindowsSandbox round-trip rows use these
 # sublayers; the test tears down via uninstallWindowsSandbox(). This
 # is belt-and-braces in case it crashed mid-row.
-& $Exe wfp uninstall --sublayer-guid 8d2f1e91-4b3c-5a6e-af9d-2e3f4a5b6c7d
-& $Exe wfp uninstall --sublayer-guid 9e3a2fa2-5c4d-6b7f-ba0e-3f4a5b6c7d8e
+& $Exe wfp uninstall --sublayer-guid 81c63d6e-2398-4c1e-9655-98037c20bd58
+& $Exe wfp uninstall --sublayer-guid 5cfde6ec-bf86-4440-9dc1-98f57489970d
 # winsrt.test.ts verifyWindowsWfpEgress row.
-& $Exe wfp uninstall --sublayer-guid 6a1e0f80-2b3c-4d5e-9f8a-1b2c3d4e5f60
+& $Exe wfp uninstall --sublayer-guid c649868c-ff48-4c4a-b312-b9a015540c63
 # Orphaned sandbox-user ACEs (working_aces rows whose holder PID
 # died mid-test). Best-effort — this only matters if a G-row
 # (smoke-exec) / A-row (smoke-aces) / H-row (winsrt.test.ts) threw
@@ -79,9 +79,9 @@ Get-ChildItem "$env:SystemDrive\" -Directory -Filter 'srt-pr-smoke-*' | ForEach-
   Remove-Item $_.FullName -Recurse -Force
 }
 # The record of kept write grants, if `acl forget --all` above could not clear it.
-Remove-Item 'HKCU:\Software\sandbox-runtime\PersistentGrants' -Recurse -Force
-Remove-LocalUser -Name srt-sandbox -ea SilentlyContinue
-Remove-LocalGroup -Name sandbox-runtime-users -ea SilentlyContinue
+Remove-Item 'HKCU:\Software\theora-sandbox\PersistentGrants' -Recurse -Force
+Remove-LocalUser -Name theora-sandbox -ea SilentlyContinue
+Remove-LocalGroup -Name theora-sandbox-users -ea SilentlyContinue
 Remove-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' `
-  -Name srt-sandbox -ea SilentlyContinue
+  -Name theora-sandbox -ea SilentlyContinue
 exit 0

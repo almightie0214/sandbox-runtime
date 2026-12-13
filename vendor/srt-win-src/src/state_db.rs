@@ -4,15 +4,15 @@
 //!
 //! TWO stores, split by scope and by writer:
 //!
-//! - SESSION store (`%LOCALAPPDATA%\sandbox-runtime\state.db`,
+//! - SESSION store (`%LOCALAPPDATA%\theora-sandbox\state.db`,
 //!   per-user): brokers / ace_holders / working_aces, and the
 //!   holderless `persistent_*` tables of `crate::persist`. These rows
 //!   DRIVE ACL mutations on the owning user's files, so they are
 //!   only trustworthy while only that user (and admins) can write
 //!   them — the directory is stamped real-user-only on every open.
-//! - MACHINE state (`HKLM\SOFTWARE\sandbox-runtime` — see
+//! - MACHINE state (`HKLM\SOFTWARE\theora-sandbox` — see
 //!   `crate::reg` — plus the `ca\` key material under
-//!   `%ProgramData%\sandbox-runtime`): install-owned, admin-written,
+//!   `%ProgramData%\theora-sandbox`): install-owned, admin-written,
 //!   read unprivileged. Not this module's concern beyond
 //!   [`machine_store_dir`] and the recompose ambient fold-in.
 //!
@@ -528,7 +528,7 @@ pub fn open_db() -> Result<Connection> {
     // granted root. `SetNamedSecurityInfoW` is
     // idempotent, so re-stamping an already-correct dir is a no-op.
     // Best-effort: if it fails we proceed (the `%LOCALAPPDATA%`
-    // default DACL already excludes the separate `srt-sandbox`
+    // default DACL already excludes the separate `theora-sandbox`
     // user; the explicit stamp + sandbox-users DENY below is
     // belt-and-braces against a working-tree ALLOW grant covering
     // this directory) and warn so the test harness can assert. We
@@ -839,9 +839,9 @@ pub(crate) fn open_memory_db_for_tests() -> Connection {
     .expect("in-memory session database")
 }
 
-/// The machine-wide store dir: `%ProgramData%\sandbox-runtime` —
+/// The machine-wide store dir: `%ProgramData%\theora-sandbox` —
 /// since the move of credential/marker/identity/CA-record/ambient
-/// state to `HKLM\SOFTWARE\sandbox-runtime` ([`crate::reg`]), this
+/// state to `HKLM\SOFTWARE\theora-sandbox` ([`crate::reg`]), this
 /// hosts only the managed CA key material (`ca\`), which must stay
 /// on the filesystem because the broker's unelevated
 /// generate-if-absent self-heal rewrites it. Created (and ACL'd) by
@@ -852,7 +852,7 @@ pub fn machine_store_dir() -> Result<PathBuf> {
     state_dir_from_base(std::env::var_os("ProgramData"), "ProgramData")
 }
 
-/// The per-user SESSION dir: `%LOCALAPPDATA%\sandbox-runtime` —
+/// The per-user SESSION dir: `%LOCALAPPDATA%\theora-sandbox` —
 /// ACL-bookkeeping state (`state.db`: brokers/holders/working
 /// ACEs). Per-user by design: these rows DRIVE ACL mutations on the
 /// owning user's files, so they must only be writable by that user
@@ -872,7 +872,7 @@ fn state_dir_from_base(base: Option<std::ffi::OsString>, var: &str) -> Result<Pa
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| anyhow!("{var} not set or empty"))?;
-    let dir = base.join("sandbox-runtime");
+    let dir = base.join("theora-sandbox");
     if !dir.is_absolute() {
         bail!(
             "state-DB directory '{}' is not absolute \
@@ -2186,7 +2186,7 @@ mod tests {
         );
         assert_eq!(
             ok.unwrap(),
-            PathBuf::from(r"C:\Users\u\AppData\Local\sandbox-runtime")
+            PathBuf::from(r"C:\Users\u\AppData\Local\theora-sandbox")
         );
     }
 

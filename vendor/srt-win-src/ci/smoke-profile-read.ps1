@@ -120,8 +120,9 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # Fixed test-only sublayer; referenced by cleanup.ps1.
-$Sublayer  = 'e1a47c93-5d28-4b6f-a3c1-7f0e9d2b4a58'
-$PortRange = '60080-60089'
+$Sublayer  = '9061553b-de99-4395-acff-8d013e35e847'
+$PortRange = '60180-60189'
+$CapPrefix = 'S-1-0-{0}-' -f 0x74736278 # tsbx
 
 if (-not $HooksExe) {
   Write-Host 'smoke-profile-read: SKIPPED — needs the test-hooks build of srt-win (cargo build --features test-hooks) as the second argument: the made-up profile is passed through --test-profile, which only that build has'
@@ -384,7 +385,7 @@ try {
     if (@($ph).Count -eq 0) { Ok "${row}: the empty directories the grant created are gone" }
     else { Fail "${row}: created directories left behind: $($ph -join ', ')" }
     $st = (Invoke-Srt $HooksAbs @('profile', 'status', '--test-profile', $prof)).json
-    $reg = Get-ItemProperty 'HKCU:\Software\sandbox-runtime\PersistentGrants' -ErrorAction SilentlyContinue
+    $reg = Get-ItemProperty 'HKCU:\Software\theora-sandbox\PersistentGrants' -ErrorAction SilentlyContinue
     if ($st.state -eq 'none' -and -not $reg.Profile -and -not $reg.ProfilePaths) { Ok "${row}: nothing is recorded" }
     else { Fail "${row}: still recorded: state=$($st.state) Profile=$($reg.Profile) paths=$(@($reg.ProfilePaths).Count)" }
   }
@@ -431,7 +432,7 @@ try {
   $kj | & $Exe acl grant --holder-pid $PID --sandbox-user-sid $sbSid --persistent 2>&1 | Out-Null
   $keptCode = $LASTEXITCODE
   End-Session
-  if ($keptCode -ne 0 -or (Sddl $keptAbove) -notmatch 'S-1-0-1936880739-') { Fail "G: setup — no kept write root on $keptAbove (exit=$keptCode): $(Sddl $keptAbove)" }
+  if ($keptCode -ne 0 -or (Sddl $keptAbove) -notmatch $CapPrefix) { Fail "G: setup — no kept write root on $keptAbove (exit=$keptCode): $(Sddl $keptAbove)" }
   $untouched = @((Join-Path $prof 'AppData\Local\Temp'), $sessFile)
   $sdBefore = @($untouched | ForEach-Object { Sddl $_ })
   function Dacl-Flags { param([string] $p) [regex]::Match((Sddl $p), 'D:([A-Z]*)\(').Groups[1].Value }
@@ -450,8 +451,8 @@ try {
   'LATE-TOKEN' | Set-Content -Encoding ASCII -LiteralPath $lateToken
   $lateSd = Sddl $lateToken
   $forgot = @($g.json.forgotten_roots | ForEach-Object { $_.path })
-  if (@($forgot | Where-Object { $_ -like '*\.config' }).Count -eq 1 -and (Sddl $keptAbove) -notmatch 'S-1-0-1936880739-' -and
-      $lateSd -notmatch 'S-1-0-1936880739-' -and $lateSd -notmatch ('\(A;[^)]*;;;' + [regex]::Escape($script:grpSid) + '\)')) {
+  if (@($forgot | Where-Object { $_ -like '*\.config' }).Count -eq 1 -and (Sddl $keptAbove) -notmatch $CapPrefix -and
+      $lateSd -notmatch $CapPrefix -and $lateSd -notmatch ('\(A;[^)]*;;;' + [regex]::Escape($script:grpSid) + '\)')) {
     Ok 'G: a kept write root above an exclusion is forgotten by the grant; a file created later in the excluded directory inherits no allow'
   } else { Fail "G: kept root above an exclusion: forgotten_roots=[$($forgot -join ', ')] root=$(Sddl $keptAbove) late=$lateSd" }
   if ($g.exit -eq 0 -and $g.json.complete) { Ok "G: grant complete ($($g.json.containers) containers, $($g.json.granted) granted, $($g.json.files) files, $($g.json.denied) excluded, $($g.json.placeholders) created)" }
@@ -692,7 +693,7 @@ try {
   if (Has-GroupAllow $vDeep) { Ok 'V: a deep child carries a copy of the entry' }
   else { Fail "V: deep child before the refresh: $(Sddl $vDeep)" }
   # The record an earlier release leaves: the same rows, an older list.
-  $vKey = 'HKCU:\Software\sandbox-runtime\PersistentGrants'
+  $vKey = 'HKCU:\Software\theora-sandbox\PersistentGrants'
   $vHeader = (Get-ItemProperty $vKey).Profile
   Set-ItemProperty $vKey -Name Profile -Value ($vHeader -replace '^1\|\d+\|', '1|3|')
   $st = Status

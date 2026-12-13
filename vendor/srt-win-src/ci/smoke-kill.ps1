@@ -27,8 +27,8 @@ $ErrorActionPreference = 'Stop'
 
 # Fixed test-only sublayer; distinct from the other smoke scripts.
 # Referenced verbatim by the workflow's always()-cleanup step.
-$Sublayer  = '4c1f7a2e-8b9d-4e3a-9f6c-1d7e5a0b8c4f'
-$PortRange = '60080-60089'
+$Sublayer  = '823ab9ee-c5a6-4666-9ec3-98ccad31a08f'
+$PortRange = '60180-60189'
 
 function Run { param([string[]] $argv)
   & $Exe @argv

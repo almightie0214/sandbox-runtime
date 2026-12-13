@@ -18,7 +18,7 @@ import * as os from 'os'
  * Get default config path
  */
 function getDefaultConfigPath(): string {
-  return path.join(os.homedir(), '.srt-settings.json')
+  return path.join(os.homedir(), '.theora-srt-settings.json')
 }
 
 /**
@@ -177,7 +177,7 @@ async function main(): Promise<void> {
   const program = new Command()
 
   program
-    .name('srt')
+    .name('theora-srt')
     .description(
       'Run commands in a sandbox with network and filesystem restrictions',
     )
@@ -189,18 +189,18 @@ async function main(): Promise<void> {
   program
     .command('windows-install')
     .description(
-      'Windows: provision the `srt-sandbox` user account + install WFP ' +
+      'Windows: provision the `theora-sandbox` user account + install WFP ' +
         'filters (one UAC prompt), then make your user profile readable ' +
         'to sandboxed commands, except for credential stores (no ' +
         'elevation; minutes on a large profile the first time). No ' +
-        'logout needed. Run it again after upgrading sandbox-runtime ' +
+        'logout needed. Run it again after upgrading @almightie0214/sandbox-runtime ' +
         'when a command asks for it, or to bring the profile read grant ' +
         'up to date: it upgrades the existing install in place.',
     )
     .option('--sublayer-guid <guid>', 'WFP sublayer GUID')
     .option(
       '--proxy-port-range <lo-hi>',
-      'loopback PERMIT port range (e.g. 60080-60089)',
+      'loopback PERMIT port range (e.g. 60180-60189)',
     )
     .option(
       '--allow-loopback',
@@ -209,7 +209,7 @@ async function main(): Promise<void> {
     )
     .option(
       '--sandbox-user <name>',
-      'name for the sandbox user account (default: srt-sandbox)',
+      'name for the sandbox user account (default: theora-sandbox)',
     )
     .option('--force', 'replace an existing install with different config')
     .option(
@@ -287,7 +287,7 @@ async function main(): Promise<void> {
                 : `NOT applied — ${r.profileGrant?.reason ?? 'unknown'}`) +
               `\n\n` +
               `No logout needed — the WFP filter keys on the dedicated ` +
-              `\`srt-sandbox\` user's SID, so your network is unaffected.` +
+              `\`theora-sandbox\` user's SID, so your network is unaffected.` +
               (r.wfp.allowLoopback
                 ? `\n\n${WINDOWS_ALLOW_LOOPBACK_EFFECT}`
                 : ''),
@@ -302,7 +302,7 @@ async function main(): Promise<void> {
   program
     .command('windows-uninstall')
     .description(
-      'Windows: remove WFP filters + the `srt-sandbox` account (one UAC prompt).',
+      'Windows: remove WFP filters + the `theora-sandbox` account (one UAC prompt).',
     )
     .option('--sublayer-guid <guid>', 'WFP sublayer GUID')
     .action(async (o: Record<string, string | undefined>) => {
@@ -317,7 +317,7 @@ async function main(): Promise<void> {
           console.error('Uninstall cancelled at the UAC prompt.')
           process.exit(2)
         }
-        console.log('WFP filters and `srt-sandbox` account removed.')
+        console.log('WFP filters and `theora-sandbox` account removed.')
       } catch (e) {
         console.error(`Error: ${(e as Error).message}`)
         process.exit(1)
@@ -343,7 +343,7 @@ async function main(): Promise<void> {
     .option('-d, --debug', 'enable debug logging')
     .option(
       '-s, --settings <path>',
-      'path to config file (default: ~/.srt-settings.json)',
+      'path to config file (default: ~/.theora-srt-settings.json)',
     )
     .option(
       '-c <command>',
@@ -352,7 +352,7 @@ async function main(): Promise<void> {
     .option(
       '--control-fd <fd>',
       'read config updates from an inherited file descriptor >= 3 (JSON lines ' +
-        'protocol; give srt a dedicated read-only end — see the README)',
+        'protocol; give theora-srt a dedicated read-only end — see the README)',
       parseControlFd,
     )
     .allowUnknownOption()

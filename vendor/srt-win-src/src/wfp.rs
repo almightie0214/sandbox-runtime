@@ -3,7 +3,7 @@
 //!
 //! ## Design
 //!
-//! At install time we provision the dedicated `srt-sandbox` local
+//! At install time we provision the dedicated `theora-sandbox` local
 //! user account ([`crate::user`]) and persist **one machine-wide**
 //! filter set — two filters at each of `FWPM_LAYER_ALE_AUTH_CONNECT_V4`
 //! and `_V6` (4 total, 6 with loopback open), all under one persistent
@@ -11,7 +11,7 @@
 //!
 //!   - **PERMIT loopback** (weight [`W_LOOPBACK`]) —
 //!     `IP_REMOTE_ADDRESS` is `127.0.0.0/8` (v4) / `::1` (v6) **and**
-//!     `IP_REMOTE_PORT` is in `[low, high]` (default 60080–60089). No
+//!     `IP_REMOTE_PORT` is in `[low, high]` (default 60180–60189). No
 //!     user condition. The sandboxed child reaches the host proxies —
 //!     which on Windows bind inside this range — but not arbitrary
 //!     loopback listeners. (Linux/macOS restrict the child to exactly
@@ -25,7 +25,7 @@
 //!
 //!   - **BLOCK sandbox user** (weight [`W_BLOCK`]) — `ALE_USER_ID` SD
 //!     = [`sddl_sandbox_user`]. Matches only tokens whose user SID is
-//!     `<srt-sandbox SID>`. Everyone else (the broker, services,
+//!     `<theora-sandbox SID>`. Everyone else (the broker, services,
 //!     SYSTEM, the real user) carries a different user SID → no match
 //!     → falls through to default-permit.
 //!
@@ -41,7 +41,7 @@
 //! access. Keying on the **user SID** means the surrogate-spawn
 //! class (schtasks, `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`, BITS,
 //! RunAs="Interactive User" COM) cannot defeat it: a process spawned
-//! under `srt-sandbox` by ANY mechanism still has the user SID and
+//! under `theora-sandbox` by ANY mechanism still has the user SID and
 //! still matches the BLOCK.
 //!
 //! Filters carry a small JSON tag in `providerData` (`{tool, kind,
@@ -82,15 +82,17 @@ use windows::core::{GUID, PCWSTR, PWSTR};
 /// Default sublayer GUID. Stable so uninstall can find filters from a
 /// previous install. Overridable via `--sublayer-guid` so an
 /// enterprise that provisions WFP via its own tooling can point us at
-/// theirs. {2c5d0ad6-5f3b-4d4e-9b8f-1a3e7c9d0b21}
-pub const DEFAULT_SUBLAYER_GUID: GUID = GUID::from_u128(0x2c5d0ad6_5f3b_4d4e_9b8f_1a3e7c9d0b21);
+/// theirs. {62056549-39a5-4ffc-a215-81c62fc84555}
+pub const DEFAULT_SUBLAYER_GUID: GUID = GUID::from_u128(0x62056549_39a5_4ffc_a215_81c62fc84555);
 
 /// Default loopback port range for the PERMIT filter. The JS mux
 /// proxy (front-end + http backend) binds inside this range on
 /// Windows so the sandboxed child can reach it. Ten ports leaves
 /// headroom for both listeners and for `EADDRINUSE` retries.
 /// Overridable via `--proxy-port-range`.
-pub const DEFAULT_PROXY_PORT_RANGE: (u16, u16) = (60080, 60089);
+pub const DEFAULT_PROXY_PORT_RANGE: (u16, u16) = (60180, 60189);
+
+const FILTER_TOOL: &str = "theora-srt-win";
 
 /// Sanity cap on `--proxy-port-range` width (`high - low`). The
 /// range exists to *narrow* loopback exposure relative to a
@@ -326,7 +328,7 @@ fn loopback_permit_conditions(
 /// [`uninstall_filters`] clean those up too.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct FilterTag {
-    /// Discriminator: `"srt-win"`. Anything else means the filter
+    /// Discriminator: `"theora-srt-win"`. Anything else means the filter
     /// belongs to some other tool that happens to share our sublayer.
     pub tool: String,
     /// `permit-loopback-user` / `permit-loopback-open` / `block-user`.
@@ -343,7 +345,7 @@ pub struct FilterTag {
 impl FilterTag {
     fn user(kind: &str, sid: &str, range: Option<(u16, u16)>) -> Self {
         Self {
-            tool: "srt-win".into(),
+            tool: FILTER_TOOL.into(),
             kind: kind.into(),
             port_range: range.map(|(l, h)| [l, h]),
             user_sid: Some(sid.into()),
@@ -429,7 +431,7 @@ const ALE_LAYERS: [(GUID, &str); 2] = [
 ];
 
 /// Walk every filter at the two ALE connect layers under
-/// `sublayer` that carries a parseable `srt-win` providerData tag,
+/// `sublayer` that carries a parseable `theora-srt-win` providerData tag,
 /// invoking `f(layer_name, filterKey, &tag)` for each. Owns the
 /// enum-handle and per-batch `FwpmFreeMemory0` lifecycle so callers
 /// don't duplicate the unsafe FFI walk.
@@ -498,7 +500,7 @@ fn for_each_tagged_filter(
                     )
                 };
                 if let Ok(tag) = serde_json::from_slice::<FilterTag>(bytes)
-                    && tag.tool == "srt-win"
+                    && tag.tool == FILTER_TOOL
                 {
                     // `tag` is owned (parsed from bytes); the
                     // `flt`/`bytes` borrows are released before
@@ -521,7 +523,7 @@ fn for_each_tagged_filter(
     Ok(())
 }
 
-/// Delete every srt-win-tagged filter under `sublayer`. Returns the
+/// Delete every theora-srt-win-tagged filter under `sublayer`. Returns the
 /// number deleted. Does not delete the sublayer itself.
 fn delete_tagged_filters(engine: &EngineHandle, sublayer: &GUID) -> Result<usize> {
     // Collect across both layers, then delete. Deletion is by global
@@ -557,7 +559,7 @@ fn add_filter(
     tag_bytes: &mut [u8],
 ) -> Result<()> {
     let mut name_w = wstr(name);
-    let mut desc_w = wstr("sandbox-runtime WFP filter");
+    let mut desc_w = wstr("theora-srt-win WFP filter");
     let mut weight_slot = weight;
     let mut filter = FWPM_FILTER0::default();
     // filterKey left zeroed → WFP assigns a fresh GUID. We identify
@@ -618,7 +620,7 @@ pub fn sddl_sandbox_user(sid: &str) -> String {
 /// [`filter_specs`] at each of the v4/v6 ALE-connect layers
 /// ([`filter_count`] total) — see the module doc for the design.
 ///
-/// Idempotent: any existing srt-win-tagged filters under `sublayer`
+/// Idempotent: any existing theora-srt-win-tagged filters under `sublayer`
 /// — including legacy discriminator-group-keyed filters from a
 /// pre-separate-user install — are deleted first, then a fresh set
 /// is added, all inside one WFP transaction.
@@ -636,8 +638,8 @@ pub fn install_filters(
     with_wfp_txn(|engine| {
         // Sublayer (idempotent). Display name identifies the owning
         // tool, not the user.
-        let mut sl_name = wstr("srt-win");
-        let mut sl_desc = wstr("sandbox-runtime WFP sublayer (sandbox-user fence)");
+        let mut sl_name = wstr(FILTER_TOOL);
+        let mut sl_desc = wstr("theora-srt-win WFP sublayer (sandbox-user fence)");
         let sl = FWPM_SUBLAYER0 {
             subLayerKey: *sublayer,
             displayData: FWPM_DISPLAY_DATA0 {
@@ -680,7 +682,7 @@ pub fn install_filters(
         ] {
             let v4 = label == "v4";
             for spec in &specs {
-                let name = format!("srt-win-{label}-{}", spec.kind);
+                let name = format!("{FILTER_TOOL}-{label}-{}", spec.kind);
                 let mut tag =
                     FilterTag::user(spec.kind, sandbox_user_sid, spec.port_range()).to_blob_bytes();
                 match spec.shape {
@@ -743,7 +745,7 @@ pub fn install_filters(
     })
 }
 
-/// Remove every srt-win-tagged filter under `sublayer`, then attempt
+/// Remove every theora-srt-win-tagged filter under `sublayer`, then attempt
 /// to delete the sublayer itself (best-effort; `FWP_E_IN_USE` means
 /// foreign filters are still under it).
 pub fn uninstall_filters(sublayer: &GUID) -> Result<usize> {
@@ -929,7 +931,7 @@ fn cannot_read(e: anyhow::Error) -> WfpStatus {
 pub fn parse_port_range(s: &str) -> Result<(u16, u16)> {
     let (lo_s, hi_s) = s
         .split_once('-')
-        .ok_or_else(|| anyhow!("expected LOW-HIGH (e.g. 60080-60089)"))?;
+        .ok_or_else(|| anyhow!("expected LOW-HIGH (e.g. 60180-60189)"))?;
     let lo: u16 = lo_s
         .trim()
         .parse()
@@ -1019,13 +1021,13 @@ mod tests {
 
     #[test]
     fn filter_list_with_loopback_closed_is_the_two_filter_set() {
-        let specs = filter_specs((60080, 60089), false);
+        let specs = filter_specs((60180, 60189), false);
         assert_eq!(
             specs.iter().map(|s| s.kind).collect::<Vec<_>>(),
             ["permit-loopback-user", "block-user"]
         );
-        assert_eq!(specs[0].shape, FilterShape::PermitLoopback((60080, 60089)));
-        assert_eq!(specs[0].port_range(), Some((60080, 60089)));
+        assert_eq!(specs[0].shape, FilterShape::PermitLoopback((60180, 60189)));
+        assert_eq!(specs[0].port_range(), Some((60180, 60189)));
         assert_eq!(specs[1].shape, FilterShape::BlockUser);
         assert_eq!(specs[1].port_range(), None);
         assert_eq!(filter_count(false), 4);
@@ -1033,8 +1035,8 @@ mod tests {
 
     #[test]
     fn filter_list_with_loopback_open_adds_exactly_one_permit() {
-        let closed = filter_specs((60080, 60089), false);
-        let open = filter_specs((60080, 60089), true);
+        let closed = filter_specs((60180, 60189), false);
+        let open = filter_specs((60180, 60189), true);
         assert_eq!(
             open.iter().map(|s| s.kind).collect::<Vec<_>>(),
             ["permit-loopback-user", "permit-loopback-open", "block-user"]
@@ -1163,8 +1165,8 @@ mod tests {
         let bk = FilterTag::user("block-user", sid, None);
         assert_eq!(bk.user_sid.as_deref(), Some(sid));
         assert_eq!(bk.port_range, None);
-        let lb = FilterTag::user("permit-loopback-user", sid, Some((60080, 60089)));
-        assert_eq!(lb.port_range, Some([60080, 60089]));
+        let lb = FilterTag::user("permit-loopback-user", sid, Some((60180, 60189)));
+        assert_eq!(lb.port_range, Some([60180, 60189]));
         // Round-trips through JSON.
         let back: FilterTag = serde_json::from_slice(&lb.to_blob_bytes()).unwrap();
         assert_eq!(back, lb);
@@ -1175,7 +1177,7 @@ mod tests {
         // A pre-port-range / pre-user-sid tag (the legacy
         // discriminator-group shape) must still parse so
         // uninstall/install can clean it up.
-        let legacy = br#"{"tool":"srt-win","kind":"permit-loopback"}"#;
+        let legacy = br#"{"tool":"theora-srt-win","kind":"permit-loopback"}"#;
         let t: FilterTag = serde_json::from_slice(legacy).unwrap();
         assert_eq!(t.kind, "permit-loopback");
         assert_eq!(t.port_range, None);
@@ -1191,7 +1193,7 @@ mod tests {
 
     #[test]
     fn parse_port_range_ok() {
-        assert_eq!(parse_port_range("60080-60089").unwrap(), (60080, 60089));
+        assert_eq!(parse_port_range("60180-60189").unwrap(), (60180, 60189));
         assert_eq!(parse_port_range(" 1 - 1 ").unwrap(), (1, 1));
         assert_eq!(
             parse_port_range("1-65").unwrap(),
@@ -1201,9 +1203,9 @@ mod tests {
 
     #[test]
     fn parse_port_range_rejects() {
-        assert!(parse_port_range("60089-60080").is_err()); // low>high
+        assert!(parse_port_range("60189-60180").is_err()); // low>high
         assert!(parse_port_range("1-1000").is_err()); // too wide
-        assert!(parse_port_range("60080").is_err()); // no dash
+        assert!(parse_port_range("60180").is_err()); // no dash
         assert!(parse_port_range("a-b").is_err()); // not u16
         assert!(parse_port_range("0-65536").is_err()); // overflow
         assert!(parse_port_range("0-9").is_err()); // port 0
@@ -1211,8 +1213,8 @@ mod tests {
 
     #[test]
     fn parse_guid_accepts_both_forms() {
-        let g1 = parse_guid("2c5d0ad6-5f3b-4d4e-9b8f-1a3e7c9d0b21").unwrap();
-        let g2 = parse_guid("{2c5d0ad6-5f3b-4d4e-9b8f-1a3e7c9d0b21}").unwrap();
+        let g1 = parse_guid("62056549-39a5-4ffc-a215-81c62fc84555").unwrap();
+        let g2 = parse_guid("{62056549-39a5-4ffc-a215-81c62fc84555}").unwrap();
         assert_eq!(g1, g2);
         assert_eq!(g1, DEFAULT_SUBLAYER_GUID);
     }

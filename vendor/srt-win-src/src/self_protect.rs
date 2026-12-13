@@ -16,17 +16,17 @@
 //! survives and the rewrite is a no-op for same-user children.
 //!
 //! Called by both the **broker** (real user, before
-//! `CreateProcessWithLogonW`) and the **runner** (`srt-sandbox`,
+//! `CreateProcessWithLogonW`) and the **runner** (`theora-sandbox`,
 //! before [`crate::launch::run_lockdown`]) — with DIFFERENT
 //! `extra_allow`:
 //!
 //!   - **broker** passes `Some(real-user-SID)`: the broker runs as
 //!     the real user; adding `<real-user>:FA` lets non-elevated
 //!     sibling tools (debuggers, task managers) open/query it. The
-//!     child runs as `srt-sandbox`, so this ACE does not match the
+//!     child runs as `theora-sandbox`, so this ACE does not match the
 //!     child.
-//!   - **runner** passes `None`: the runner runs as `srt-sandbox`
-//!     and so does the locked-down child. An `srt-sandbox:FA` ACE
+//!   - **runner** passes `None`: the runner runs as `theora-sandbox`
+//!     and so does the locked-down child. An `theora-sandbox:FA` ACE
 //!     here would let the child `OpenProcess(PROCESS_CREATE_PROCESS,
 //!     runner)` and parent-spawn under the runner's unrestricted
 //!     token — exactly what self-protection exists to close. The

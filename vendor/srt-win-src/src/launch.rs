@@ -114,7 +114,7 @@ const MITIGATION_IMAGE_LOAD_NO_LOW_LABEL: u64 = 1u64 << 56;
 /// return its exit code.
 ///
 /// Called only from `srt-win runner` — this process is the
-/// `srt-sandbox` user (via `CreateProcessWithLogonW`), has NO
+/// `theora-sandbox` user (via `CreateProcessWithLogonW`), has NO
 /// console (broker spawned it `CREATE_NO_WINDOW`; stdio are
 /// pipes), and the child runs under a restricted token
 /// with `BUILTIN\Administrators` flipped deny-only (LUA shape).
@@ -141,8 +141,8 @@ pub fn run_lockdown(
     //    without this it could open the runner with
     //    `PROCESS_CREATE_PROCESS` and parent-spawn under the runner's
     //    unrestricted token, escaping the job/winsta/mitigations.
-    //    `extra_allow = None` — we run as `srt-sandbox`; an
-    //    `srt-sandbox:FA` ACE here would match the child and undo the
+    //    `extra_allow = None` — we run as `theora-sandbox`; an
+    //    `theora-sandbox:FA` ACE here would match the child and undo the
     //    protection. First so the protection holds on every later
     //    error path. Best-effort — log on failure but don't abort,
     //    since a runner without self-protect is still strictly safer
@@ -196,7 +196,7 @@ pub fn run_lockdown(
     }
 
     // 4) Desktop isolation — fail closed. The broker created a
-    //    `WinSta0\srt-sb-…` desktop and passed it via `lpDesktop` to
+    //    `WinSta0\theora-srt-sb-…` desktop and passed it via `lpDesktop` to
     //    `CreateProcessWithLogonW`, so this runner is already on it
     //    (not `Default`). The child inherits via `lpDesktop = NULL`
     //    in step 8. If we're still on `Default`, the broker-side
@@ -257,7 +257,7 @@ pub fn run_lockdown(
     six.StartupInfo.hStdError = std_handles[2];
     six.lpAttributeList = attrs.list();
     // `lpDesktop = NULL` (zeroed) → child inherits this runner's
-    // station+desktop, which is the broker-created `srt-sb-…` per
+    // station+desktop, which is the broker-created `theora-srt-sb-…` per
     // step 4's assertion.
 
     // 9) Spawn suspended. `breakaway` was derived above (gated on
@@ -835,28 +835,28 @@ mod tests {
         let entries = merged(
             &[("SystemRoot", r"C:\Windows")],
             &[
-                ("HTTP_PROXY", "http://localhost:60080"),
-                ("HTTPS_PROXY", "http://localhost:60080"),
-                ("http_proxy", "http://localhost:60080"),
-                ("https_proxy", "http://localhost:60080"),
-                ("ALL_PROXY", "http://localhost:60080"),
-                ("all_proxy", "http://localhost:60080"),
-                ("GRPC_PROXY", "http://localhost:60080"),
-                ("grpc_proxy", "http://localhost:60080"),
-                ("FTP_PROXY", "socks5h://localhost:60081"),
-                ("ftp_proxy", "socks5h://localhost:60081"),
-                ("RSYNC_PROXY", "localhost:60081"),
+                ("HTTP_PROXY", "http://localhost:60180"),
+                ("HTTPS_PROXY", "http://localhost:60180"),
+                ("http_proxy", "http://localhost:60180"),
+                ("https_proxy", "http://localhost:60180"),
+                ("ALL_PROXY", "http://localhost:60180"),
+                ("all_proxy", "http://localhost:60180"),
+                ("GRPC_PROXY", "http://localhost:60180"),
+                ("grpc_proxy", "http://localhost:60180"),
+                ("FTP_PROXY", "socks5h://localhost:60181"),
+                ("ftp_proxy", "socks5h://localhost:60181"),
+                ("RSYNC_PROXY", "localhost:60181"),
             ],
         );
         assert_eq!(entries.len(), 7, "{entries:?}");
         for name in ["http_proxy", "https_proxy", "all_proxy", "grpc_proxy"] {
-            assert_eq!(value_of(&entries, name), Some("http://localhost:60080"));
+            assert_eq!(value_of(&entries, name), Some("http://localhost:60180"));
         }
         assert_eq!(
             value_of(&entries, "ftp_proxy"),
-            Some("socks5h://localhost:60081")
+            Some("socks5h://localhost:60181")
         );
-        assert_eq!(value_of(&entries, "RSYNC_PROXY"), Some("localhost:60081"));
+        assert_eq!(value_of(&entries, "RSYNC_PROXY"), Some("localhost:60181"));
     }
 
     #[test]
@@ -884,7 +884,7 @@ mod tests {
     fn env_other_names_keep_their_spelling_and_get_no_second_one() {
         let over = [
             ("NODE_USE_ENV_PROXY", "1"),
-            ("DOCKER_HTTP_PROXY", "http://localhost:60080"),
+            ("DOCKER_HTTP_PROXY", "http://localhost:60180"),
             ("Foo_Proxy", "x"),
             ("HTTP_PROXYX", "x"),
             ("PATH", r"C:\Windows"),
@@ -907,7 +907,7 @@ mod tests {
             ],
             &[
                 ("PATH", r"C:\Windows"),
-                ("https_proxy", "http://localhost:60080"),
+                ("https_proxy", "http://localhost:60180"),
                 ("NODE_USE_ENV_PROXY", "0"),
             ],
         );
@@ -915,7 +915,7 @@ mod tests {
         assert_eq!(value_of(&entries, "PATH"), Some(r"C:\Windows"));
         assert_eq!(
             value_of(&entries, "https_proxy"),
-            Some("http://localhost:60080")
+            Some("http://localhost:60180")
         );
         assert_eq!(value_of(&entries, "NODE_USE_ENV_PROXY"), Some("0"));
         assert_eq!(value_of(&entries, "TEMP"), Some(r"C:\Users\sandbox\Temp"));
@@ -949,7 +949,7 @@ mod tests {
                 ("NODE_USE_ENV_PROXY", "1"),
                 ("node_use_env_proxy", ""),
                 ("HTTPS_PROXY", "http://masked"),
-                ("https_proxy", "http://localhost:60080"),
+                ("https_proxy", "http://localhost:60180"),
             ],
         );
         assert_eq!(
@@ -957,7 +957,7 @@ mod tests {
             vec![
                 (
                     "https_proxy".to_string(),
-                    "http://localhost:60080".to_string()
+                    "http://localhost:60180".to_string()
                 ),
                 ("node_use_env_proxy".to_string(), String::new()),
             ]

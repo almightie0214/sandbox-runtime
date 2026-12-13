@@ -102,7 +102,7 @@ describe('mitm-ca: ephemeral generation', () => {
       expect(readFileSync(ca.keyPath, 'utf8')).toBe(ca.keyPem)
       expect(ca.certPem).toContain('-----BEGIN CERTIFICATE-----')
       expect(ca.cert.subject.getField('CN').value).toBe(
-        'sandbox-runtime ephemeral CA',
+        'theora-sandbox ephemeral CA',
       )
       expect(ca.key.n).toBeDefined()
       // Can mint a leaf against it.
@@ -243,7 +243,7 @@ describe('mitm-ca: generateCa + validateCaPair', () => {
     const d = generateCa()
     const cert = forge.pki.certificateFromPem(d.certPem)
     expect(cert.subject.getField('CN').value).toBe(
-      'sandbox-runtime ephemeral CA',
+      'theora-sandbox ephemeral CA',
     )
     const days =
       (cert.validity.notAfter.getTime() - Date.now()) / (24 * 60 * 60 * 1000)
@@ -345,7 +345,7 @@ describe('mitm-ca: generateEmptyCrl', () => {
         { input: ca.crlDer, encoding: 'utf8' },
       )
       expect(text.status).toBe(0)
-      expect(text.stdout).toMatch(/Issuer:.*sandbox-runtime ephemeral CA/)
+      expect(text.stdout).toMatch(/Issuer:.*theora-sandbox ephemeral CA/)
       expect(text.stdout).toContain('No Revoked Certificates')
       expect(text.stdout).toMatch(/CRL Number:\s*\n?\s*1/)
       // -CAfile makes openssl verify the CRL signature against the CA.

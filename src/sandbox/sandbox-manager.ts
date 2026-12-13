@@ -2385,7 +2385,7 @@ function computeWindowsFsAccessSet(
   // writeConfig left undefined). On Windows this means no grant, and
   // no stamp but a masked file's; credential FILE denies are dropped
   // along with the rest (credential ENV: mode:'deny' is structural
-  // under the fresh srt-sandbox env; mode:'mask' sentinels are passed
+  // under the fresh theora-sandbox env; mode:'mask' sentinels are passed
   // via the --env overlay).
   if (fs?.disabled) {
     return {
@@ -3086,7 +3086,7 @@ async function wrapWithSandboxOnce(
  *
  * On Windows this is the ONLY supported wrap method (see
  * {@link wrapWithSandbox}); `env` is the broker process's spawn env
- * — the sandboxed child gets a fresh `srt-sandbox` profile env with
+ * — the sandboxed child gets a fresh `theora-sandbox` profile env with
  * only the `--env` overlay baked into `argv` (see
  * {@link wrapCommandWithSandboxWindows}). On
  * macOS/Linux `argv` is `[binShell, '-c', <wrapWithSandbox result>]`
@@ -3146,7 +3146,7 @@ async function wrapWithSandboxArgv(
     // filesystem.disabled bypasses ALL filesystem rule generation
     // — including credential-derived file denies — same ordering
     // as session-level `computeWindowsFsAccessSet` (credential
-    // ENV: mode:'deny' is structural under the fresh srt-sandbox
+    // ENV: mode:'deny' is structural under the fresh theora-sandbox
     // env; mode:'mask' sentinels are passed via the --env
     // overlay). The masked files stay denied, as of this wrap: the
     // session has stamped the ones it found at initialize().
@@ -3241,7 +3241,7 @@ async function wrapWithSandboxArgv(
       // the install recorded: a difference is refused, never ignored.
       allowLoopback: wantsLoopback,
       // mode:'deny' env vars are structurally absent (fresh
-      // srt-sandbox profile env). mode:'mask' sentinels are
+      // theora-sandbox profile env). mode:'mask' sentinels are
       // passed via the --env overlay so the sandboxed child sees
       // the sentinel value, same as macOS/Linux.
       setEnvVars: credentialRestrictions.setEnvVars,

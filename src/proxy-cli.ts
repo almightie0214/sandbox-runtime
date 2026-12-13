@@ -1,5 +1,5 @@
 /**
- * `srt proxy` argument handling, shared by the `srt` CLI and the
+ * `theora-srt proxy` argument handling, shared by the `theora-srt` CLI and the
  * standalone proxy entry (proxy-main.ts). Kept free of anything that needs
  * files next to the bundle (vendor/, or package.json read at run time), so
  * it compiles into a single executable. The package manifest is a static
@@ -89,7 +89,7 @@ export async function runProxyCli(argv: string[]): Promise<void> {
     }, rssEvery).unref()
   }
   const fail = (msg: string): never => {
-    console.error(`srt proxy: ${msg}`)
+    console.error(`theora-srt proxy: ${msg}`)
     process.exit(2)
   }
   const inFd = (o.deciderFd ?? o.deciderIn) as number | undefined
@@ -123,7 +123,7 @@ export async function runProxyCli(argv: string[]): Promise<void> {
           `--listen ${JSON.stringify(o.listen)} is not a loopback address (127.0.0.0/8, [::1] or localhost); pass --listen-any-interface to bind it anyway`,
         )
       console.error(
-        `srt proxy: warning: --listen-any-interface: the listener on ${o.listen} is reachable from other hosts and is unauthenticated`,
+        `theora-srt proxy: warning: --listen-any-interface: the listener on ${o.listen} is reachable from other hosts and is unauthenticated`,
       )
     }
     listen = { host, port }
@@ -146,7 +146,7 @@ export async function runProxyCli(argv: string[]): Promise<void> {
       stripResponseHeaders: o.stripResponseHeader as string[] | undefined,
       plaintextHeaderSet: o.plaintextHeaderSet === true,
       onClosed: why => {
-        console.error(`srt proxy: stopped (${why})`)
+        console.error(`theora-srt proxy: stopped (${why})`)
         process.exit(why.startsWith('start failed') ? 1 : 0)
       },
     })
@@ -154,7 +154,7 @@ export async function runProxyCli(argv: string[]): Promise<void> {
     await p.ready
     const a = 'fd' in listen ? null : p.listener.address()
     console.error(
-      `srt proxy: serving ${a && typeof a !== 'string' ? `${a.address}:${a.port}` : `fd ${(listen as { fd: number }).fd}`}`,
+      `theora-srt proxy: serving ${a && typeof a !== 'string' ? `${a.address}:${a.port}` : `fd ${(listen as { fd: number }).fd}`}`,
     )
   } catch (e) {
     fail((e as Error).message)

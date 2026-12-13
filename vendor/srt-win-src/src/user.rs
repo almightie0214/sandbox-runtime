@@ -45,11 +45,11 @@ use crate::{sam, sid};
 /// runs as. Overridable at install time via `--sandbox-user`; the
 /// active name is recorded in the setup marker
 /// ([`crate::install::read_setup`]).
-pub const SANDBOX_USER: &str = "srt-sandbox";
+pub const SANDBOX_USER: &str = "theora-sandbox";
 
 /// Local group that holds [`SANDBOX_USER`]. Trustee for the
 /// credential-file DENY ACE.
-pub const SANDBOX_GROUP: &str = "sandbox-runtime-users";
+pub const SANDBOX_GROUP: &str = "theora-sandbox-users";
 
 /// Result of [`provision`] — the password is returned in clear so
 /// the caller can DPAPI-encrypt and persist it; it is not stored
@@ -84,7 +84,7 @@ pub struct UserStatus {
     pub in_builtin_users: bool,
     /// In [`SANDBOX_GROUP`].
     pub in_sandbox_group: bool,
-    /// Winlogon `SpecialAccounts\UserList\srt-sandbox` = 0.
+    /// Winlogon `SpecialAccounts\UserList\theora-sandbox` = 0.
     pub hidden_from_logon: bool,
 }
 
@@ -107,7 +107,7 @@ const SID_BUILTIN_USERS: &str = "S-1-5-32-545";
 ///
 /// Requires elevation (NetUserAdd → `ERROR_ACCESS_DENIED` otherwise).
 pub fn provision(name: &str, we_own_it: bool) -> Result<ProvisionedUser> {
-    sam::ensure_local_group(SANDBOX_GROUP, "sandbox-runtime sandbox-user group")?;
+    sam::ensure_local_group(SANDBOX_GROUP, "theora-sandbox sandbox-user group")?;
     let password = ensure_user(name, we_own_it)?;
 
     // Resolve the freshly-created user's SID so group membership is
@@ -296,7 +296,7 @@ fn ensure_user(name: &str, we_own_it: bool) -> Result<String> {
              manages)."
         );
     }
-    let mut comment_w = wstr("sandbox-runtime sandboxed-child account");
+    let mut comment_w = wstr("theora-sandbox sandboxed-child account");
     // Bound in the header (defense-in-depth) *and* in the inner
     // `attempt + 1 < MAX_PW_ATTEMPTS` guards — the last iteration
     // falls through to the standard error branches, and if a future

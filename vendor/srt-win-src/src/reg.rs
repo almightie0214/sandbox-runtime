@@ -1,4 +1,4 @@
-//! Machine-wide install state in `HKLM\SOFTWARE\sandbox-runtime`.
+//! Machine-wide install state in `HKLM\SOFTWARE\theora-sandbox`.
 //!
 //! The registry is the natural home for small machine-wide
 //! key/value state written by an elevated installer and read
@@ -17,7 +17,7 @@
 //! Layout (all opens `KEY_WOW64_64KEY` so a 32-bit build would not
 //! land in WOW6432Node):
 //!
-//! - `HKLM\SOFTWARE\sandbox-runtime`: `MarkerVersion` (DWORD,
+//! - `HKLM\SOFTWARE\theora-sandbox`: `MarkerVersion` (DWORD,
 //!   written LAST — registry writes are not transactional across
 //!   values, so the marker is the commit point), `SandboxUser`,
 //!   `SandboxUserSid`, `SandboxGroupSid` (SZ), `CreatedAt`
@@ -48,9 +48,11 @@ use windows::Win32::System::Registry::{
 
 use crate::util::{OwnedSd, pcwstr, wstr};
 
-pub const BASE: &str = r"SOFTWARE\sandbox-runtime";
-pub const CRED_SUBKEY: &str = r"SOFTWARE\sandbox-runtime\Cred";
-pub const CA_SUBKEY: &str = r"SOFTWARE\sandbox-runtime\Ca";
+pub const BASE: &str = r"SOFTWARE\theora-sandbox";
+pub static CRED_SUBKEY: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!(r"{BASE}\Cred"));
+pub static CA_SUBKEY: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!(r"{BASE}\Ca"));
 
 /// RAII HKEY.
 pub struct Key(HKEY);
@@ -319,7 +321,7 @@ pub fn set_key_dacl_from_sddl(path: &str, sddl: &str) -> Result<()> {
     crate::util::win32_ok(r, &format!("SetNamedSecurityInfoW(HKLM\\{path})"))
 }
 
-/// Delete the whole `HKLM\SOFTWARE\sandbox-runtime` tree
+/// Delete the whole `HKLM\SOFTWARE\theora-sandbox` tree
 /// (uninstall). No-op when absent.
 pub fn delete_tree() -> Result<()> {
     let w = wstr(BASE);

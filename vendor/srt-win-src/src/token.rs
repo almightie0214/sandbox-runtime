@@ -4,7 +4,7 @@
 //!   - `SidsToDisable = [BUILTIN\Administrators, <every
 //!     SE_GROUP_LOGON_ID SID in the base token>]` — flips them to
 //!     `SE_GROUP_USE_FOR_DENY_ONLY`. Admins is belt-and-braces (the
-//!     runner runs as `srt-sandbox`, so it normally lacks Admins;
+//!     runner runs as `theora-sandbox`, so it normally lacks Admins;
 //!     covers elevated brokers / CI runners where the sandbox user
 //!     was added to Admins out-of-band). The **logon SID(s) are the
 //!     load-bearing strip**: seclogon stamps the broker's
@@ -378,7 +378,7 @@ pub(crate) fn set_il(tok: HANDLE, rid: u32) -> Result<()> {
 /// child token is deny-only (see [`make_sandbox_token`]), so a
 /// logon-SID ALLOW ACE here would be ignored at access-check.
 /// Siblings inside the sandbox (e.g. a parallel build's worker
-/// processes) share the `srt-sandbox` user SID, so the user-SID grant
+/// processes) share the `theora-sandbox` user SID, so the user-SID grant
 /// covers them — and the broker (different user, two hops away) never
 /// opens child-created objects directly.
 fn set_default_dacl(tok: HANDLE, base: HANDLE) -> Result<()> {
@@ -521,8 +521,8 @@ mod tests {
             ["S-1-5-21-1-2-3-1005", "S-1-1-0", "S-1-5-12"]
         );
         let (a, b) = (
-            "S-1-0-1936880739-1-2-3-4".to_owned(),
-            "S-1-0-1936880739-5-6-7-8".to_owned(),
+            crate::persist::capability_sid_from([1; 16]),
+            crate::persist::capability_sid_from([2; 16]),
         );
         assert_eq!(
             restricting_sid_list("S-1-5-21-1-2-3-1005", &[b.clone(), a.clone(), b.clone()]),

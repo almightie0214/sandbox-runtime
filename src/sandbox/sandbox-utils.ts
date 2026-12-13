@@ -1032,7 +1032,7 @@ const SAFE_DIRECTORY_WILDCARD_THRESHOLD = 8
  *   - `safe.directory=<dir>` for each entry in `safeDirs` (or one
  *     `safe.directory=*` when the list is long) — inside the sandbox
  *     the working tree is owned by a different user (Windows: the
- *     real user vs `srt-sandbox`; Linux: unmapped uid under
+ *     real user vs `theora-sandbox`; Linux: unmapped uid under
  *     `bwrap --unshare-user`), so git refuses with "detected dubious
  *     ownership" without it.
  *   - `http.schannelUseSSLCAInfo=true` and

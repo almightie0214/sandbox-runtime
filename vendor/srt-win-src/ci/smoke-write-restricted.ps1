@@ -22,10 +22,10 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # Fixed test-only sublayer; referenced by cleanup.ps1.
-$Sublayer  = 'c8f3a1d5-2e6b-4a97-b0c4-5d1e7f9a3b62'
-$PortRange = '60080-60089'
-$PortLo    = 60080
-$PortHi    = 60089
+$Sublayer  = 'db91c9db-0a83-4a58-8cfc-92f106c905fb'
+$PortRange = '60180-60189'
+$PortLo    = 60180
+$PortHi    = 60189
 
 # Absolute: sandboxed children run these binaries and do not share our cwd.
 $ExeAbs = (Resolve-Path $Exe).Path
@@ -153,7 +153,7 @@ function End-Session {
 }
 function Sddl { param([string] $p) (Get-Acl -LiteralPath $p).Sddl }
 # Whether a path's DACL names a capability SID or the sandbox group.
-$CapPrefix = 'S-1-0-1936880739-'
+$CapPrefix = 'S-1-0-{0}-' -f 0x74736278 # tsbx
 function Has-Persistent { param([string] $p)
   $sd = Sddl $p
   return ($sd -match [regex]::Escape($CapPrefix)) -or ($sd -match [regex]::Escape($script:grpSid))
@@ -493,7 +493,7 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
   else { Fail "P: user status reports persistent_grants=$($st | ConvertTo-Json -Compress) before any was made" }
 
   # ── P0: no kept grant on an install of the previous setup version ─
-  $reg = 'HKLM:\SOFTWARE\sandbox-runtime'
+  $reg = 'HKLM:\SOFTWARE\theora-sandbox'
   $curMarker = (Get-ItemProperty $reg).MarkerVersion
   Set-ItemProperty $reg -Name MarkerVersion -Value ($curMarker - 1)
   try {
@@ -786,7 +786,7 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
     & $Exe acl grant --holder-pid $PID --sandbox-user-sid $sbSid 2>&1 | Out-String
   if ($LASTEXITCODE -ne 0 -and (Sddl $pb) -notmatch [regex]::Escape(";;;$sbSid)")) { Ok 'P8: a per-session acl grant is refused while a persistent grant exists' }
   else { Fail "P8: a per-session acl grant was not refused (exit=$LASTEXITCODE): $raw" }
-  $dbDir = Join-Path $env:LOCALAPPDATA 'sandbox-runtime'
+  $dbDir = Join-Path $env:LOCALAPPDATA 'theora-sandbox'
   Remove-Item (Join-Path $dbDir 'state.db*') -Force -ErrorAction SilentlyContinue
   if (Test-Path (Join-Path $dbDir 'state.db')) { Fail 'P8: could not delete the state database — the next rows prove less' }
   Refused 'after the state database is deleted'
@@ -832,7 +832,7 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
 
   # ── P10: a grant neither store records ───────────────────────────
   $g = Grant-P @($pb)
-  Remove-Item 'HKCU:\Software\sandbox-runtime\PersistentGrants' -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item 'HKCU:\Software\theora-sandbox\PersistentGrants' -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item (Join-Path $dbDir 'state.db*') -Force -ErrorAction SilentlyContinue
   if ($g.exit -ne 0 -or -not (Has-Persistent $pb)) { Fail 'P10: setup — PB is not carrying a persistent grant' }
   else {
@@ -853,7 +853,7 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
   else {
     End-Session
     & $Exe uninstall --sublayer-guid $Sublayer 2>&1 | Out-String | Write-Host
-    $left = @((Get-ItemProperty 'HKCU:\Software\sandbox-runtime\PersistentGrants' -ErrorAction SilentlyContinue).Roots |
+    $left = @((Get-ItemProperty 'HKCU:\Software\theora-sandbox\PersistentGrants' -ErrorAction SilentlyContinue).Roots |
       Where-Object { $_ })
     if (Has-Persistent $pb) {
       Fail "P11: PB still carries persistent ACEs after uninstall: $(Sddl $pb)"

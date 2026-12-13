@@ -1,7 +1,7 @@
 //! Thin DPAPI wrappers (`CryptProtectData` / `CryptUnprotectData`).
 //!
 //! Used to encrypt the sandbox user's password at rest in
-//! `HKLM\SOFTWARE\sandbox-runtime\Cred\Blob`.
+//! `HKLM\SOFTWARE\theora-sandbox\Cred\Blob`.
 //!
 //! ## SECURITY: machine-scope DPAPI is NOT a boundary
 //!
@@ -10,7 +10,7 @@
 //! wrote — but it also lets **any local account** (including the
 //! sandbox user) decrypt the same blob if it can read it. The
 //! credential file's **DACL** is the only gate: the state-DB
-//! directory carries an explicit `(D;OICI;FA;;;<sandbox-runtime-users>)`
+//! directory carries an explicit `(D;OICI;FA;;;<theora-sandbox-users>)`
 //! DENY plus the broker-only `PROTECTED` allow set. With that DENY in
 //! place the sandbox user's `CreateFileW` fails before DPAPI is ever
 //! reached.

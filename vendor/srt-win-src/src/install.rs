@@ -6,7 +6,7 @@
 //! [`crate::user::provision`]) and read by the non-elevated broker
 //! at `srt-win exec` / `srt-win user status` time.
 //!
-//! The store is `HKLM\SOFTWARE\sandbox-runtime` ([`crate::reg`]):
+//! The store is `HKLM\SOFTWARE\theora-sandbox` ([`crate::reg`]):
 //! identity + marker under the default admin-write/users-read DACL,
 //! the DPAPI credential blob in the `Cred` subkey (Users read-only,
 //! sandbox DENY), the CA record in the `Ca` subkey (user-recordable
@@ -72,11 +72,11 @@ pub struct SetupInfo {
 }
 
 /// Guard the one piece of install state that must stay on the
-/// FILESYSTEM: `%ProgramData%\sandbox-runtime\ca\` — the managed
+/// FILESYSTEM: `%ProgramData%\theora-sandbox\ca\` — the managed
 /// CA key material, which the broker's unelevated generate-if-absent
 /// self-heal must be able to rewrite (so it cannot live under an
 /// admin-only registry key). Everything else moved to
-/// `HKLM\SOFTWARE\sandbox-runtime` ([`crate::reg`]), whose default
+/// `HKLM\SOFTWARE\theora-sandbox` ([`crate::reg`]), whose default
 /// security model needs none of this.
 ///
 /// `%ProgramData%`'s default DACL lets standard users pre-create
@@ -144,7 +144,7 @@ pub fn provision_machine_store(sandbox_group_sid: &str) -> Result<std::path::Pat
 }
 
 /// Record the install: identity + marker into
-/// `HKLM\SOFTWARE\sandbox-runtime` and the DPAPI credential blob
+/// `HKLM\SOFTWARE\theora-sandbox` and the DPAPI credential blob
 /// into its `Cred` subkey (created with an explicit
 /// SYSTEM/Admins-full, Users-read, sandbox-DENY DACL — atomic with
 /// creation, and nothing unprivileged can pre-create a key under
@@ -167,7 +167,7 @@ pub fn write_setup(u: &user::ProvisionedUser) -> Result<()> {
         "O:BAD:P(D;;KA;;;{})(A;;KA;;;SY)(A;;KA;;;BA)(A;;KR;;;BU)",
         u.group_sid
     );
-    let cred = crate::reg::ensure_key_with_dacl(crate::reg::CRED_SUBKEY, &cred_sddl)?;
+    let cred = crate::reg::ensure_key_with_dacl(crate::reg::CRED_SUBKEY.as_str(), &cred_sddl)?;
     cred.set_binary("Blob", &blob)?;
     // Ca subkey: Users KEY_READ|KEY_SET_VALUE (0x2001b) so the
     // unelevated trust-ca can record the DER; sandbox group DENY so
@@ -176,7 +176,7 @@ pub fn write_setup(u: &user::ProvisionedUser) -> Result<()> {
         "O:BAD:P(D;;KA;;;{})(A;;KA;;;SY)(A;;KA;;;BA)(A;;0x2001b;;;BU)",
         u.group_sid
     );
-    let ca = crate::reg::ensure_key_with_dacl(crate::reg::CA_SUBKEY, &ca_sddl)?;
+    let ca = crate::reg::ensure_key_with_dacl(crate::reg::CA_SUBKEY.as_str(), &ca_sddl)?;
     if name_changed {
         crate::reg::delete_value(&ca, "Der")?;
     }
@@ -333,7 +333,7 @@ pub fn clear_ambient_denies(sandbox_sid: &str) -> Result<usize> {
     Ok(removed)
 }
 
-/// Read the install record from `HKLM\SOFTWARE\sandbox-runtime`.
+/// Read the install record from `HKLM\SOFTWARE\theora-sandbox`.
 /// `Ok(None)` when no install has run (key or marker absent). The
 /// values are trustworthy as read: only administrators can write
 /// them (HKLM\SOFTWARE default DACL), which is what deleted the
@@ -503,7 +503,7 @@ pub fn require_allow_loopback(configured: bool) -> std::result::Result<(), Strin
 /// ever ran. `Ok(None)` when no install has run or no CA
 /// is recorded.
 pub fn read_ca_cert() -> Result<Option<crate::cert_store::CertDer>> {
-    let Some(ca) = crate::reg::Key::open(crate::reg::CA_SUBKEY, false)? else {
+    let Some(ca) = crate::reg::Key::open(crate::reg::CA_SUBKEY.as_str(), false)? else {
         return Ok(None);
     };
     match ca.get_binary("Der")? {
@@ -548,11 +548,11 @@ pub fn read_cred() -> Result<SandboxCred> {
 /// means the install is incomplete; the repair is the elevated
 /// re-run either way.
 pub(crate) fn read_cred_blob() -> Result<Vec<u8>> {
-    let key = crate::reg::Key::open(crate::reg::CRED_SUBKEY, false)?.ok_or_else(|| {
+    let key = crate::reg::Key::open(crate::reg::CRED_SUBKEY.as_str(), false)?.ok_or_else(|| {
         anyhow!(
             "no credential key (HKLM\\{}) — run `srt-win install` \
              (elevated) to (re)provision it",
-            crate::reg::CRED_SUBKEY,
+            crate::reg::CRED_SUBKEY.as_str(),
         )
     })?;
     key.get_binary("Blob")?.ok_or_else(|| {
@@ -579,7 +579,7 @@ pub fn cred_present() -> bool {
 }
 
 /// Write `der` into the **sandbox user's** `CurrentUser\Root` via a
-/// one-shot `CreateProcessWithLogonW(srt-sandbox, "srt-win runner")`
+/// one-shot `CreateProcessWithLogonW(theora-sandbox, "srt-win runner")`
 /// carrying [`runner::RunnerCmd::InstallCa`], and — only on success
 /// — record it in the `sandbox_user.ca_cert` column. The state-DB
 /// record is what the host's `tlsTerminate` gate keys on, so it must
@@ -606,7 +606,7 @@ pub fn trust_ca(der: &crate::cert_store::CertDer, cred: &SandboxCred, sb_sid: &s
     }
     // Set-value open, not KEY_WRITE: trust-ca runs UNELEVATED, and
     // the Ca DACL grants Users exactly KEY_READ|KEY_SET_VALUE.
-    let ca = crate::reg::Key::open_for_set_value(crate::reg::CA_SUBKEY)?
+    let ca = crate::reg::Key::open_for_set_value(crate::reg::CA_SUBKEY.as_str())?
         .ok_or_else(|| anyhow!("CA key absent — run `srt-win install` first"))?;
     ca.set_binary("Der", der.as_bytes())
 }
@@ -622,8 +622,8 @@ pub fn clear_setup() -> Result<()> {
     if kept.is_empty() {
         return crate::reg::delete_tree();
     }
-    crate::reg::delete_subtree(crate::reg::CRED_SUBKEY)?;
-    crate::reg::delete_subtree(crate::reg::CA_SUBKEY)?;
+    crate::reg::delete_subtree(crate::reg::CRED_SUBKEY.as_str())?;
+    crate::reg::delete_subtree(crate::reg::CA_SUBKEY.as_str())?;
     if let Some(base) = crate::reg::Key::open(crate::reg::BASE, true)? {
         for v in [
             "SandboxUser",
@@ -644,7 +644,7 @@ mod tests {
     use super::*;
     use crate::wfp::DEFAULT_SUBLAYER_GUID;
 
-    const A: &str = "2c5d0ad6-5f3b-4d4e-9b8f-1a3e7c9d0b21";
+    const A: &str = "62056549-39a5-4ffc-a215-81c62fc84555";
     const B: &str = "7d3c1a52-6e0b-4f8a-b1d4-2a9c5e7f3b60";
 
     fn modes(v: &[&str]) -> Vec<(String, String)> {

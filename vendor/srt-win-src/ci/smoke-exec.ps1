@@ -1,7 +1,7 @@
 <#
   Smoke test for `srt-win exec` (the two-hop sandbox-user launch).
 
-  Self-contained: provisions the `srt-sandbox` account + WFP filters
+  Self-contained: provisions the `theora-sandbox` account + WFP filters
   under a fixed test-only sublayer GUID via `srt-win install`, then
   exercises exec end-to-end. The fixed GUID lets the workflow's
   `if: always()` cleanup step uninstall any leaked filters even if
@@ -17,13 +17,13 @@ $ErrorActionPreference = 'Stop'
 # Fixed test-only sublayer; distinct from srt-win's compile-time
 # default and from anything smoke.ps1 uses. Referenced verbatim by
 # the workflow's always()-cleanup step.
-$Sublayer  = '5b0e64f4-09f1-4c2e-8c97-4d2c0f4e9b7d'
+$Sublayer  = 'e33e8071-d570-4dec-b97d-cb615dd8ea71'
 # Loopback PERMIT is scoped to this port range. Anything on
 # 127.0.0.1 outside it is BLOCKed. Match srt-win's default but pass
 # it explicitly so this script doesn't drift if the default changes.
-$PortRange = '60080-60089'
-$PortLo    = 60080
-$PortHi    = 60089
+$PortRange = '60180-60189'
+$PortLo    = 60180
+$PortHi    = 60189
 
 # Bind a TcpListener on the first free port from $candidates, on
 # 127.0.0.1 unless another address is given. Throws if none bind.
@@ -74,14 +74,14 @@ if ($r0b -notmatch '(?i)srt-win install') {
 }
 Write-Host 'R0b ok: exec exits 15 with install hint when not provisioned'
 
-# Full install under the test sublayer: provisions srt-sandbox +
-# sandbox-runtime-users + DPAPI cred + setup marker + the user-SID
+# Full install under the test sublayer: provisions theora-sandbox +
+# theora-sandbox-users + DPAPI cred + setup marker + the user-SID
 # WFP filter pair.
 Run @('install',
       '--sublayer-guid',$Sublayer,
       '--proxy-port-range',$PortRange)
 $us = J @('user','status')
-if (-not $us.user.exists) { throw 'R: srt-sandbox not provisioned' }
+if (-not $us.user.exists) { throw 'R: theora-sandbox not provisioned' }
 $sbSid = $us.marker_user_sid
 if (-not $sbSid) { throw 'R: setup marker missing user_sid' }
 Write-Host "R: sandbox user provisioned (sid=$sbSid)"
@@ -237,14 +237,14 @@ function RExec {
   return [pscustomobject]@{ exit = $exit; raw = $raw; out = $child }
 }
 
-# ── R1: child runs as srt-sandbox ───────────────────────────────
+# ── R1: child runs as theora-sandbox ───────────────────────────────
 $r = RExec @('--', $cmd, '/c', 'whoami /user /FO CSV /NH')
 if ($r.exit -ne 0) { throw "R1: whoami exited $($r.exit). raw: $($r.raw)" }
 $row = $r.out | ConvertFrom-Csv -Header Name,SID
 if ($row.SID -ne $sbSid) {
   throw "R1: child user SID $($row.SID), expected $sbSid. raw: $($r.raw)"
 }
-Write-Host "R1 ok: two-hop child runs as srt-sandbox (sid=$($row.SID))"
+Write-Host "R1 ok: two-hop child runs as theora-sandbox (sid=$($row.SID))"
 
 # ── R2: stdio piped broker ← runner ← child ─────────────────────
 $r = RExec @('--', $cmd, '/c', 'echo R2-STDOUT-MARK & echo R2-STDERR-MARK 1>&2')
@@ -265,11 +265,11 @@ Write-Host 'R3 ok: child exit code propagates through runner'
 
 # ── R4: env-merge — USERPROFILE isolated, PATH overlaid ─────────
 # LOGON_WITH_PROFILE gives the runner the sandbox user's profile
-# env (USERPROFILE/TEMP under C:\Users\srt-sandbox). The broker's
+# env (USERPROFILE/TEMP under C:\Users\theora-sandbox). The broker's
 # PATH is overlaid via the spec so tools resolve. Probe both.
 $r = RExec @('--', $cmd, '/c', 'echo UP=%USERPROFILE%& echo PATH=%PATH%')
-if ($r.out -notmatch '(?i)UP=.*srt-sandbox') {
-  throw "R4: USERPROFILE not isolated to srt-sandbox. out: $($r.out)"
+if ($r.out -notmatch '(?i)UP=.*theora-sandbox') {
+  throw "R4: USERPROFILE not isolated to theora-sandbox. out: $($r.out)"
 }
 if ($r.out -notmatch '(?i)PATH=.*System32') {
   throw "R4: PATH overlay missing System32. out: $($r.out)"
@@ -379,7 +379,7 @@ if (Test-Path $gitBash) {
 }
 
 # ── R5: outbound blocked by block-user filter ───────────────────
-# The user-SID WFP filter blocks all srt-sandbox egress except
+# The user-SID WFP filter blocks all theora-sandbox egress except
 # in-range loopback. No proxy env in this row, so the child's
 # direct curl must fail.
 $r = RExec @('--', $cmd, '/c', 'curl -sS -m 5 https://example.com')
@@ -387,7 +387,7 @@ if ($r.exit -eq 0) {
   throw "R5: outbound curl succeeded under sandbox " +
         "(block-user not in effect?). out: $($r.out)"
 }
-Write-Host "R5 ok: outbound blocked for srt-sandbox (curl exit=$($r.exit))"
+Write-Host "R5 ok: outbound blocked for theora-sandbox (curl exit=$($r.exit))"
 
 # ── R5b: in-range loopback permitted ─────────────────────────────
 $inRangeR = Bind-Listener ($PortHi..($PortLo+5))
@@ -401,11 +401,11 @@ try {
   $r = RExec @('--', $pwsh, '-NoProfile', '-Command',
     "try { `$c = New-Object Net.Sockets.TcpClient; `$c.Connect('127.0.0.1', $portInR); Write-Output CONNECTED } " +
     "catch { Write-Output blocked }")
-  Write-Host "R5b: first powershell.exe as srt-sandbox took $([int]$sw.Elapsed.TotalSeconds)s"
+  Write-Host "R5b: first powershell.exe as theora-sandbox took $([int]$sw.Elapsed.TotalSeconds)s"
   if ($r.out -notmatch 'CONNECTED') {
     throw "R5b: loopback to in-range port $portInR did not succeed. raw: $($r.raw)"
   }
-  Write-Host "R5b ok: in-range loopback permitted for srt-sandbox (port=$portInR)"
+  Write-Host "R5b ok: in-range loopback permitted for theora-sandbox (port=$portInR)"
 } finally {
   $inRangeR.Stop()
 }
@@ -772,7 +772,7 @@ Write-Host 'R5f ok: network/batch/service logons refused (1385), interactive gra
 # DPAPI means readable = decryptable, and a child that learned its
 # own password could CreateProcessWithLogonW itself a fresh logon
 # session outside the job/desktop confinement.
-$r = RExec @('--', $cmd, '/c', 'reg query HKLM\SOFTWARE\sandbox-runtime\Cred /v Blob')
+$r = RExec @('--', $cmd, '/c', 'reg query HKLM\SOFTWARE\theora-sandbox\Cred /v Blob')
 if ($r.exit -eq 0) {
   throw "R6: child READ the Cred registry key (DENY not in effect?). raw: $($r.raw)"
 }
@@ -915,8 +915,8 @@ Probe 'query-li' 0x1000
   try { $victim.Kill() } catch { }
 }
 
-# ── R12: child is on the broker-created srt-sb-* desktop ─────────
-# The broker creates `WinSta0\srt-sb-<pid>-<rand>` and passes it via
+# ── R12: child is on the broker-created theora-srt-sb-* desktop ─────────
+# The broker creates `WinSta0\theora-srt-sb-<pid>-<rand>` and passes it via
 # CreateProcessWithLogonW's lpDesktop; the runner attaches there and
 # the lockdown child inherits. If the child reports `Default`, the
 # fail-closed assertion in run_lockdown was bypassed and the child
@@ -939,14 +939,14 @@ $probeR12 = @"
 "@
 $r = RExec @('--', $pwsh, '-NoProfile', '-Command', $probeR12)
 Write-Host "R12 probe output: $($r.out.Trim())"
-if ($r.out -notmatch 'CHILD_DESK=srt-sb-') {
-  throw "R12: child not on srt-sb-* desktop — desktop isolation " +
+if ($r.out -notmatch 'CHILD_DESK=theora-srt-sb-') {
+  throw "R12: child not on theora-srt-sb-* desktop — desktop isolation " +
         "broken (WH_KEYBOARD_LL keylogging risk). raw: $($r.raw)"
 }
 if ($r.out -match 'CHILD_DESK=Default') {
   throw "R12: child on Default desktop. raw: $($r.raw)"
 }
-Write-Host 'R12 ok: child on broker-created srt-sb-* desktop (not Default)'
+Write-Host 'R12 ok: child on broker-created theora-srt-sb-* desktop (not Default)'
 
 # ── R13: the child's stdio handles are pipe CLIENT ends ──────────
 $r13Lsn  = Bind-Listener (50003, 50004, 50005, 49997)
@@ -1058,7 +1058,7 @@ New-Item -ItemType Directory -Path $gRoot -Force | Out-Null
 # `C:\Users\RUNNER~1\...` (8.3 short name). The grant lands on the
 # canonical (long-form) file object regardless, but the CHILD opens
 # by the path we pass it — and resolving an 8.3 component requires
-# enumerating the parent dir, which srt-sandbox cannot do for the
+# enumerating the parent dir, which theora-sandbox cannot do for the
 # real user's profile. Passing the long form lets bypass-traverse
 # (SeChangeNotifyPrivilege) reach the file directly without an
 # enumerate step.
@@ -1174,7 +1174,7 @@ try {
         "{`"read`":[`"$($inAllow -replace '\\','\\')`"]}"
   # Instrumentation: dump exactly what landed on the inner file
   # post dir-stamp + inner-grant. The icacls/SDDL pair shows the
-  # explicit srt-sandbox ALLOW ACE alongside the inherited DENY
+  # explicit theora-sandbox ALLOW ACE alongside the inherited DENY
   # ACE; the child-side `if exist` tells us whether
   # bypass-traverse through the denied dir works. Kept on the
   # success path too — the dump is the proof for the design claim
@@ -1219,11 +1219,11 @@ try {
         '--sandbox-user-sid',$sbSid)
   $post = (Get-Acl $gRoot).Sddl
   if ($post -match [regex]::Escape($sbSid)) {
-    throw "G6: srt-sandbox ACE still present on root after revoke: $post"
+    throw "G6: theora-sandbox ACE still present on root after revoke: $post"
   }
   $postSub = (Get-Acl $subDeny).Sddl
   if ($postSub -match [regex]::Escape($sbSid)) {
-    throw "G6: srt-sandbox ACE still on dir after restore: $postSub"
+    throw "G6: theora-sandbox ACE still on dir after restore: $postSub"
   }
   $r = RExec @('--', $cmd, '/c', "type `"$sibling`"")
   if ($r.exit -eq 0) {
@@ -1245,7 +1245,7 @@ try {
 $LbLo = 41000
 # The one loopback port that stays blocked with loopback open (wfp.rs).
 $LbProbePort = 1
-$regBase = 'HKLM:\SOFTWARE\sandbox-runtime'
+$regBase = 'HKLM:\SOFTWARE\theora-sandbox'
 $st0 = J @('wfp','status','--sublayer-guid',$Sublayer)
 
 # The install record's loopback mode for a sublayer (`open`, `closed`),
@@ -1668,7 +1668,7 @@ function Stop-Seclogon {
     if (-not $swept -and ([DateTime]::UtcNow - $start).TotalSeconds -ge 5) {
       $swept = $true
       $left = @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue |
-                Where-Object { $_.UserName -like '*\srt-sandbox' })
+                Where-Object { $_.UserName -like '*\theora-sandbox' })
       Write-Host "S: seclogon not stoppable after 5s; processes owned by the sandbox account: $(
         if ($left) { ($left | ForEach-Object { "$($_.ProcessName)#$($_.Id)" }) -join ', ' } else { '(none)' })"
       foreach ($p in $left) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }

@@ -35,7 +35,7 @@ import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
  * backend under test (`mxc`, else srt-win); mxc needs a
  * BaseContainer-capable machine (Windows 11 25H2+,
  * `@microsoft/mxc-sdk` installed), srt-win any Windows machine
- * (after `npx sandbox-runtime windows-install`). Overlap with
+ * (after `theora-srt windows-install`). Overlap with
  * winsrt.test.ts is deliberate — this file is the checklist for manual
  * verification of a new backend, so it must stand alone.
  *
@@ -426,12 +426,12 @@ describe.if(isWindows)('Windows sandbox boundaries', () => {
       // A live host-process listener OUTSIDE the proxy port range —
       // reaching it would mean the loopback escape is broader than
       // the proxy. The ephemeral range (49152+) contains the WFP
-      // loopback permit (default 60080–60089, which srt-win PERMITs
+      // loopback permit (default 60180–60189, which srt-win PERMITs
       // for any process), so re-roll a listener that lands inside it.
       let server: Server = createServer(() => {})
       await new Promise<void>(res => server.listen(0, '127.0.0.1', res))
       let port = (server.address() as AddressInfo).port
-      while (port >= 60080 && port <= 60089) {
+      while (port >= 60180 && port <= 60189) {
         server.close()
         server = createServer(() => {})
         await new Promise<void>(res => server.listen(0, '127.0.0.1', res))

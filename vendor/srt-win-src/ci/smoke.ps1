@@ -1,7 +1,7 @@
 <#
   srt-win install/uninstall lifecycle smoke test.
 
-  Exercises `srt-win install` (provisions the `srt-sandbox` user +
+  Exercises `srt-win install` (provisions the `theora-sandbox` user +
   user-SID-keyed WFP filter set) and `srt-win uninstall` against a
   built srt-win.exe. Throws on any assertion failure. Requires
   elevation (NetUserAdd / Fwpm* both need admin).
@@ -14,14 +14,14 @@
 
   All WFP operations target $InstallSublayer (a fixed test GUID), NOT
   the production default sublayer — safe to run on a dev machine
-  that has real sandbox-runtime filters installed.
+  that has real theora-srt-win filters installed.
 #>
 param(
   [Parameter(Mandatory = $true)]
   [string]$Exe,
   # Distinct from wfp::DEFAULT_SUBLAYER_GUID so local runs never
   # touch a production install.
-  [string]$InstallSublayer = 'b2e8a6c4-1f73-4d09-9e25-c7b0d3a48f61'
+  [string]$InstallSublayer = 'c83372bf-e12f-4c6c-965c-e021d97a2e9d'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,7 +34,7 @@ Write-Host "srt-win smoke: exe=$Exe sublayer=$InstallSublayer"
 $isl = @('--sublayer-guid', $InstallSublayer)
 # Explicit so the assertions below are deterministic even if the
 # compiled-in default changes.
-$pr = @('--proxy-port-range', '60080-60089')
+$pr = @('--proxy-port-range', '60180-60189')
 
 function Run([string[]]$argv) {
   & $Exe @argv
@@ -53,7 +53,7 @@ function MustFail([string[]]$argv, [string]$why) {
 # ── negative input ──────────────────────────────────────────────────
 MustFail (@('install', '--proxy-port-range', '100-50') + $isl) 'low>high'
 MustFail (@('install', '--proxy-port-range', '1-1000') + $isl) 'range too wide'
-MustFail (@('install', '--proxy-port-range', '60080') + $isl) 'missing dash'
+MustFail (@('install', '--proxy-port-range', '60180') + $isl) 'missing dash'
 
 # ── pre-install absent ───────────────────────────────────────────────
 # CI runners are elevated so BFE enum succeeds; a non-elevated caller
@@ -73,8 +73,8 @@ $iw = J (@('wfp', 'status') + $isl)
 if ($iw.state -ne 'installed' -or $iw.filters -lt 4) {
   throw "install: wfp expected installed/>=4, got $($iw.state)/$($iw.filters)"
 }
-if ($iw.port_range[0] -ne 60080 -or $iw.port_range[1] -ne 60089) {
-  throw "install: expected port_range [60080,60089], got [$($iw.port_range -join ',')]"
+if ($iw.port_range[0] -ne 60180 -or $iw.port_range[1] -ne 60189) {
+  throw "install: expected port_range [60180,60189], got [$($iw.port_range -join ',')]"
 }
 
 # ── sandbox user provisioned by install ────────────────────────────
@@ -84,9 +84,9 @@ if (-not $us.user.exists)            { throw "install: sandbox user not provisio
 if (-not $us.user.sid -or -not $us.user.sid.StartsWith('S-1-5-21-')) {
   throw "install: sandbox user SID missing or malformed: '$($us.user.sid)'"
 }
-if (-not $us.user.group_exists)      { throw "install: sandbox-runtime-users group missing" }
+if (-not $us.user.group_exists)      { throw "install: theora-sandbox-users group missing" }
 if (-not $us.user.in_builtin_users)  { throw "install: sandbox user not in BUILTIN\Users" }
-if (-not $us.user.in_sandbox_group)  { throw "install: sandbox user not in sandbox-runtime-users" }
+if (-not $us.user.in_sandbox_group)  { throw "install: sandbox user not in theora-sandbox-users" }
 if (-not $us.user.hidden_from_logon) { throw "install: sandbox user not hidden from Winlogon" }
 if (-not $us.cred_present)           { throw "install: credential not present (HKLM Cred\Blob)" }
 # Keep in sync with SETUP_VERSION (vendor/srt-win-src/src/install.rs).
@@ -110,18 +110,18 @@ if ($pw -match '["\s\\`&|<>^]') {
   throw "user read-cred: password contains an excluded char: '$pw'"
 }
 
-# State-dir DACL: explicit DENY for sandbox-runtime-users — the CA
+# State-dir DACL: explicit DENY for theora-sandbox-users — the CA
 # key material lives under this dir and must be unreadable from
 # inside the sandbox. (Credential + marker live in
-# HKLM\SOFTWARE\sandbox-runtime now, asserted below.)
-$stateDir = Join-Path $env:ProgramData 'sandbox-runtime'
+# HKLM\SOFTWARE\theora-sandbox now, asserted below.)
+$stateDir = Join-Path $env:ProgramData 'theora-sandbox'
 $acl = Get-Acl $stateDir
 $deny = $acl.Access | Where-Object {
   $_.AccessControlType -eq 'Deny' -and
-  $_.IdentityReference.Value -match 'sandbox-runtime-users$'
+  $_.IdentityReference.Value -match 'theora-sandbox-users$'
 }
 if (-not $deny) {
-  throw "install: state-dir DACL has no DENY for sandbox-runtime-users; got:`n$($acl.Access | Out-String)"
+  throw "install: state-dir DACL has no DENY for theora-sandbox-users; got:`n$($acl.Access | Out-String)"
 }
 # Logon-type denials: the sandbox group must carry the four LSA
 # deny rights (everything except interactive, which the
@@ -139,12 +139,12 @@ $rights = Get-Content $seceditOut -Raw
 foreach ($r in @('SeDenyNetworkLogonRight','SeDenyBatchLogonRight','SeDenyServiceLogonRight','SeDenyRemoteInteractiveLogonRight')) {
   $line = ($rights -split "`n" | Where-Object { $_ -match "^$r" })
   # secedit exports resolvable trustees by NAME, unresolvable as *SID.
-  if (-not $line -or ($line -notmatch 'sandbox-runtime-users' -and $line -notmatch [regex]::Escape($grpSid))) {
+  if (-not $line -or ($line -notmatch 'theora-sandbox-users' -and $line -notmatch [regex]::Escape($grpSid))) {
     throw "install: $r does not include the sandbox group ($grpSid); got: $line"
   }
 }
 $interactive = ($rights -split "`n" | Where-Object { $_ -match '^SeDenyInteractiveLogonRight' })
-if ($interactive -match 'sandbox-runtime-users' -or $interactive -match [regex]::Escape($grpSid)) {
+if ($interactive -match 'theora-sandbox-users' -or $interactive -match [regex]::Escape($grpSid)) {
   throw "install: SeDenyInteractiveLogonRight includes the sandbox group - the launch path would be broken"
 }
 Remove-Item $seceditOut -ea SilentlyContinue
@@ -153,17 +153,17 @@ Write-Host 'install ok: logon-type denials stamped on the sandbox group (interac
 # Registry store: base key present with marker + identity; Cred
 # subkey deny for the sandbox group and no BU write; Ca subkey BU
 # KEY_SET_VALUE (unelevated trust-ca) but sandbox-group DENY.
-$reg = Get-ItemProperty 'HKLM:\SOFTWARE\sandbox-runtime' -ea Stop
+$reg = Get-ItemProperty 'HKLM:\SOFTWARE\theora-sandbox' -ea Stop
 if (-not $reg.MarkerVersion) { throw 'install: MarkerVersion missing from HKLM store' }
-$credAcl = Get-Acl 'HKLM:\SOFTWARE\sandbox-runtime\Cred'
-if (-not ($credAcl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and $_.IdentityReference.Value -match 'sandbox-runtime-users$' })) {
+$credAcl = Get-Acl 'HKLM:\SOFTWARE\theora-sandbox\Cred'
+if (-not ($credAcl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and $_.IdentityReference.Value -match 'theora-sandbox-users$' })) {
   throw "install: Cred key has no sandbox-group DENY:`n$($credAcl.Access | Out-String)"
 }
 if ($credAcl.Access | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -match '\\Users$' -and ($_.RegistryRights -band [System.Security.AccessControl.RegistryRights]::SetValue) }) {
   throw "install: Cred key is writable by BUILTIN\Users:`n$($credAcl.Access | Out-String)"
 }
-$caAcl = Get-Acl 'HKLM:\SOFTWARE\sandbox-runtime\Ca'
-if (-not ($caAcl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and $_.IdentityReference.Value -match 'sandbox-runtime-users$' })) {
+$caAcl = Get-Acl 'HKLM:\SOFTWARE\theora-sandbox\Ca'
+if (-not ($caAcl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and $_.IdentityReference.Value -match 'theora-sandbox-users$' })) {
   throw "install: Ca key has no sandbox-group DENY:`n$($caAcl.Access | Out-String)"
 }
 if (-not ($caAcl.Access | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -match '\\Users$' -and ($_.RegistryRights -band [System.Security.AccessControl.RegistryRights]::SetValue) })) {
@@ -172,7 +172,7 @@ if (-not ($caAcl.Access | Where-Object { $_.AccessControlType -eq 'Allow' -and $
 
 # ── M1: a marker of another setup version → plain install upgrades ─
 foreach ($stale in @(($SetupVersion - 1), 99)) {
-  Set-ItemProperty 'HKLM:\SOFTWARE\sandbox-runtime' -Name MarkerVersion -Value $stale
+  Set-ItemProperty 'HKLM:\SOFTWARE\theora-sandbox' -Name MarkerVersion -Value $stale
   $m1b = & $Exe user read-cred 2>&1 | Out-String
   if ($LASTEXITCODE -eq 0) { throw "M1b: read-cred succeeded on marker v$stale. out: $m1b" }
   if ($m1b -notmatch '(?i)marker version mismatch.*re-run') {
@@ -191,7 +191,7 @@ foreach ($stale in @(($SetupVersion - 1), 99)) {
     if ($LASTEXITCODE -eq 0 -or $m1n -notmatch "newer than this build's") {
       throw "M1n: plain install on a newer marker v${stale}: exit=$LASTEXITCODE out: $m1n"
     }
-    $mvn = (Get-ItemProperty 'HKLM:\SOFTWARE\sandbox-runtime').MarkerVersion
+    $mvn = (Get-ItemProperty 'HKLM:\SOFTWARE\theora-sandbox').MarkerVersion
     if ($mvn -ne $stale) { throw "M1n: refused install changed the marker (v$stale -> v$mvn)" }
     Write-Host "M1n ok: plain install refuses a newer marker v$stale"
     $m1out = & $Exe @(@('install', '--force') + $isl + $pr) 2>&1 | Out-String
@@ -206,7 +206,7 @@ foreach ($stale in @(($SetupVersion - 1), 99)) {
       throw "M1: install did not report the upgrade from v$stale. out: $m1out"
     }
   }
-  $mv = (Get-ItemProperty 'HKLM:\SOFTWARE\sandbox-runtime').MarkerVersion
+  $mv = (Get-ItemProperty 'HKLM:\SOFTWARE\theora-sandbox').MarkerVersion
   if ($mv -ne $SetupVersion) { throw "M1: marker not rewritten (v$stale -> v$mv, expected v$SetupVersion)" }
   & $Exe user read-cred 2>&1 | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "M1: read-cred fails after the upgrade from v$stale" }
@@ -244,7 +244,7 @@ if ($LASTEXITCODE -ne 13) {
 }
 # Original range still in place.
 $iw3 = J (@('wfp', 'status') + $isl)
-if ($iw3.port_range[0] -ne 60080) {
+if ($iw3.port_range[0] -ne 60180) {
   throw "install conflict: range was overwritten without --force"
 }
 
@@ -435,26 +435,26 @@ Run (@('uninstall') + $isl)
 # ── U1: --sandbox-user provisions under a custom name ──────────────
 # Not pre-created — install creates it. `user status` reads the name
 # from the setup marker, so it reports the custom name.
-Run (@('install', '--sandbox-user', 'srt-sb-custom') + $isl + $pr)
+Run (@('install', '--sandbox-user', 'theora-srt-sb-custom') + $isl + $pr)
 $usc = J @('user', 'status')
-if ($usc.user.name -ne 'srt-sb-custom') {
-  throw "U1: expected user.name='srt-sb-custom', got '$($usc.user.name)'"
+if ($usc.user.name -ne 'theora-srt-sb-custom') {
+  throw "U1: expected user.name='theora-srt-sb-custom', got '$($usc.user.name)'"
 }
 if (-not $usc.user.exists -or -not $usc.user.sid.StartsWith('S-1-5-21-')) {
-  throw "U1: srt-sb-custom not provisioned; got $($usc | ConvertTo-Json -Compress)"
+  throw "U1: theora-srt-sb-custom not provisioned; got $($usc | ConvertTo-Json -Compress)"
 }
-Write-Host "U1 ok: --sandbox-user srt-sb-custom provisioned (sid=$($usc.user.sid))"
+Write-Host "U1 ok: --sandbox-user theora-srt-sb-custom provisioned (sid=$($usc.user.sid))"
 # Re-install with the DEFAULT name and no --force → exit 13
 # (recorded name differs).
 & $Exe @(@('install') + $isl + $pr) 2>$null
 if ($LASTEXITCODE -ne 13) {
-  throw "U1: install with default name over srt-sb-custom expected exit 13, got $LASTEXITCODE"
+  throw "U1: install with default name over theora-srt-sb-custom expected exit 13, got $LASTEXITCODE"
 }
-# Uninstall reads the recorded name and removes srt-sb-custom.
+# Uninstall reads the recorded name and removes theora-srt-sb-custom.
 Run (@('uninstall') + $isl)
-net user srt-sb-custom 2>$null
+net user theora-srt-sb-custom 2>$null
 if ($LASTEXITCODE -eq 0) {
-  throw "U1: srt-sb-custom account still exists after uninstall"
+  throw "U1: theora-srt-sb-custom account still exists after uninstall"
 }
 Write-Host 'U1 ok: uninstall removes the recorded custom-name account'
 
@@ -475,7 +475,7 @@ Write-Host 'U1c ok: --sandbox-user Administrators refused (exit 14)'
 # Pre-create a local user srt-win has no record of → same ownership
 # guard fires (never rotate a password we didn't set). Random suffix
 # so a leftover from a prior run can't false-positive.
-$foreign = "srt-sb-f$(Get-Random -Max 99999)"
+$foreign = "theora-srt-sb-f$(Get-Random -Max 99999)"
 net user $foreign ('Aa1!' + [guid]::NewGuid().ToString('N').Substring(0,16)) /add /Y | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "U1d: net user $foreign /add failed" }
 try {

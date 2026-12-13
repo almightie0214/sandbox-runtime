@@ -10,7 +10,7 @@
 //!
 //! Subcommands:
 //!   install | uninstall                — provision/remove the
-//!                                         `srt-sandbox` user account +
+//!                                         `theora-sandbox` user account +
 //!                                         user-SID-keyed WFP filters
 //!                                         (one UAC prompt)
 //!   status                             — combined `{user, wfp}` JSON
@@ -114,7 +114,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Provision the dedicated `srt-sandbox` user account + the
+    /// Provision the dedicated `theora-sandbox` user account + the
     /// user-SID-keyed WFP filter set in one elevated step.
     ///
     /// Self-elevates via UAC if not already running as admin (one
@@ -136,7 +136,7 @@ enum Cmd {
         /// Sublayer GUID (default: compile-time constant).
         #[arg(long)]
         sublayer_guid: Option<String>,
-        /// Loopback port range (`LOW-HIGH`, default 60080-60089).
+        /// Loopback port range (`LOW-HIGH`, default 60180-60189).
         #[arg(long, value_name = "LOW-HIGH")]
         proxy_port_range: Option<String>,
         /// Open loopback: the sandbox account may connect to
@@ -152,7 +152,7 @@ enum Cmd {
         #[arg(long)]
         allow_loopback: bool,
         /// Name for the sandbox user account. Default:
-        /// `srt-sandbox`. srt-win only manages an account it
+        /// `theora-sandbox`. srt-win only manages an account it
         /// created — a name that already resolves to a principal
         /// srt-win didn't provision is refused (exit 14).
         #[arg(long)]
@@ -163,18 +163,16 @@ enum Cmd {
         force: bool,
     },
     /// Remove the srt-win WFP filters under the sublayer and the
-    /// `srt-sandbox` account, its credential file, and the setup
+    /// `theora-sandbox` account, its credential file, and the setup
     /// marker (unless `--keep-user`). Self-elevates via UAC if not
-    /// already admin. Best-effort also removes the legacy
-    /// `sandbox-runtime-net` discriminator group if a prior install
-    /// left it behind. Unless `--keep-user`, the calling user's
+    /// already admin. Unless `--keep-user`, the calling user's
     /// persistent write grants (`acl grant --persistent`) are removed
     /// first, as by `acl forget --all`, and so is their profile read
     /// grant, as by `profile forget`.
     Uninstall {
         #[arg(long)]
         sublayer_guid: Option<String>,
-        /// Keep the `srt-sandbox` account, its credential file,
+        /// Keep the `theora-sandbox` account, its credential file,
         /// and the setup marker. Without this flag they are all
         /// removed (the credential is useless without the
         /// account and vice versa, so they're treated as one
@@ -230,7 +228,7 @@ enum Cmd {
     ///
     /// Two-hop launch: this process (the broker, real user) reads
     /// the credential then `CreateProcessWithLogonW`s `srt-win
-    /// runner` under the `srt-sandbox` account. The runner builds a
+    /// runner` under the `theora-sandbox` account. The runner builds a
     /// restricted token (LUA, Admins flipped deny-only, Medium IL,
     /// all privs stripped except SeChangeNotify), self-protects,
     /// assigns the child to a kill-on-close job with full UI
@@ -358,7 +356,7 @@ enum Cmd {
     /// Inside-the-logon half of `exec`. Reads a length-prefixed
     /// `RunnerCmd` from stdin and dispatches as the current user —
     /// which, when launched by the broker via
-    /// `CreateProcessWithLogonW`, is `srt-sandbox`. Not intended to
+    /// `CreateProcessWithLogonW`, is `theora-sandbox`. Not intended to
     /// be invoked directly.
     #[command(hide = true)]
     Runner,
@@ -567,7 +565,7 @@ enum UserCmd {
     /// password) to stdout. The broker uses this for
     /// `CreateProcessWithLogonW`. Fails when run as the sandbox
     /// user itself — the state-DB directory carries an explicit
-    /// DENY for `sandbox-runtime-users`, and machine-scope DPAPI
+    /// DENY for `theora-sandbox-users`, and machine-scope DPAPI
     /// is **not** a confidentiality boundary without that DENY.
     ReadCred,
     /// Install (or replace) the MITM CA in the **sandbox user's**
@@ -1197,7 +1195,7 @@ enum WfpCmd {
         sublayer_guid: Option<String>,
     },
     /// Behavioral egress-block probe — the non-elevated readiness
-    /// check for the WFP fence. Spawns the runner as `srt-sandbox`
+    /// check for the WFP fence. Spawns the runner as `theora-sandbox`
     /// (via `CreateProcessWithLogonW`), which attempts direct TCP
     /// connects under each token shape a sandboxed process can
     /// present (`srt_win::probe`).
@@ -1326,7 +1324,7 @@ enum WfpCmd {
         )]
         write_root: Vec<String>,
     },
-    /// Remove every srt-win-tagged WFP filter under the sublayer.
+    /// Remove every theora-srt-win-tagged WFP filter under the sublayer.
     /// Self-elevates via UAC if not already admin.
     Uninstall {
         #[arg(long)]
@@ -1605,13 +1603,6 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 eprintln!("srt-win: error: record loopback mode: {e:#}");
                 std::process::exit(12);
             }
-            // Best-effort migration: a pre-v2-e install left the
-            // legacy `sandbox-runtime-net` discriminator group.
-            // Remove it now (idempotent on NERR_GroupNotFound).
-            // Uninstall does the same; doing it here means the
-            // upgrade path (re-run install) cleans up without a
-            // separate uninstall step.
-            let _ = srt_win::sam::delete_local_group("sandbox-runtime-net");
             eprintln!(
                 "srt-win: installed (sublayer={sl:?}, \
                  proxy_port_range={}-{}, loopback={}, \
@@ -1738,10 +1729,6 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 srt_win::install::clear_setup().context("clear credential + setup marker")?;
                 "Sandbox user, credential, and setup marker removed."
             };
-            // Migration: best-effort remove the legacy
-            // discriminator group if a prior install left it.
-            // Idempotent on already-absent.
-            let _ = srt_win::sam::delete_local_group("sandbox-runtime-net");
             eprintln!("srt-win: uninstalled ({n} filter(s) removed). {user_note}");
             // Started elevated by the user, so no hop: this process is
             // also the calling user's half.
@@ -2991,7 +2978,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             // Self-protect the BROKER (real user) before the logon.
             // The runner self-protects too; this covers the
             // broker→child hop. `extra_allow = real-user SID` — the
-            // child runs as `srt-sandbox`, so this ACE doesn't match
+            // child runs as `theora-sandbox`, so this ACE doesn't match
             // it; non-elevated real-user siblings can still
             // query/debug the broker. Best-effort.
             let real_user = srt_win::sid::current_user_sid()?;

@@ -102,7 +102,7 @@ import type { SeclogonDisabledError } from '../../src/sandbox/windows-sandbox-ut
 /**
  * Windows network-sandbox integration tests.
  *
- * The sandboxed child runs as the dedicated `srt-sandbox` user via
+ * The sandboxed child runs as the dedicated `theora-sandbox` user via
  * the two-hop launch (`CreateProcessWithLogonW`). beforeAll
  * provisions that account + the user-SID-keyed WFP filters under a
  * dedicated test sublayer; afterAll uninstalls.
@@ -114,7 +114,7 @@ import type { SeclogonDisabledError } from '../../src/sandbox/windows-sandbox-ut
 
 // Dedicated test sublayer (distinct from smoke.ps1's b2e8a6c4-… and
 // smoke-exec.ps1's 5b0e64f4-… so the three suites are independent).
-const TEST_SUBLAYER = '7c1f0e90-3a2b-4f5d-9e8c-1d2e3f4a5b6c'
+const TEST_SUBLAYER = '6c75dae0-717d-48e9-a3c7-175fb348ebb0'
 
 // Match smoke-exec.ps1's range; the WFP install below uses it.
 const PORT_RANGE: readonly [number, number] = DEFAULT_WINDOWS_PROXY_PORT_RANGE
@@ -169,7 +169,7 @@ const OPENSSL_CURL = findOpenSslCurl()
 
 /**
  * First `where.exe` hit for `name` that lives OUTSIDE the broker's
- * user profile — the srt-sandbox user has no rights on
+ * user profile — the theora-sandbox user has no rights on
  * `C:\Users\<broker>\…`, so a per-user install (rustup's
  * `~/.cargo/bin`, `%LOCALAPPDATA%`, py launcher shims) is
  * unreachable from the sandboxed child even though the broker's
@@ -557,7 +557,7 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const on = wrapCommandWithSandboxWindows({
       command: 'exit 0',
-      httpProxyPort: 60080,
+      httpProxyPort: 60180,
       srtWin,
     })
     // `path` verbatim at argv[0]; the multicall sentinel at argv[1]
@@ -570,7 +570,7 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     // proxy set. Values follow each --env as KEY=VALUE.
     const envArgs = on.argv.filter((_, i) => on.argv[i - 1] === '--env')
     expect(envArgs.some(e => e.startsWith('PATH='))).toBe(true)
-    expect(envArgs).toContain('http_proxy=http://localhost:60080')
+    expect(envArgs).toContain('http_proxy=http://localhost:60180')
     // No caCertPath passed → CA-bundle vars absent from the overlay.
     // (G1 below covers the caCertPath-set case.)
     expect(envArgs.some(e => e.startsWith('NODE_EXTRA_CA_CERTS='))).toBe(false)
@@ -697,8 +697,8 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const { argv } = wrapCommandWithSandboxWindows({
       command: 'curl http://127.0.0.1:9000/',
-      httpProxyPort: 60080,
-      socksProxyPort: 60080,
+      httpProxyPort: 60180,
+      socksProxyPort: 60180,
       srtWin,
     })
     const envArgs = argv.filter((_, i) => argv[i - 1] === '--env')
@@ -719,8 +719,8 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const { argv } = wrapCommandWithSandboxWindows({
       command: 'exit 0',
-      httpProxyPort: 60080,
-      socksProxyPort: 60081,
+      httpProxyPort: 60180,
+      socksProxyPort: 60181,
       caCertPath: 'C:\\ca\\bundle.pem',
       setEnvVars: {
         Https_Proxy: 'http://caller.invalid',
@@ -732,12 +732,12 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     const envArgs = argv.filter((_, i) => argv[i - 1] === '--env')
     const names = envArgs.map(e => e.slice(0, e.indexOf('=')))
     expect(repeatedIgnoringCase(names)).toEqual([])
-    expect(envArgs).toContain('http_proxy=http://localhost:60080')
-    expect(envArgs).toContain('all_proxy=http://localhost:60080')
-    expect(envArgs).toContain('grpc_proxy=http://localhost:60080')
-    expect(envArgs).toContain('ftp_proxy=socks5h://localhost:60081')
-    expect(envArgs).toContain('RSYNC_PROXY=localhost:60081')
-    expect(envArgs).toContain('https_proxy=http://localhost:60080')
+    expect(envArgs).toContain('http_proxy=http://localhost:60180')
+    expect(envArgs).toContain('all_proxy=http://localhost:60180')
+    expect(envArgs).toContain('grpc_proxy=http://localhost:60180')
+    expect(envArgs).toContain('ftp_proxy=socks5h://localhost:60181')
+    expect(envArgs).toContain('RSYNC_PROXY=localhost:60181')
+    expect(envArgs).toContain('https_proxy=http://localhost:60180')
     expect(envArgs).toContain('NODE_USE_ENV_PROXY=1')
     expect(envArgs).toContain('Path=C:\\caller')
     expect(names).toContain('DOCKER_HTTP_PROXY')
@@ -793,8 +793,8 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const proxied = {
       command: 'curl http://127.0.0.1:3000/',
-      httpProxyPort: 60080,
-      socksProxyPort: 60080,
+      httpProxyPort: 60180,
+      socksProxyPort: 60180,
       srtWin,
     }
     const envOf = (argv: string[]) =>
@@ -824,8 +824,8 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const proxied = {
       command: 'node app.js',
-      httpProxyPort: 60080,
-      socksProxyPort: 60080,
+      httpProxyPort: 60180,
+      socksProxyPort: 60180,
       proxyAuthToken: 'tok',
       srtWin,
     }
@@ -844,7 +844,7 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
       named({ ...proxied, setEnvVars: { node_use_env_proxy: '' } }),
     ).toEqual(['node_use_env_proxy='])
     expect(
-      named({ command: 'node app.js', socksProxyPort: 60081, srtWin }),
+      named({ command: 'node app.js', socksProxyPort: 60181, srtWin }),
     ).toEqual([])
     expect(named({ command: 'node app.js', srtWin })).toEqual([])
   })
@@ -916,7 +916,7 @@ describe('WINDOWS_INSTALL_COMMAND (pure, all platforms)', () => {
 
   it('is the only spelling in src/ and the README', () => {
     const otherSpelling =
-      /npx\s+(-\S+\s+)*sandbox-runtime|(?<!@anthropic-ai\/)sandbox-runtime\s+windows-/
+      /npx\s+(-\S+\s+)*sandbox-runtime|(?<!@almightie0214\/)sandbox-runtime\s+windows-/
     const sources = fs
       .readdirSync(join(repoRoot, 'src'), { recursive: true, encoding: 'utf8' })
       .filter(file => file.endsWith('.ts'))
@@ -959,7 +959,7 @@ describe('WindowsConfigSchema.sandboxUser (pure, all platforms)', () => {
   it('accepts a valid name and rejects empty / >20 chars', () => {
     expect(
       WindowsConfigSchema.safeParse({
-        sandboxUser: 'srt-sb-custom',
+        sandboxUser: 'theora-srt-sb-custom',
       }).success,
     ).toBe(true)
     expect(WindowsConfigSchema.safeParse({}).success).toBe(true)
@@ -1223,7 +1223,7 @@ describe('buildGitConfigEnv (pure, all platforms)', () => {
 
 describe('windowsStateDir (pure, all platforms)', () => {
   // Mirrors srt-win's state_db::state_dir(): the machine-wide
-  // %ProgramData%\sandbox-runtime, a pure env-derived path (no fs
+  // %ProgramData%\theora-sandbox, a pure env-derived path (no fs
   // probing — the elevated install creates it).
   let savedProgramData: string | undefined
 
@@ -1235,9 +1235,9 @@ describe('windowsStateDir (pure, all platforms)', () => {
     else process.env.ProgramData = savedProgramData
   })
 
-  it('joins %ProgramData%\\sandbox-runtime', () => {
+  it('joins %ProgramData%\\theora-sandbox', () => {
     process.env.ProgramData = 'C:\\ProgramData'
-    expect(windowsStateDir()).toBe('C:\\ProgramData\\sandbox-runtime')
+    expect(windowsStateDir()).toBe('C:\\ProgramData\\theora-sandbox')
   })
 
   it('throws when ProgramData is unset', () => {
@@ -2391,7 +2391,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
   const RAW_WFP = JSON.stringify({
     state: 'installed',
     filters: 4,
-    port_range: [60080, 60089],
+    port_range: [60180, 60189],
     user_sid: 'S-1-5-21-1',
   })
   // `srt-win status` (combined readback after install).
@@ -2738,8 +2738,8 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const opts = {
       sublayerGuid: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-      proxyPortRange: [60080, 60089] as const,
-      sandboxUser: 'srt-sb-test',
+      proxyPortRange: [60180, 60189] as const,
+      sandboxUser: 'theora-srt-sb-test',
       force: true,
       skipProfileGrant: true,
       srtWin,
@@ -2757,9 +2757,9 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       '--sublayer-guid',
       opts.sublayerGuid,
       '--proxy-port-range',
-      '60080-60089',
+      '60180-60189',
       '--sandbox-user',
-      'srt-sb-test',
+      'theora-srt-sb-test',
       '--force',
     ])
   })
@@ -3118,7 +3118,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     expect(sync.errors[0]).toMatch(/setup version 2; this release needs 3/)
     expect(sync.errors[0]).toMatch(/Re-run the install to upgrade it in place/)
     expect(sync.errors[0]).toContain(
-      'npx @anthropic-ai/sandbox-runtime windows-install',
+      'npx @almightie0214/sandbox-runtime windows-install',
     )
     expect(sync.errors[0]).not.toMatch(/not provisioned|one-time install/i)
     spawnSpy.mockRestore()
@@ -3156,7 +3156,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     stubSpawn(argv => ({ status: 0, stdout: stdoutFor(argv) }))
     const srtWin = resolveSrtWin({ path: process.execPath })
     const opts = {
-      proxyPortRange: [60080, 60089] as const,
+      proxyPortRange: [60180, 60189] as const,
       allowLoopback: true,
       force: true,
       srtWin,
@@ -3168,7 +3168,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       SRT_WIN_DISPATCH_ARG1,
       'install',
       '--proxy-port-range',
-      '60080-60089',
+      '60180-60189',
       '--allow-loopback',
       '--force',
     ])
@@ -3217,7 +3217,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     }))
     const sync = getWindowsWfpStatus({ srtWin })
     expect(sync.allowLoopback).toBe(true)
-    expect(sync.portRange).toEqual([60080, 60089])
+    expect(sync.portRange).toEqual([60180, 60189])
     expect(await getWindowsWfpStatusAsync({ srtWin })).toEqual(sync)
     spawnSpy.mockRestore()
     spawnSyncSpy.mockRestore()
@@ -3714,7 +3714,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
   }
 
   it('verifyWindowsWfpEgress: with loopback open the listener is likewise an ephemeral port outside the proxy range', async () => {
-    const servers = fakeServers([], [60085, 49999])
+    const servers = fakeServers([], [60185, 49999])
     try {
       stubSpawn(() => ({ status: 0, stdout: openOut() }))
       await verifyWindowsWfpEgress({
@@ -3726,14 +3726,14 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       // listener there would not show that loopback is open.
       expect(argv[argv.indexOf('--target') + 1]).toBe('127.0.0.1:49999')
       expect(argv).not.toContain('--proxy-port-range')
-      expect(servers.closed).toEqual([60085, 49999])
+      expect(servers.closed).toEqual([60185, 49999])
     } finally {
       servers.spy.mockRestore()
     }
   })
 
   it('verifyWindowsWfpEgress: with loopback closed the listener is an ephemeral port outside the proxy range', async () => {
-    const servers = fakeServers([], [60085, 49999])
+    const servers = fakeServers([], [60185, 49999])
     try {
       stubSpawn(() => ({ status: 0, stdout: verifyOut() }))
       await verifyWindowsWfpEgress({
@@ -3742,7 +3742,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       const argv = spawnSpy.mock.calls[0][1] as string[]
       expect(argv[argv.indexOf('--target') + 1]).toBe('127.0.0.1:49999')
       expect(servers.asked).toEqual([0, 0])
-      expect(servers.closed).toEqual([60085, 49999])
+      expect(servers.closed).toEqual([60185, 49999])
     } finally {
       servers.spy.mockRestore()
     }
@@ -3815,7 +3815,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     )
     expect((err as WindowsSandboxError).message).toContain(hint)
     expect((err as WindowsSandboxError).message).toContain(
-      'npx @anthropic-ai/sandbox-runtime windows-install --allow-loopback --force',
+      'npx @almightie0214/sandbox-runtime windows-install --allow-loopback --force',
     )
     spawnSpy.mockRestore()
     spawnSyncSpy.mockRestore()
@@ -3832,7 +3832,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     ).catch(e => e as WindowsSandboxError)
     expect((closed as WindowsSandboxError).code).toBe('wfp_loopback_mismatch')
     expect((closed as WindowsSandboxError).message).toContain(
-      '`npx @anthropic-ai/sandbox-runtime windows-install --force`',
+      '`npx @almightie0214/sandbox-runtime windows-install --force`',
     )
   })
 
@@ -3958,7 +3958,7 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
   const RAW_WFP = {
     state: 'installed',
     filters: 4,
-    port_range: [60080, 60089],
+    port_range: [60180, 60189],
     user_sid: SID,
   }
   type SyncResult = { status: number; stdout: string; stderr: string }
@@ -4246,7 +4246,7 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
         expect(e.message).toMatch(/setup version 2; this release needs 3/)
         expect(e.message).toMatch(/Re-run the install/)
         expect(e.message).toContain(
-          'npx @anthropic-ai/sandbox-runtime windows-install',
+          'npx @almightie0214/sandbox-runtime windows-install',
         )
         expect(e.message).not.toMatch(/not provisioned|one-time install/i)
         expect(subs()).toEqual([])
@@ -4313,7 +4313,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
   const RAW_WFP = {
     state: 'installed',
     filters: 4,
-    port_range: [60080, 60089],
+    port_range: [60180, 60189],
     user_sid: SID,
   }
   const stdoutFor = (argv: readonly string[]): string =>
@@ -4660,7 +4660,7 @@ describe.if(isWindows)('Windows sandbox: srt-win helpers', () => {
   // Hermetic sublayer + full-uninstall in finally so the
   // round-trips test below starts from an unprovisioned state.
   it('verifyWindowsWfpEgress: blocked after install; throws after uninstall --keep-user', async () => {
-    const sl = '6a1e0f80-2b3c-4d5e-9f8a-1b2c3d4e5f60'
+    const sl = 'c649868c-ff48-4c4a-b312-b9a015540c63'
     installWindowsSandbox({
       ...SUITE_INSTALL,
       sublayerGuid: sl,
@@ -4710,7 +4710,7 @@ describe.if(isWindows)('Windows sandbox: srt-win helpers', () => {
     // The runner is admin (precondition asserted by smoke-exec.ps1),
     // so srt-win install runs without a UAC prompt and `cancelled`
     // is never set.
-    const sl = '8d2f1e91-4b3c-5a6e-af9d-2e3f4a5b6c7d'
+    const sl = '81c63d6e-2398-4c1e-9655-98037c20bd58'
     try {
       const r = installWindowsSandbox({
         ...SUITE_INSTALL,
@@ -4771,7 +4771,7 @@ describe.if(isWindows)('Windows sandbox: srt-win helpers', () => {
   })
 
   it('installWindowsSandbox refuses different-config without force (exit 13)', () => {
-    const sl = '9e3a2fa2-5c4d-6b7f-ba0e-3f4a5b6c7d8e'
+    const sl = '5cfde6ec-bf86-4440-9dc1-98f57489970d'
     try {
       installWindowsSandbox({
         ...SUITE_INSTALL,
@@ -4962,7 +4962,7 @@ describe.if(isWindows)('Windows sandbox: srt-win helpers', () => {
         'reg',
         [
           'add',
-          'HKLM\\SOFTWARE\\sandbox-runtime',
+          'HKLM\\SOFTWARE\\theora-sandbox',
           '/v',
           'MarkerVersion',
           '/t',
@@ -5066,7 +5066,7 @@ describe.if(isWindows)('Windows sandbox: SandboxManager network', () => {
     // localizes the faulting step.
     console.error('[winsrt beforeAll] start')
     // Full install under the test sublayer — provisions
-    // srt-sandbox + cred + user-SID WFP filters. Idempotent (the
+    // theora-sandbox + cred + user-SID WFP filters. Idempotent (the
     // helpers describe above may have left it installed).
     console.error('[winsrt beforeAll] install: begin')
     const r = installWindowsSandbox({
@@ -5077,7 +5077,7 @@ describe.if(isWindows)('Windows sandbox: SandboxManager network', () => {
     })
     if (!r.user.provisioned || !r.user.sid || !r.user.credPresent) {
       throw new Error(
-        `srt-sandbox not provisioned after install: ${JSON.stringify(r.user)}`,
+        `theora-sandbox not provisioned after install: ${JSON.stringify(r.user)}`,
       )
     }
     sbSid = r.user.sid
@@ -5154,7 +5154,7 @@ describe.if(isWindows)('Windows sandbox: SandboxManager network', () => {
   // Group H — two-hop launch fundamentals
   // ════════════════════════════════════════════════════════════════
 
-  it('H1: child runs as srt-sandbox (different user SID)', async () => {
+  it('H1: child runs as theora-sandbox (different user SID)', async () => {
     const r = await runSandboxed('whoami /user /FO CSV /NH')
     expectStatus('H1', r, [0])
     expect(r.stdout).toContain(sbSid)
@@ -5166,10 +5166,10 @@ describe.if(isWindows)('Windows sandbox: SandboxManager network', () => {
     expect(r.stdout).toContain('H2-STDOUT-MARK')
   }, 60_000)
 
-  it('H3: USERPROFILE isolated to srt-sandbox', async () => {
+  it('H3: USERPROFILE isolated to theora-sandbox', async () => {
     const r = await runSandboxed('echo %USERPROFILE%')
     expectStatus('H3', r, [0])
-    expect(r.stdout.toLowerCase()).toContain('srt-sandbox')
+    expect(r.stdout.toLowerCase()).toContain('theora-sandbox')
   }, 60_000)
 
   // ════════════════════════════════════════════════════════════════
@@ -5755,7 +5755,7 @@ describe.if(isWindows)(
     beforeAll(() => {
       exe = suiteSrtWinPath()
       // Full install under the test sublayer — provisions
-      // srt-sandbox + cred + user-SID WFP filters. Idempotent.
+      // theora-sandbox + cred + user-SID WFP filters. Idempotent.
       const inst = spawnSync(
         exe,
         [
@@ -5783,7 +5783,7 @@ describe.if(isWindows)(
       const us = getWindowsSandboxUserStatus({ srtWin: TEST_SRT_WIN })
       if (!us.provisioned || !us.sid || !us.credPresent) {
         throw new Error(
-          `srt-sandbox not provisioned after install: ${JSON.stringify(us)}`,
+          `theora-sandbox not provisioned after install: ${JSON.stringify(us)}`,
         )
       }
       sbSid = us.sid
@@ -5810,7 +5810,7 @@ describe.if(isWindows)(
       })
     }
 
-    it('H1: child runs as srt-sandbox (different user SID)', async () => {
+    it('H1: child runs as theora-sandbox (different user SID)', async () => {
       const r = await rexec('whoami /user /FO CSV /NH')
       expect(r.status).toBe(0)
       expect(r.stdout).toContain(sbSid)
@@ -5822,10 +5822,10 @@ describe.if(isWindows)(
       expect(r.stdout).toContain('H2-STDOUT-MARK')
     }, 60_000)
 
-    it('H3: USERPROFILE isolated to srt-sandbox', async () => {
+    it('H3: USERPROFILE isolated to theora-sandbox', async () => {
       const r = await rexec('echo %USERPROFILE%')
       expect(r.status).toBe(0)
-      expect(r.stdout.toLowerCase()).toContain('srt-sandbox')
+      expect(r.stdout.toLowerCase()).toContain('theora-sandbox')
     }, 60_000)
 
     it('H4: direct outbound blocked by F-USER-BLOCK', async () => {
@@ -6112,14 +6112,17 @@ describe.if(isWindows)(
           encoding: 'utf8',
           timeout: 5_000,
         })
-        if (out.stdout.includes(sbSid) || out.stdout.includes('srt-sandbox')) {
+        if (
+          out.stdout.includes(sbSid) ||
+          out.stdout.includes('theora-sandbox')
+        ) {
           throw new Error(
-            `H8: srt-sandbox ACE still on '${hScratch}' after reset(): ` +
+            `H8: theora-sandbox ACE still on '${hScratch}' after reset(): ` +
               out.stdout,
           )
         }
-        // A kept grant carries the root's own `S-1-0-1936880739-…` SID.
-        expect(out.stdout.includes('S-1-0-1936880739-')).toBe(true)
+        const tag = Buffer.from('tsbx').readUInt32BE()
+        expect(out.stdout.includes(`S-1-0-${tag}-`)).toBe(true)
         rmSync(hScratch, { recursive: true, force: true })
       }, 30_000)
 
@@ -6231,7 +6234,7 @@ describe.if(isWindows)(
             }).stdout
             expect(acl).toContain(root)
             expect(acl).not.toContain(sbSid)
-            expect(acl).not.toContain('srt-sandbox')
+            expect(acl).not.toContain('theora-sandbox')
           }
         }
 
@@ -6471,7 +6474,7 @@ const CA_KEY = join(TLS_FIXTURE_DIR, 'ca.key')
  * True if `<mod>` imports under the sandbox-reachable python's
  * SYSTEM site-packages. `PYTHONNOUSERSITE=1` hides the broker's
  * per-user site (`%APPDATA%\Python`) so the probe approximates
- * what the srt-sandbox child sees — a module installed only via
+ * what the theora-sandbox child sees — a module installed only via
  * `pip install --user` on the broker would otherwise pass the
  * gate but fail inside the sandbox.
  */
@@ -6507,8 +6510,8 @@ describe('wrapCommandWithSandboxWindows tlsTerminate trust env (pure, all platfo
   } {
     const r = wrapCommandWithSandboxWindows({
       command: 'echo',
-      httpProxyPort: 60080,
-      socksProxyPort: 60080,
+      httpProxyPort: 60180,
+      socksProxyPort: 60180,
       caCertPath,
       srtWin: resolveSrtWin({ path: process.execPath }),
     })
@@ -6891,7 +6894,7 @@ describe.if(isWindows)('Windows sandbox: persistent CA (P)', () => {
 
   it('P4: ca.json (key custody) is unreadable from inside the sandbox', async () => {
     // The `ca/` dir inherits the state-dir's `(OI)(CI)` real-user
-    // -only DACL + `sandbox-runtime-users` DENY. `type` from inside
+    // -only DACL + `theora-sandbox-users` DENY. `type` from inside
     // the sandbox must fail. Gate on stdout NOT containing the PEM
     // header (cmd `type` exit codes are unreliable on access-denied).
     const jsonPath = join(caDir, 'ca.json')
@@ -7139,7 +7142,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
       const wfp = {
         state: 'installed',
         filters: 4,
-        port_range: [60080, 60089],
+        port_range: [60180, 60189],
         user_sid: SID,
       }
       return argv.includes('install')

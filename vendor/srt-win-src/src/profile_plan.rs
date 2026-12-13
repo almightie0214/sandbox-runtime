@@ -244,6 +244,15 @@ pub const BUILT_IN: &[Excl] = &[
     // access list, deny included, on every open.
     Excl {
         base: Local,
+        path: "theora-sandbox",
+        dir: true,
+        stamp: false,
+        ungranted_only: false,
+        create: false,
+    },
+    // The upstream installation owns its state, too. Never stamp it.
+    Excl {
+        base: Local,
         path: "sandbox-runtime",
         dir: true,
         stamp: false,
@@ -2524,7 +2533,7 @@ mod tests {
         absent(".git-credentials");
         absent(r".gradle");
         assert!(!k.keys().any(|p| p.contains('*')));
-        absent(r"AppData\Local\sandbox-runtime");
+        absent(r"AppData\Local\theora-sandbox");
         for (i, n) in nodes.iter().enumerate() {
             if let Some((_, parent)) = n.rel.split_last() {
                 let at = nodes.iter().position(|m| m.rel == parent).unwrap();
@@ -2536,11 +2545,11 @@ mod tests {
     #[test]
     fn the_state_directory_is_excluded_and_left_to_its_owner() {
         let mut t = Mem::default();
-        t.add(r"AppData\Local\sandbox-runtime\state.db");
+        t.add(r"AppData\Local\theora-sandbox\state.db");
         let nodes = plan(&mut t, &rules()).unwrap();
         let n = nodes
             .iter()
-            .find(|n| n.rel.join("\\") == r"AppData\Local\sandbox-runtime")
+            .find(|n| n.rel.join("\\") == r"AppData\Local\theora-sandbox")
             .unwrap();
         assert_eq!((n.kind, n.stamp), (Kind::Denied, false));
     }
@@ -2777,14 +2786,14 @@ mod tests {
     #[test]
     fn a_carried_over_rule_keeps_the_flags_of_its_source() {
         let mut t = Mem::default();
-        t.add(r"data\Local\sandbox-runtime\state.db")
+        t.add(r"data\Local\theora-sandbox\state.db")
             .add(r"data\Local\Microsoft\Credentials\blob")
             .add(r"data\Local\Programs\tool.exe")
             .add(r"AppData\Roaming\npm\x.cmd");
         t.link(r"AppData\Local", Some(r"data\Local"));
         let original = rules();
         let (nodes, rules) = plan_resolved(&mut t, &original).unwrap();
-        let state = by(&nodes, r"data\Local\sandbox-runtime");
+        let state = by(&nodes, r"data\Local\theora-sandbox");
         assert_eq!(state.kind, Kind::Denied);
         assert!(!state.stamp, "the state directory is left to its owner");
         let creds = by(&nodes, r"data\Local\Microsoft\Credentials");
@@ -3043,6 +3052,7 @@ mod tests {
             r"AppData\Roaming\Microsoft\Credentials",
             r"AppData\Local\*\EBWebView",
             "NTUSER.DAT*",
+            r"AppData\Local\theora-sandbox",
             r"AppData\Local\sandbox-runtime",
         ] {
             assert_eq!(

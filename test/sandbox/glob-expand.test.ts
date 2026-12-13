@@ -2305,7 +2305,7 @@ describe.if(isWindows)('expandWindowsFsPaths UNC pass-raw', () => {
 describe('parseWindowsSandboxError', () => {
   it('parses mapped_drive_cwd JSON line among noise', () => {
     const stderr = [
-      'srt-win: launching runner as srt-sandbox (overlay=12 var(s))',
+      'srt-win: launching runner as theora-sandbox (overlay=12 var(s))',
       '{"code":"mapped_drive_cwd","drive":"Z:\\\\","message":"the sandbox cannot start with a mapped/network-drive working directory (Z:\\\\ is DRIVE_REMOTE)"}',
       '',
     ].join('\n')
