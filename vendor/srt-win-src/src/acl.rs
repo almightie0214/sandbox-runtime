@@ -41,7 +41,8 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SetNamedSecurityInfoW, SetSecurityInfo,
+    GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE,
+    SetNamedSecurityInfoW, SetSecurityInfo,
 };
 use windows::Win32::Security::{
     ACE_FLAGS, ACE_HEADER, ACE_REVISION, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
@@ -396,12 +397,20 @@ pub(crate) fn read_file_dacl(canonical_path: &str) -> Result<(OwnedSd, *mut ACL)
 /// of exactly that object, whatever its path resolves to now. The
 /// handle needs `READ_CONTROL`.
 pub(crate) fn read_handle_dacl(h: HANDLE, label: &str) -> Result<(OwnedSd, *mut ACL)> {
+    handle_dacl(h, label, SE_FILE_OBJECT)
+}
+
+// For a local edit, pair SetKernelObjectSecurity with the kernel view.
+// On a legacy DACL the file provider can infer INHERITED_ACE and
+// SE_DACL_PROTECTED from the parent. Writing that view back would
+// persist flags that were never stored on the object.
+fn handle_dacl(h: HANDLE, label: &str, kind: SE_OBJECT_TYPE) -> Result<(OwnedSd, *mut ACL)> {
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut psd = PSECURITY_DESCRIPTOR::default();
     let r = unsafe {
         GetSecurityInfo(
             h,
-            SE_FILE_OBJECT,
+            kind,
             DACL_SECURITY_INFORMATION,
             None,
             None,
@@ -1410,6 +1419,15 @@ pub fn read_aces(canonical_path: &str) -> Result<Vec<AceView>> {
 /// [`read_aces`] of a path or of an open handle.
 pub fn read_aces_at(target: DaclTarget<'_>) -> Result<Vec<AceView>> {
     let (_sd, dacl) = target.read()?;
+    ace_views(dacl)
+}
+
+pub(crate) fn stored_aces(h: HANDLE, path: &str) -> Result<Vec<AceView>> {
+    let (_sd, dacl) = handle_dacl(h, path, SE_KERNEL_OBJECT)?;
+    ace_views(dacl)
+}
+
+fn ace_views(dacl: *const ACL) -> Result<Vec<AceView>> {
     let mut out = Vec::new();
     filter_aces(dacl, |hdr, body| {
         out.extend(ace_view(hdr, body));
@@ -1652,7 +1670,7 @@ pub(crate) fn edit_create_root(
     entries: &[AceView],
     grant: bool,
 ) -> Result<()> {
-    let (sd, old) = read_handle_dacl(h, path)?;
+    let (sd, old) = handle_dacl(h, path, SE_KERNEL_OBJECT)?;
     if old.is_null() {
         bail!("'{path}' has a null DACL");
     }
@@ -1707,7 +1725,7 @@ pub(crate) fn handle_owner(h: HANDLE) -> Result<String> {
 /// Replace the owner and remove the sandbox account's entries in a
 /// single object-only write. Never take ownership of a third party's file.
 pub(crate) fn clean_created(h: HANDLE, path: &str, sandbox: &str, real: &str) -> Result<()> {
-    let (sd, old) = read_handle_dacl(h, path)?;
+    let (sd, old) = handle_dacl(h, path, SE_KERNEL_OBJECT)?;
     if old.is_null() {
         bail!("'{path}' has a null DACL");
     }
@@ -1752,7 +1770,11 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
     };
     let trustee = LocalPsid::from_string(sid)?;
     let h = open_to_write_dacl(path)?;
-    let (sd, old) = read_handle_dacl(h.raw(), path)?;
+    let (sd, old) = if kind == "session_write" {
+        read_handle_dacl(h.raw(), path)?
+    } else {
+        handle_dacl(h.raw(), path, SE_KERNEL_OBJECT)?
+    };
     if old.is_null() {
         bail!("null DACL on '{path}'");
     }

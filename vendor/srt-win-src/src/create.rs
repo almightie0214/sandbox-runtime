@@ -159,7 +159,7 @@ pub(crate) fn grant_one(conn: &Connection, ids: &Ids, path: &str) -> Result<()> 
         .as_deref()
         .context("missing sandbox account")?;
     let (h, id) = profile::open_create_object(path, EDIT, true)?;
-    let aces = acl::read_aces_at(DaclTarget::Handle(h.raw(), path))?;
+    let aces = acl::stored_aces(h.raw(), path)?;
     if let Some(root) = load(conn, path)? {
         if root.id != id
             || root.group != group

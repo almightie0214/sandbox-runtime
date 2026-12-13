@@ -3470,7 +3470,7 @@ fn covered(paths: &[Recorded], path: &str) -> bool {
 /// keeps for it (`GetShortPathNameW`), for a value a launcher takes
 /// unquoted. A name the volume keeps no short form of stays as it is;
 /// `None` when the lookup fails.
-fn short_path(path: &str) -> Option<String> {
+pub(crate) fn short_path(path: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::GetShortPathNameW;
     let wide = wstr(path);
     let mut buf = vec![0u16; wide.len() + 16];

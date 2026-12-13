@@ -1374,18 +1374,19 @@ impl Locked {
         })
     }
 
-    /// Disk-first single-ACE converge. Record-first upsert (holder
-    /// row plus `working_aces` row) then [`recompose_at`] so a
-    /// crash between leaves a row whose ACE hasn't been written —
-    /// the next call re-derives and reapplies.
     /// Canonicalization would otherwise follow a newly substituted
     /// junction and miss the old grant under the original spelling.
     pub fn check_read_spelling(&self, raw: &str, canonical: &str) -> Result<()> {
         let absolute = std::path::absolute(raw)?;
-        let bare = absolute.to_string_lossy();
-        if path_id::strip_extended_prefix(&bare)
-            .eq_ignore_ascii_case(path_id::strip_extended_prefix(canonical))
-        {
+        let raw_path = absolute.to_str().context("non-Unicode read grant path")?;
+        let key = |s: &str| {
+            path_id::strip_extended_prefix(s)
+                .trim_start_matches('\\')
+                .to_lowercase()
+        };
+        let requested = key(raw_path);
+        let resolved = key(canonical);
+        if requested == resolved {
             return Ok(());
         }
         let paths: Vec<String> = query_vec(
@@ -1394,10 +1395,16 @@ impl Locked {
             [],
             |r| r.get(0),
         )?;
-        if paths.iter().any(|p| {
-            path_id::strip_extended_prefix(p).to_lowercase()
-                == path_id::strip_extended_prefix(&bare).to_lowercase()
-        }) {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let expanded = key(&path_id::long_spelling(raw_path)?);
+        if expanded != resolved
+            && paths.iter().any(|p| {
+                let held = key(p);
+                held == requested || held == expanded
+            })
+        {
             bail!("'{raw}': 그 경로의 파일이 바뀌었습니다 (reparse point or redirected path)");
         }
         Ok(())
@@ -1451,6 +1458,10 @@ impl Locked {
         Ok(())
     }
 
+    /// Disk-first single-ACE converge. Record-first upsert (holder
+    /// row plus `working_aces` row) then [`recompose_at`] so a
+    /// crash between leaves a row whose ACE hasn't been written —
+    /// the next call re-derives and reapplies.
     fn ensure_ace(&self, canon: &str, want: SbAce, sandbox_sid: &str) -> Result<AceWitness> {
         let (cur_id, links, is_dir) = path_id::capture_id_and_links(canon)
             .with_context(|| format!("capture file_id+links '{canon}'"))?;
@@ -2578,11 +2589,15 @@ mod tests {
             }
             let raw = tool.join("worker.exe");
             let canon = path_id::canonicalize_path(raw.to_str().unwrap()).unwrap().0;
+            // Use the actual short spelling where the volume supplies
+            // one. Both spellings must still work before the redirection.
+            let short = crate::profile::short_path(raw.to_str().unwrap()).unwrap();
             let sid = "S-1-5-21-8-4-1-1002";
             db.register_broker().unwrap();
             let _ = db
                 .ensure_ace(&canon, SbAce::Grant(acl::GrantMask::ReadOnly), sid)
                 .unwrap();
+            db.check_read_spelling(&short, &canon).unwrap();
             std::fs::rename(&tool, root.join("old")).unwrap();
             let result = std::process::Command::new("cmd.exe")
                 .args(["/d", "/c", "mklink", "/J"])
@@ -2592,10 +2607,11 @@ mod tests {
                 .unwrap();
             assert!(result.status.success());
             let (redirected, _) = path_id::canonicalize_path(raw.to_str().unwrap()).unwrap();
-            let err = db
-                .check_read_spelling(raw.to_str().unwrap(), &redirected)
-                .unwrap_err();
-            assert!(err.to_string().contains("worker.exe"));
+            assert_ne!(canon, redirected);
+            for spelling in [raw.to_str().unwrap(), short.as_str(), canon.as_str()] {
+                let err = db.check_read_spelling(spelling, &redirected).unwrap_err();
+                assert!(err.to_string().contains(spelling), "{err:#}");
+            }
             std::fs::remove_dir(&tool).unwrap();
             assert_eq!(db.release_aces(sid, KIND_GRANT).unwrap().1, 0);
             std::fs::remove_dir_all(root).unwrap();

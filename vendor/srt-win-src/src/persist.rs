@@ -2212,9 +2212,115 @@ mod tests {
         t.assert_empty();
     }
 
+    // Query the stored descriptor independently of the file provider's
+    // inferred inheritance. Compare every byte, including ACE flags, owner,
+    // group, protection and the automatic inheritance control bit.
+    fn stored_security(path: &str) -> (Vec<u8>, bool) {
+        use crate::util::{pcwstr, wstr};
+        use windows::Win32::Security::{
+            DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetFileSecurityW,
+            GetSecurityDescriptorControl, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            SE_DACL_AUTO_INHERITED,
+        };
+        let path = wstr(path);
+        let info =
+            (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION).0;
+        let mut size = 0;
+        unsafe {
+            let _ = GetFileSecurityW(pcwstr(&path), info, None, 0, &mut size);
+        }
+        assert_ne!(size, 0);
+        let mut storage = vec![0u32; (size as usize).div_ceil(4)];
+        let sd = PSECURITY_DESCRIPTOR(storage.as_mut_ptr().cast());
+        let mut control = 0;
+        let mut revision = 0;
+        unsafe {
+            GetFileSecurityW(pcwstr(&path), info, Some(sd), size, &mut size)
+                .ok()
+                .unwrap();
+            GetSecurityDescriptorControl(sd, &mut control, &mut revision).unwrap();
+        }
+        (
+            storage
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .take(size as usize)
+                .collect(),
+            control & SE_DACL_AUTO_INHERITED.0 != 0,
+        )
+    }
+
+    fn auto_inheriting_root(t: &Scratch) {
+        // Full control inherited by the creator can swallow the separate
+        // CREATOR OWNER grant. Give the test user read, delete and DACL
+        // editing on descendants, but no inheritable data-write rights.
+        let real = &t.ids.real_user_sid;
+        acl::set_path_dacl_from_sddl(
+            &t.root,
+            &format!("D:PAI(A;OICI;FA;;;SY)(A;;FA;;;{real})(A;OICI;0x1700a9;;;{real})"),
+            "test root",
+        )
+        .unwrap();
+        assert!(stored_security(&t.root).1);
+    }
+
+    #[test]
+    fn create_root_legacy_acl_preserves_stored_descriptors() {
+        use windows::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
+        let t = creation_scratch();
+        let sd = crate::util::OwnedSd::from_sddl(&format!(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
+            t.ids.real_user_sid
+        ))
+        .unwrap();
+        let h = acl::open_to_write_dacl(&t.root).unwrap();
+        unsafe {
+            SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, sd.ptr).unwrap();
+        }
+        let root = format!(r"{}\root", t.root);
+        let old = format!(r"{root}\old");
+        let leaf = format!(r"{old}\file");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(&leaf, b"existing").unwrap();
+        let before = stored_security(&root);
+        let children = || (stored_security(&old), stored_security(&leaf));
+        let old_sd = children();
+        assert!(!before.1 && !old_sd.0.1 && !old_sd.1.1);
+        let counts = acl::write_counts();
+        crate::create::grant_one(&t.conn, &t.ids, &root).unwrap();
+        assert_eq!(children(), old_sd);
+        assert!(!stored_security(&root).1);
+        let (_, cap) = crate::create::capability(&t.conn, &root).unwrap().unwrap();
+        assert!(acl::read_aces(&root).unwrap().iter().any(|a| a.sid == cap));
+        let created = format!(r"{root}\created");
+        std::fs::create_dir(&created).unwrap();
+        let owner = acl::owner_sid(&created).unwrap();
+        let aces = acl::read_aces(&created).unwrap();
+        assert!(
+            aces.iter()
+                .any(|a| a.sid == owner && a.mask == 0x1301bf && !a.deny),
+            "{aces:?}"
+        );
+        assert!(
+            aces.iter()
+                .any(|a| a.sid == acl::SID_OWNER_RIGHTS && a.mask == 0x20000)
+        );
+        assert!(
+            !aces
+                .iter()
+                .any(|a| a.sid == cap || Some(&a.sid) == t.ids.group_sid.as_ref())
+        );
+        crate::create::forget(&t.conn, &root).unwrap();
+        assert_eq!(children(), old_sd);
+        assert_eq!(stored_security(&root), before);
+        assert_eq!(counts.0, acl::write_counts().0);
+        t.assert_empty();
+    }
+
     #[test]
     fn create_root_last_holder_and_propagation() {
         let t = creation_scratch();
+        auto_inheriting_root(&t);
         let p = &t.root;
         let old = format!(r"{p}\before");
         std::fs::create_dir(&old).unwrap();
@@ -2227,11 +2333,12 @@ mod tests {
         // SetNamedSecurityInfoW propagates, unlike the initial grant.
         acl::set_path_dacl_from_sddl(p, &format!("D:PAI(A;;FA;;;{real}){extra}"), "propagate")
             .unwrap();
+        let owner = acl::owner_sid(&old).unwrap();
         let inherited = acl::read_aces(&old).unwrap();
         assert!(
             inherited
                 .iter()
-                .any(|a| a.sid == *real && a.mask & 0x1301bf == 0x1301bf && a.inherited),
+                .any(|a| a.sid == owner && !a.deny && a.mask & 0x1301bf == 0x1301bf && a.inherited),
             "{inherited:?}"
         );
         assert!(!inherited.iter().any(|a| a.sid == cap
@@ -2267,15 +2374,19 @@ mod tests {
     #[test]
     fn create_root_preserves_existing_children_and_retries_by_identity() {
         let t = creation_scratch();
+        auto_inheriting_root(&t);
         let root = &t.root;
         let old = format!(r"{root}\old");
         let moved = format!(r"{root}\moved");
         std::fs::create_dir(&old).unwrap();
         let before = acl::read_aces(root).unwrap();
         let old_acl = acl::read_aces(&old).unwrap();
+        let old_sd = stored_security(&old);
+        assert!(old_sd.1);
         let counts = acl::write_counts();
         crate::create::grant_one(&t.conn, &t.ids, root).unwrap();
         assert_eq!(old_acl, acl::read_aces(&old).unwrap());
+        assert_eq!(old_sd, stored_security(&old));
         let new = format!(r"{root}\new");
         std::fs::create_dir(&new).unwrap();
         let leaf = format!(r"{new}\leaf");
@@ -2283,9 +2394,10 @@ mod tests {
         let sb = t.ids.sandbox_user_sid.as_deref().unwrap();
         for path in [&new, &leaf] {
             let a = acl::read_aces(path).unwrap();
+            let owner = acl::owner_sid(path).unwrap();
             assert!(
                 a.iter()
-                    .any(|e| e.sid == t.ids.real_user_sid && e.inherited && e.mask == 0x1301bf),
+                    .any(|e| e.sid == owner && !e.deny && e.inherited && e.mask == 0x1301bf),
                 "{a:?}"
             );
             assert!(
