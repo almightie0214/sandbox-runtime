@@ -2614,6 +2614,26 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       roots: [],
       reason: 'r',
     })
+    const pending = [
+      { path: 'C:\\work', reason: "access denied on 'locked'" },
+      { path: 'C:\\other', reason: 'directory identity changed' },
+    ]
+    const roots = pending.map(item => item.path)
+    expect(
+      statusWith({ state: 'present', roots, create_pending: pending }),
+    ).toEqual({
+      state: 'present',
+      roots,
+      createPending: roots,
+      createPendingDetails: pending,
+    })
+    expect(
+      statusWith({ state: 'present', roots, create_pending: roots }),
+    ).toEqual({
+      state: 'present',
+      roots,
+      createPending: roots,
+    })
     expect(statusWith({ state: 'someLaterState' })).toEqual({
       state: 'unknown',
       roots: [],
@@ -4313,6 +4333,23 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       expect(argv[argv.indexOf('--held-by') + 1]).toBe(`${process.pid}`)
       await SandboxManager.reset()
       expect(subs()).toEqual(['grant', 'revoke', 'restore'])
+    })
+
+    it('reports the pending creation root and failed path on cleanup access denial', async () => {
+      capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
+      const cfg = config()
+      cfg.filesystem.allowWrite = []
+      cfg.filesystem.allowCreate = [dir]
+      const child = join(dir, 'locked')
+      aclResult.grant = {
+        ...exit(27),
+        stderr: `allowCreate cleanup pending on '${dir}': access denied during allowCreate cleanup: remaining path '${child}'`,
+      }
+      const err = await rejection(cfg)
+      expect(err.code).toBe('acl_write_dac_denied')
+      expect(err.message).toContain(child)
+      expect(err.message).toContain('access denied')
+      expect(verifyCalls).toHaveLength(0)
     })
 
     for (const status of [1, 2, 27]) {

@@ -2318,6 +2318,91 @@ mod tests {
     }
 
     #[test]
+    fn creation_cleanup_only_blocks_overlapping_grants_and_retries_them() {
+        use crate::create::{forget, grant_one, pending_in, preflight, recorded};
+        let t = creation_scratch();
+        let db = crate::state_db::locked_for_tests();
+        let conn = db.conn();
+        let a = format!(r"{}\work", t.root);
+        let sub = format!(r"{a}\child");
+        let b = format!(r"{}\work-old", t.root);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        grant_one(conn, &t.ids, &a).unwrap();
+
+        // A new file carrying the sandbox SID needs cleanup, but its
+        // OWNER RIGHTS entry withholds WRITE_DAC. DELETE is still allowed.
+        let file = format!(r"{a}\locked");
+        std::fs::write(&file, b"new").unwrap();
+        let sandbox = t.ids.sandbox_user_sid.as_deref().unwrap();
+        let real = &t.ids.real_user_sid;
+        acl::set_path_dacl_from_sddl(
+            &file,
+            &format!("D:P(A;;0x1301bf;;;S-1-3-4)(A;;0x1301bf;;;{real})(A;;FR;;;{sandbox})"),
+            "lock new file",
+        )
+        .unwrap();
+        assert!(
+            forget(conn, &a)
+                .unwrap_err()
+                .is::<crate::create::CleanupAccessDenied>()
+        );
+
+        // A common text prefix is not a shared path component.
+        preflight(&db, std::slice::from_ref(&b), &[]).unwrap();
+        crate::create::grant(&db, &t.ids, std::slice::from_ref(&b)).unwrap();
+        db.hold_kept(std::slice::from_ref(&b), None).unwrap();
+        // A new holder can share B. A live holder is not a cleanup request.
+        preflight(&db, std::slice::from_ref(&b), &[]).unwrap();
+        assert_eq!(pending_in(conn, &[&a, &b], |_, _| true).unwrap().len(), 1);
+        assert!(recorded(conn, &a).unwrap() && recorded(conn, &b).unwrap());
+        let pending = pending_in(conn, &[&a, &b], |_, _| false).unwrap();
+        let json = serde_json::to_value(pending).unwrap();
+        assert_eq!(json[0]["path"], a);
+        assert!(json[0]["reason"].as_str().unwrap().contains(&file));
+        assert_eq!(json[1]["path"], b);
+        assert!(!json[1]["reason"].as_str().unwrap().contains(&file));
+        db.release_kept().unwrap();
+        assert!(!recorded(conn, &b).unwrap() && recorded(conn, &a).unwrap());
+
+        for root in [&a, &sub, &t.root] {
+            for write in [false, true] {
+                let paths = std::slice::from_ref(root);
+                let failed = if write {
+                    preflight(&db, &[], paths)
+                } else {
+                    preflight(&db, paths, &[])
+                }
+                .unwrap_err();
+                assert!(failed.is::<crate::create::CleanupAccessDenied>());
+                let msg = format!("{failed:#}");
+                assert!(
+                    msg.contains(&a) && msg.contains(&file) && msg.contains("access denied"),
+                    "{msg}"
+                );
+            }
+        }
+
+        // Once the failure is resolved a disjoint start still leaves A
+        // alone. An overlapping start retries and can take a fresh grant.
+        std::fs::remove_file(&file).unwrap();
+        preflight(&db, &[], std::slice::from_ref(&b)).unwrap();
+        assert!(recorded(conn, &a).unwrap());
+        preflight(&db, std::slice::from_ref(&sub), &[]).unwrap();
+        assert!(!recorded(conn, &a).unwrap());
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM create_cleanup_errors", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        grant_one(conn, &t.ids, &sub).unwrap();
+        forget(conn, &sub).unwrap();
+        assert!(crate::create::paths(conn).unwrap().is_empty());
+        assert!(read_marker().unwrap().roots.is_empty());
+    }
+
+    #[test]
     fn creation_above_and_below_a_write_grant_preserves_its_access_entries() {
         let t = creation_scratch();
         let parent = &t.root;

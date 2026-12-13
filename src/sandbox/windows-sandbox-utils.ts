@@ -390,7 +390,10 @@ export interface WindowsSandboxUserStatus {
    */
   persistentGrants?: {
     state: 'present' | 'unknown'
+    /** Paths awaiting cleanup, also available with older helpers. */
     createPending?: string[]
+    /** Last cleanup failure or current pending state for each root. */
+    createPendingDetails?: { path: string; reason: string }[]
     roots: string[]
     reason?: string
   }
@@ -1147,7 +1150,7 @@ type RawUserStatus = {
   seclogon?: string
   /** Absent from an `srt-win` that keeps no grants between sessions. */
   persistent_grants?: {
-    create_pending?: string[]
+    create_pending?: (string | { path: string; reason: string })[]
     state: string
     roots?: string[]
     reason?: string
@@ -1243,6 +1246,8 @@ const SECLOGON_STATES: readonly string[] = [
 ] satisfies WindowsSeclogonState[]
 
 function mapUserStatus(raw: RawUserStatus): WindowsSandboxUserStatus {
+  const pending = raw.persistent_grants?.create_pending
+  const details = pending?.filter(item => typeof item !== 'string')
   return {
     provisioned: raw.user.exists,
     ...(raw.user.sid && { sid: raw.user.sid }),
@@ -1273,9 +1278,12 @@ function mapUserStatus(raw: RawUserStatus): WindowsSandboxUserStatus {
           state:
             raw.persistent_grants.state === 'present' ? 'present' : 'unknown',
           roots: raw.persistent_grants.roots ?? [],
-          ...(raw.persistent_grants.create_pending?.length && {
-            createPending: raw.persistent_grants.create_pending,
+          ...(pending?.length && {
+            createPending: pending.map(item =>
+              typeof item === 'string' ? item : item.path,
+            ),
           }),
+          ...(details?.length && { createPendingDetails: details }),
           ...(raw.persistent_grants.reason && {
             reason: raw.persistent_grants.reason,
           }),

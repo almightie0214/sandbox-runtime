@@ -85,7 +85,10 @@ where
     }
     match run(Cli::parse_from(&args), &args) {
         Ok(()) => 0,
-        Err(e) if e.is::<srt_win::persist::WriteDacDenied>() => {
+        Err(e)
+            if e.is::<srt_win::persist::WriteDacDenied>()
+                || e.is::<srt_win::create::CleanupAccessDenied>() =>
+        {
             eprintln!("srt-win: error: {e:#}");
             srt_win::persist::EXIT_WRITE_DAC_DENIED
         }
@@ -2161,7 +2164,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 ));
             }
             let ((at, witnesses, failed, kept), report) =
-                state_db::with_init_lock(holder, false, |db| {
+                state_db::with_grant_lock(holder, persistent, |db| {
                     let mut at = canonicalize_ace_targets(
                         db,
                         "grant",

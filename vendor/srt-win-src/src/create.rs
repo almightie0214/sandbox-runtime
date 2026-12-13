@@ -70,33 +70,82 @@ fn held(conn: &Connection, path: &str) -> Result<bool> {
         .is_some())
 }
 
-/// Report dead holders even before another command has reaped their rows.
-pub(crate) fn pending(marker: &persist::Marker) -> Vec<String> {
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct Pending {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Report dead holders even before another command reaps their rows.
+/// Status must not perform cleanup or require a schema upgrade.
+pub(crate) fn pending(marker: &persist::Marker) -> Vec<Pending> {
     let roots: Vec<_> = marker
         .roots
         .iter()
         .filter(|r| r.create)
-        .map(|r| r.path.clone())
+        .map(|r| &r.path)
         .collect();
     if roots.is_empty() {
-        return roots;
+        return Vec::new();
     }
-    let active = || -> Result<HashSet<String>> {
+    let read = || -> Result<Vec<Pending>> {
         let conn = state_db::open_db_ro()?.context("missing session database")?;
-        let alive = state_db::alive_by_one_snapshot()?;
-        let mut stmt = conn.prepare("SELECT canonical_path,pid,process_create_time FROM ace_holders JOIN brokers USING(pid) WHERE kind='kept_root'")?;
-        let mut rows = stmt.query([])?;
-        let mut live = HashSet::new();
-        while let Some(r) = rows.next()? {
-            let pid: i64 = r.get(1)?;
-            if pid > 0 && alive(pid as u32, r.get(2)?) {
-                live.insert(r.get(0)?);
-            }
-        }
-        Ok(live)
+        pending_in(&conn, &roots, state_db::alive_by_one_snapshot()?)
     };
-    let live = active().unwrap_or_default();
-    roots.into_iter().filter(|p| !live.contains(p)).collect()
+    read().unwrap_or_else(|e| {
+        roots
+            .into_iter()
+            .map(|path| Pending {
+                path: path.clone(),
+                reason: format!("cannot check allowCreate cleanup: {e:#}"),
+            })
+            .collect()
+    })
+}
+
+pub(crate) fn pending_in(
+    conn: &Connection,
+    roots: &[&String],
+    alive: impl Fn(u32, i64) -> bool,
+) -> Result<Vec<Pending>> {
+    let mut stmt = conn.prepare("SELECT canonical_path,pid,process_create_time FROM ace_holders JOIN brokers USING(pid) WHERE kind='kept_root'")?;
+    let mut rows = stmt.query([])?;
+    let mut live = HashSet::<String>::new();
+    while let Some(r) = rows.next()? {
+        let pid: i64 = r.get(1)?;
+        if pid > 0 && alive(pid as u32, r.get(2)?) {
+            live.insert(r.get(0)?);
+        }
+    }
+    let has_errors: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='create_cleanup_errors')",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut out = Vec::new();
+    for &path in roots {
+        if live.contains(path) {
+            continue;
+        }
+        let reason = if !recorded(conn, path)? {
+            "missing allowCreate snapshot; will not walk existing children".to_owned()
+        } else if has_errors {
+            conn.query_row(
+                "SELECT reason FROM create_cleanup_errors WHERE root=?",
+                [path],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "no live holder; cleanup has not completed".to_owned())
+        } else {
+            "no live holder; no cleanup failure recorded by the previous version".to_owned()
+        };
+        out.push(Pending {
+            path: path.clone(),
+            reason,
+        });
+    }
+    Ok(out)
 }
 
 pub fn canonical_roots(paths: &[String]) -> Result<Vec<String>> {
@@ -115,14 +164,32 @@ pub fn canonical_roots(paths: &[String]) -> Result<Vec<String>> {
 }
 
 pub fn preflight(db: &state_db::Locked, create: &[String], write: &[String]) -> Result<()> {
+    use std::path::Path;
     let conn = db.conn();
     let marker = persist::read_marker()?;
+    // Canonical names include the volume. Compare path components so
+    // C:\work and C:\work-old remain independent.
+    let requested: Vec<_> = create
+        .iter()
+        .chain(write)
+        .map(|p| p.to_lowercase())
+        .collect();
+    let mut pending = paths(conn)?;
     for r in marker.roots.iter().filter(|r| r.create) {
-        if !held(conn, &r.path)? {
-            bail!(
-                "allowCreate cleanup pending on '{}': retry acl forget --all",
-                r.path
-            );
+        // A lost snapshot must still block an overlapping grant.
+        if !pending.contains(&r.path) {
+            pending.push(r.path.clone());
+        }
+    }
+    for root in pending {
+        let key = root.to_lowercase();
+        if requested
+            .iter()
+            .any(|p| Path::new(p).starts_with(&key) || Path::new(&key).starts_with(p))
+            && !held(conn, &root)?
+        {
+            forget(conn, &root)
+                .with_context(|| format!("allowCreate cleanup pending on '{root}'"))?;
         }
     }
     for p in write {
@@ -271,6 +338,31 @@ pub(crate) fn forget(conn: &Connection, path: &str) -> Result<Forgot> {
     if held(conn, path)? {
         bail!("allowCreate '{path}' still has a holder");
     }
+    let result = forget_unheld(conn, path);
+    if let Err(e) = &result {
+        // Keep the original error (including its exit code) if recording
+        // the diagnostic fails. A successful retry deletes it by cascade.
+        if let Err(save) = conn.execute(
+            "INSERT OR REPLACE INTO create_cleanup_errors(root,reason)
+             SELECT canonical_path, ? FROM create_roots WHERE canonical_path=?",
+            params![format!("{e:#}"), path],
+        ) {
+            eprintln!("srt-win: cannot record cleanup failure for '{path}': {save}");
+        }
+    }
+    result
+}
+
+#[derive(Debug)]
+pub(crate) struct CleanupAccessDenied;
+
+impl std::fmt::Display for CleanupAccessDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("access denied during allowCreate cleanup")
+    }
+}
+
+fn forget_unheld(conn: &Connection, path: &str) -> Result<Forgot> {
     let root = load(conn, path)?
         .context("missing allowCreate snapshot; will not walk existing children")?;
     // A removed directory cannot leave an entry on its old object.
@@ -284,6 +376,13 @@ pub(crate) fn forget(conn: &Connection, path: &str) -> Result<Forgot> {
         );
     if !gone {
         clean_new(conn, path, &root, &crate::sid::current_user_sid()?)
+            .map_err(|e| {
+                if profile::is_access_denied(&e) {
+                    e.context(CleanupAccessDenied)
+                } else {
+                    e
+                }
+            })
             .with_context(|| format!("allowCreate cleanup '{path}'"))?;
     }
     persist::marker_remove(path)?;
@@ -297,8 +396,12 @@ pub(crate) fn forget(conn: &Connection, path: &str) -> Result<Forgot> {
 }
 
 pub(crate) fn retry_unheld(conn: &Connection) -> Result<()> {
+    retry_roots(conn, paths(conn)?)
+}
+
+pub(crate) fn retry_roots(conn: &Connection, roots: Vec<String>) -> Result<()> {
     let mut failures = Vec::new();
-    for p in paths(conn)? {
+    for p in roots {
         if !held(conn, &p)?
             && let Err(e) = forget(conn, &p)
         {
