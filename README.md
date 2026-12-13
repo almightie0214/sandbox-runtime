@@ -13,7 +13,7 @@ A lightweight sandboxing tool for enforcing filesystem and network restrictions 
 ## Installation
 
 ```bash
-npm install -g https://github.com/almightie0214/sandbox-runtime/releases/download/v0.0.83-theora.1/almightie0214-sandbox-runtime-0.0.83-theora.1.tgz
+npm install -g https://github.com/almightie0214/sandbox-runtime/releases/download/v0.0.83-theora.2/almightie0214-sandbox-runtime-0.0.83-theora.2.tgz
 ```
 
 ## Basic Usage
@@ -536,7 +536,7 @@ Uses two different patterns:
 **Write restrictions** (allow-only pattern) - all writes denied by default:
 
 - `filesystem.allowWrite` - Array of paths to allow write access. Empty array = no write access.
-- `filesystem.allowCreate` - Optional list of existing directory names, for example `"allowCreate": ["./output"]`. A command can create files and directories directly there and work inside what it creates. This adds no write permission to existing children, including nested repositories. Use `allowWrite` for a whole repository. A directory cannot be on both lists. Other grants and pre-existing account permissions still apply.
+- `filesystem.allowCreate` - Optional list of existing directory names, for example `"allowCreate": ["./output"]`. A command can create files and directories directly there and work inside what it creates. This adds no write permission to existing children, including nested repositories. An explicit `allowWrite` on a parent or descendant still applies, and `denyWrite` takes priority. A directory cannot be on both lists. Other grants and pre-existing account permissions still apply.
   - **Windows (`srt-win`)** — session only. The first holder records the immediate children by name and file ID. The last release cleans up new subtrees, removing the sandbox account's entries and transferring sandbox ownership to the caller. The sandbox account is shared, so other sessions can also write its creations until cleanup. `srt-win user status` lists unfinished roots under `persistent_grants.create_pending`. Close their sessions and run `srt-win acl forget --all` to retry. A helper without `allow-create` support is refused.
   - **Linux** — each bubblewrap command binds the directory writable and mounts its existing direct children read-only. A child created by an earlier command is existing at the next wrap. Direct symbolic links are rejected because a bind follows the link. The number of mounts grows with the immediate entries.
   - **macOS and Windows MXC** — unsupported. Initialization fails if requested.

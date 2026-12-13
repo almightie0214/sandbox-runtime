@@ -4180,6 +4180,30 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       }
     })
 
+    for (const createAbove of [true, false]) {
+      it(`passes both nested grants and the git deny to srt-win (createAbove=${createAbove})`, async () => {
+        capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
+        const cfg = config()
+        const child = join(dir, 'child')
+        const git = join(child, '.git')
+        mkdirSync(git, { recursive: true })
+        const create = createAbove ? dir : child
+        const write = createAbove ? child : dir
+        cfg.filesystem.allowCreate = [create]
+        cfg.filesystem.allowWrite = [write]
+        cfg.filesystem.denyWrite = [git]
+        await SandboxManager.initialize(cfg)
+        const input = acl[0].stdin as Record<string, string[]>
+        expect(input.create).toEqual([create])
+        expect(input.write).toEqual([write])
+        expect(input.denyWrite).toContain(git)
+        expect(verifyCalls[0]?.writeRoots).toEqual([write, create])
+        const { argv } = await SandboxManager.wrapWithSandboxArgv('echo x')
+        const roots = argv.filter((_, i) => argv[i - 1] === '--write-root')
+        expect(roots).toEqual([write, create])
+      })
+    }
+
     it('allowCreate uses a distinct grant but the same token and holder', async () => {
       capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
       const cfg = config()

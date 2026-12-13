@@ -2002,6 +2002,7 @@ function pushReadDenyDirMounts(
      *  landing in the caller), never on a symlink. */
     landing: string
     allowedWritePaths: readonly string[]
+    bindWrite: (source: string, dest: string) => void
     readAllowPaths: readonly string[]
     /** Where a path resolves to, and whether that is a resolution at all:
      * an unresolved answer is the spelling itself, which must never become a
@@ -2073,7 +2074,7 @@ function pushReadDenyDirMounts(
   for (const writePath of allowedWritePaths) {
     const placement = restorePlacementOf(writePath)
     if (placement === undefined) continue
-    args.push('--bind', placement.source, placement.dest)
+    unit.bindWrite(placement.source, placement.dest)
     restoredWrites.push(placement)
     logForDebugging(
       `[Sandbox Linux] Re-bound write path wiped by denyRead tmpfs: ${writePath}`,
@@ -2122,6 +2123,15 @@ async function generateFilesystemArgs(
   // Collect normalized allowed write paths. Populated in the writeConfig
   // block, read again in the denyRead loop to re-bind writes under tmpfs.
   const allowedWritePaths: string[] = []
+  // A creation root and its intermediate read-only mounts must travel
+  // together, including when a read-deny tmpfs wipes the original binds.
+  let creationGuards = new Map<string, string[]>()
+  const bindWrite = (source: string, dest: string): void => {
+    args.push('--bind', source, dest)
+    for (const child of creationGuards.get(dest) ?? []) {
+      args.push('--ro-bind', child, child)
+    }
+  }
   // denyWrite binds are buffered and emitted after denyRead processing so that
   // a denyRead tmpfs over an ancestor directory doesn't wipe them out.
   const denyWriteArgs: string[] = []
@@ -2510,9 +2520,12 @@ async function generateFilesystemArgs(
         continue
       }
 
-      args.push('--bind', normalizedPath, normalizedPath)
       allowedWritePaths.push(normalizedPath)
     }
+    const creation = creationBinds(writeConfig.allowCreate, allowedWritePaths)
+    creationGuards = creation.guards
+    allowedWritePaths.unshift(...creationGuards.keys())
+    for (const p of allowedWritePaths) bindWrite(p, p)
     ancestorPinInsertAt = isAllowedWriteRoot('/')
       ? args.length
       : beneathAllowBinds
@@ -2618,7 +2631,10 @@ async function generateFilesystemArgs(
       return stubSkipVetoInputs
     }
     // Deny writes within allowed paths (user-specified + mandatory denies)
-    const configuredDenyPaths = writeConfig.denyWithinAllow || []
+    const configuredDenyPaths = [
+      ...(writeConfig.denyWithinAllow || []),
+      ...creation.protectedChildren,
+    ]
     const denyPaths = [
       ...configuredDenyPaths,
       ...(await linuxGetMandatoryDenyPaths(
@@ -2772,6 +2788,14 @@ async function generateFilesystemArgs(
           isStrictlyUnder(allowedPath, denyDir),
         ),
     )
+    // A creation root never makes an existing branch writable. In a
+    // guarded branch only a more specific grant can need a placeholder.
+    const hasWritableParent = (p: string): boolean =>
+      uncoveredWritePaths.some(
+        root =>
+          isAtOrUnder(p, root) &&
+          !creationGuards.get(root)?.some(child => isAtOrUnder(p, child)),
+      )
     // Is `candidate` already unwritable in the sandbox: strictly under a
     // recorded read-only deny directory that survives every
     // coveringDirIsUnsafe veto? Strictly, because a deny equal to a recorded
@@ -2862,9 +2886,7 @@ async function generateFilesystemArgs(
       // denyPaths; recorded directories exist, so one that covers the path is
       // at or above its deepest existing ancestor.
       if (
-        !uncoveredWritePaths.some(allowedPath =>
-          isAtOrUnder(absentPath, allowedPath),
-        ) ||
+        !hasWritableParent(absentPath) ||
         coveredBySafeReadOnlyDenyDir(absentPath)
       ) {
         return none('it is read-only there')
@@ -2880,11 +2902,7 @@ async function generateFilesystemArgs(
       const file = fileOnTheWay(path.dirname(absentPath))
       if (file !== undefined) {
         if (seenDenyWrite.has(file)) return none(`${file} is denied itself`)
-        if (
-          !uncoveredWritePaths.some(allowedPath =>
-            isAtOrUnder(path.dirname(file), allowedPath),
-          )
-        ) {
+        if (!hasWritableParent(path.dirname(file))) {
           return none(`${file} is a file, in a directory that is read-only`)
         }
         seenDenyWrite.add(file)
@@ -3248,6 +3266,7 @@ async function generateFilesystemArgs(
       const restored = pushReadDenyDirMounts(args, {
         landing,
         allowedWritePaths: restoresNothing ? [] : restorableWritePaths,
+        bindWrite,
         readAllowPaths: restoresNothing ? [] : restorableReadPaths,
         resolve: canonicalLocationOf,
         readDenialAround: restoreTarget =>
@@ -3491,39 +3510,55 @@ async function generateFilesystemArgs(
   return { args, mandatoryDenyArgs }
 }
 
-// Take a single directory listing per creation root. Feed existing
-// children into the normal deny pass so read masks are not uncovered by
-// a late bind. These are literal names, even when they contain brackets.
-function creationBinds(config: FsWriteRestrictionConfig | undefined) {
-  if (!config?.allowCreate?.length) return config
-  const name = (p: string) => normalizePathForSandbox(p, { literal: true })
-  const writes = new Set(config.allowOnly.map(name))
-  const roots = new Set(config.allowCreate.map(name))
+// Only validated write mounts count: a skipped allow (e.g. an unsafe
+// symlink) must not cancel protection. Install creation roots outermost
+// first, before explicit writes. Real denies still follow every grant.
+function creationBinds(
+  create: readonly string[] | undefined,
+  writes: readonly string[],
+) {
+  const guards = new Map<string, string[]>()
   const protectedChildren: string[] = []
+  if (!create?.length) return { guards, protectedChildren }
+  const names = create.map(p => normalizePathForSandbox(p, { literal: true }))
+  const roots = [...new Set(names)].sort((a, b) => a.length - b.length)
+  const grants = new Set([...roots, ...writes])
+  const ancestors = new Set<string>()
+  for (const grant of grants) {
+    for (const dir of properAncestors(grant)) ancestors.add(dir)
+  }
   for (const root of roots) {
-    if (!root || writes.has(root))
+    if (!root || writes.includes(root))
       throw new Error('allowCreate and allowWrite cannot share a path: ' + root)
     if (
       root === '/' ||
       isAtOrUnder(root, '/dev') ||
-      realPathOf(root) !== root
-    ) {
+      realPathOf(root) !== root ||
+      !fs.statSync(root).isDirectory()
+    )
       throw new Error('allowCreate needs a regular directory: ' + root)
-    }
+    if (writes.some(p => isStrictlyUnder(root, p))) continue
+
+    const intermediate: string[] = []
+    guards.set(root, intermediate)
     for (const child of fs.readdirSync(root, { withFileTypes: true })) {
       const p = join(root, child.name)
-      // A bind mount follows links. Mounting their targets would leave
-      // the link itself removable from the writable parent.
+      // A bind mount follows links and would leave the link removable.
       if (child.isSymbolicLink())
         throw new Error('allowCreate cannot protect a symbolic link: ' + p)
-      protectedChildren.push(p)
+      if (grants.has(p)) continue
+      if (ancestors.has(p)) {
+        // Protect the whole branch first, then reopen just the named
+        // descendant. A final deny here would bury the descendant again.
+        intermediate.push(p)
+      } else {
+        // Keep unrelated children in the normal deny pass so its
+        // placeholder and read-mask handling apply unchanged.
+        protectedChildren.push(p)
+      }
     }
   }
-  return {
-    ...config,
-    allowOnly: [...config.allowOnly, ...roots],
-    denyWithinAllow: [...config.denyWithinAllow, ...protectedChildren],
-  }
+  return { guards, protectedChildren }
 }
 
 /**
@@ -3617,7 +3652,7 @@ export async function wrapCommandWithSandboxLinux(
   // below can read a list and miss them; a pattern in `allowOnly` that is no
   // name is dropped by the fold (see writeNamesOf).
   const readConfig = readNamesOf(params.readConfig)
-  const writeConfig = creationBinds(writeNamesOf(params.writeConfig))
+  const writeConfig = writeNamesOf(params.writeConfig)
 
   // Determine if we have restrictions to apply
   // Read: denyOnly pattern - empty array means no restrictions

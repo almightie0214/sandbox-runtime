@@ -2318,6 +2318,58 @@ mod tests {
     }
 
     #[test]
+    fn creation_above_and_below_a_write_grant_preserves_its_access_entries() {
+        let t = creation_scratch();
+        let parent = &t.root;
+        let repo = format!(r"{parent}\child");
+        let output = format!(r"{repo}\output");
+        let old = format!(r"{output}\old");
+        let git = format!(r"{repo}\.git");
+        let sibling = format!(r"{parent}\other");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir(&git).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+
+        // Match acl grant: apply the write and deny before the creation grants.
+        apply_checked(
+            &t.conn,
+            &t.ids,
+            std::slice::from_ref(&repo),
+            &[(git.clone(), SbAce::Deny(acl::DenyMask::WriteDeny))],
+        )
+        .unwrap();
+        let (_, write_cap) = root_row(&t.conn, &repo).unwrap().unwrap();
+        for create in [parent, &output] {
+            crate::create::grant_one(&t.conn, &t.ids, create).unwrap();
+            let (_, cap) = crate::create::capability(&t.conn, create).unwrap().unwrap();
+            assert!(acl::allows_more_than_read(
+                &acl::read_aces(create).unwrap(),
+                &cap
+            ));
+        }
+        for path in [&repo, &output, &old] {
+            let aces = acl::read_aces(path).unwrap();
+            assert!(
+                acl::allows_more_than_read(&aces, &write_cap),
+                "{path}: {aces:?}"
+            );
+        }
+        assert!(!acl::allows_more_than_read(
+            &acl::read_aces(&sibling).unwrap(),
+            t.ids.group_sid.as_ref().unwrap()
+        ));
+        assert!(acl::read_aces(&git).unwrap().iter().any(|a| a.deny
+            && Some(&a.sid) == t.ids.group_sid.as_ref()
+            && a.mask & windows::Win32::Storage::FileSystem::FILE_ADD_FILE.0 != 0));
+
+        crate::create::forget(&t.conn, &output).unwrap();
+        crate::create::forget(&t.conn, parent).unwrap();
+        forget_one(&t.conn, &t.ids, &repo, false).unwrap();
+        let marker = read_marker().unwrap();
+        assert!(marker.roots.is_empty() && marker.pending.is_empty());
+    }
+
+    #[test]
     fn create_root_last_holder_and_propagation() {
         let t = creation_scratch();
         auto_inheriting_root(&t);
