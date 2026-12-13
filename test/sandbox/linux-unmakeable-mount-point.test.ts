@@ -3,6 +3,7 @@ import * as fs from 'fs'
 import { spawnSync } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { quote } from '../../src/utils/shell-quote.js'
 import {
   wrapCommandWithSandboxLinux,
   cleanupBwrapMountPoints,
@@ -194,22 +195,35 @@ describe.if(isLinux)('A placeholder where no mount point can be made', () => {
       async () => {
         refuse('accessSync', DIR)
         ownedByAnother(DIR)
-        const aside = join(ROOT, 'aside')
-
-        // In truth DIR is this user's, in a directory it may write: only the
-        // pin stands in the way.
+        // DIR is actually writable. Only its pin should prevent both
+        // operations. Check errno in one process, independent of the
+        // timing and localized diagnostics of two separate utilities.
+        const probe = `
+          const fs = require('node:fs')
+          function attempt(op) {
+            try { op(); return 'OK' } catch (err) { return err.code }
+          }
+          const rename = attempt(() => fs.renameSync('root/dir', 'root/aside'))
+          const remove = attempt(() => fs.rmdirSync('root/dir'))
+          fs.writeFileSync('root/new', 'x')
+          console.log(JSON.stringify({ rename, remove }))`
         const result = run(
           await wrap(
             [join(DIR, 'policy.json')],
-            `echo BOOTED; mv ${DIR} ${aside}; rmdir ${DIR}; echo x > ${join(ROOT, 'new')}`,
+            `exec ${quote([process.execPath, '-e', probe])}`,
           ),
         )
 
-        expect(result.stdout).toBe('BOOTED\n')
-        expect(result.stderr).toMatch(/mv: .*busy/)
-        expect(result.stderr).toMatch(/rmdir: .*busy/)
+        expect(result.error).toBeUndefined()
+        expect(result.status, result.stderr).toBe(0)
+        expect(JSON.parse(result.stdout)).toEqual({
+          rename: 'EBUSY',
+          remove: 'EBUSY',
+        })
         expect(fs.readdirSync(ROOT).sort()).toEqual(['dir', 'new'])
       },
+      // Allow the scan (10 s) and run (15 s) to report their own failures.
+      30_000,
     )
 
     it('takes nothing that turns up at the path for its own', async () => {
