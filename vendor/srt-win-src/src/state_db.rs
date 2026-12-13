@@ -127,6 +127,14 @@ CREATE TABLE IF NOT EXISTS placeholders (
 -- Write roots whose grant is kept between sessions (`persist.rs`):
 -- the root's capability SID, keyed by canonical path, valid for the
 -- object with this file id. No holders: removed by `acl forget`.
+CREATE TABLE IF NOT EXISTS create_roots (
+  canonical_path TEXT PRIMARY KEY, file_id BLOB NOT NULL, capability_sid TEXT NOT NULL,
+  sandbox_sid TEXT NOT NULL, group_sid TEXT NOT NULL, added INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS create_children (
+  root TEXT NOT NULL REFERENCES create_roots(canonical_path) ON DELETE CASCADE,
+  name TEXT NOT NULL, file_id INTEGER NOT NULL, PRIMARY KEY(root, name)
+);
 CREATE TABLE IF NOT EXISTS persistent_roots (
   canonical_path TEXT PRIMARY KEY,
   file_id        BLOB NOT NULL,
@@ -1090,7 +1098,7 @@ impl Locked {
         if self.my_ace_holds(None)?.is_empty() {
             self.unregister_broker()?;
         }
-        Ok(())
+        crate::create::retry_unheld(&self.conn)
     }
 
     /// The live sessions, other than the holder's own, that run on a
@@ -1784,6 +1792,9 @@ fn crash_recovery(conn: &Connection, force: bool) -> Result<RecoveryReport> {
     let report = recover_with(conn, sb.as_deref(), &DISK, force)?;
     // Persistent-grant DACL writes that were started and not seen to
     // finish (they have no holder, so nothing above covers them).
+    if let Err(e) = crate::create::retry_unheld(conn) {
+        eprintln!("srt-win: WARNING: {e:#}");
+    }
     crate::persist::replay_pending(conn);
     Ok(report)
 }
@@ -1997,7 +2008,7 @@ fn listed_alive(all: &std::collections::HashMap<u32, i64>, pid: u32, recorded: i
 /// [`is_process_alive`] over ONE reading of the process list, for a query
 /// that judges a holder per row. Fails, rather than guess, if the list
 /// cannot be read.
-fn alive_by_one_snapshot() -> Result<impl Fn(u32, i64) -> bool> {
+pub(crate) fn alive_by_one_snapshot() -> Result<impl Fn(u32, i64) -> bool> {
     let all = process_create_times().context(
         "cannot tell which sandbox sessions are running (the system's process list could \
          not be read); nothing was changed",

@@ -3483,6 +3483,41 @@ async function generateFilesystemArgs(
   return { args, mandatoryDenyArgs }
 }
 
+// Take a single directory listing per creation root. Feed existing
+// children into the normal deny pass so read masks are not uncovered by
+// a late bind. These are literal names, even when they contain brackets.
+function creationBinds(config: FsWriteRestrictionConfig | undefined) {
+  if (!config?.allowCreate?.length) return config
+  const name = (p: string) => normalizePathForSandbox(p, { literal: true })
+  const writes = new Set(config.allowOnly.map(name))
+  const roots = new Set(config.allowCreate.map(name))
+  const protectedChildren: string[] = []
+  for (const root of roots) {
+    if (!root || writes.has(root))
+      throw new Error('allowCreate and allowWrite cannot share a path: ' + root)
+    if (
+      root === '/' ||
+      isAtOrUnder(root, '/dev') ||
+      realPathOf(root) !== root
+    ) {
+      throw new Error('allowCreate needs a regular directory: ' + root)
+    }
+    for (const child of fs.readdirSync(root, { withFileTypes: true })) {
+      const p = join(root, child.name)
+      // A bind mount follows links. Mounting their targets would leave
+      // the link itself removable from the writable parent.
+      if (child.isSymbolicLink())
+        throw new Error('allowCreate cannot protect a symbolic link: ' + p)
+      protectedChildren.push(p)
+    }
+  }
+  return {
+    ...config,
+    allowOnly: [...config.allowOnly, ...roots],
+    denyWithinAllow: [...config.denyWithinAllow, ...protectedChildren],
+  }
+}
+
 /**
  * Wrap a command with sandbox restrictions on Linux
  *
@@ -3566,7 +3601,7 @@ export async function wrapCommandWithSandboxLinux(
   // below can read a list and miss them; a pattern in `allowOnly` that is no
   // name is dropped by the fold (see writeNamesOf).
   const readConfig = readNamesOf(params.readConfig)
-  const writeConfig = writeNamesOf(params.writeConfig)
+  const writeConfig = creationBinds(writeNamesOf(params.writeConfig))
 
   // Determine if we have restrictions to apply
   // Read: denyOnly pattern - empty array means no restrictions

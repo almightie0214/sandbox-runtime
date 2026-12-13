@@ -387,6 +387,7 @@ export interface WindowsSandboxUserStatus {
    */
   persistentGrants?: {
     state: 'present' | 'unknown'
+    createPending?: string[]
     roots: string[]
     reason?: string
   }
@@ -1141,6 +1142,7 @@ type RawUserStatus = {
   seclogon?: string
   /** Absent from an `srt-win` that keeps no grants between sessions. */
   persistent_grants?: {
+    create_pending?: string[]
     state: string
     roots?: string[]
     reason?: string
@@ -1266,6 +1268,9 @@ function mapUserStatus(raw: RawUserStatus): WindowsSandboxUserStatus {
           state:
             raw.persistent_grants.state === 'present' ? 'present' : 'unknown',
           roots: raw.persistent_grants.roots ?? [],
+          ...(raw.persistent_grants.create_pending?.length && {
+            createPending: raw.persistent_grants.create_pending,
+          }),
           ...(raw.persistent_grants.reason && {
             reason: raw.persistent_grants.reason,
           }),
@@ -2812,6 +2817,7 @@ export function windowsGrantsBeneathDenies(
 
 /** What `srt-win` is handed: see {@link rankWindowsFsAccess}. */
 export interface WindowsFsAccessSet {
+  grantCreate?: string[]
   grantRead: string[]
   grantWrite: string[]
   denyRead: string[]
@@ -2840,12 +2846,13 @@ export interface WindowsFsAccessSet {
  * each gets the deny at its own path, where `srt-win` puts DENY first.
  */
 export function rankWindowsFsAccess(lists: {
+  allowCreate?: readonly string[]
   allowRead: readonly string[]
   allowWrite: readonly string[]
   denyRead: readonly string[]
   denyWrite: readonly string[]
   credentialDeny: readonly string[]
-  held?: Pick<WindowsFsAccessSet, 'grantRead' | 'grantWrite'>
+  held?: Pick<WindowsFsAccessSet, 'grantRead' | 'grantWrite' | 'grantCreate'>
 }): WindowsFsAccessSet {
   const credentialDenyOver = coveringWindowsPath(lists.credentialDeny)
   const writeDenyOver = coveringWindowsPath(lists.denyWrite)
@@ -2870,11 +2877,18 @@ export function rankWindowsFsAccess(lists: {
   }
   for (const p of lists.allowRead) rank('allowRead', p)
   for (const p of lists.allowWrite) rank('allowWrite', p)
+  const grantCreate = (lists.allowCreate ?? []).filter(
+    p => credentialDenyOver(p) === undefined && writeDenyOver(p) === undefined,
+  )
   const heldRead = lists.held?.grantRead ?? []
-  const heldWrite = lists.held?.grantWrite ?? []
+  const heldWrite = [
+    ...(lists.held?.grantWrite ?? []),
+    ...(lists.held?.grantCreate ?? []),
+  ]
   return {
     grantRead: [...grantRead],
     grantWrite: [...grantWrite],
+    ...(grantCreate.length && { grantCreate }),
     denyRead: [
       ...new Set([
         ...lists.denyRead,
@@ -3240,6 +3254,7 @@ export function grantWindowsAcl(opts: WindowsAclGrantOptions): void {
  */
 export async function grantWindowsAclPersistent(
   opts: WindowsAclGrantOptions & {
+    create?: readonly string[]
     denyRead: readonly string[]
     denyWrite: readonly string[]
   },
@@ -3248,6 +3263,7 @@ export async function grantWindowsAclPersistent(
   const stdin = JSON.stringify({
     read: opts.read,
     write: opts.write,
+    ...(opts.create?.length && { create: opts.create }),
     denyRead: opts.denyRead,
     denyWrite: opts.denyWrite,
   })

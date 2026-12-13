@@ -954,41 +954,64 @@ export const NetworkConfigSchema = z.object({
 /**
  * Filesystem configuration schema for validation
  */
-export const FilesystemConfigSchema = z.object({
-  disabled: z
-    .boolean()
-    .optional()
-    .describe(
-      'Disable all filesystem policy enforcement. When true, no read or write rules are emitted: ' +
-        'denyRead/allowRead/allowWrite/denyWrite are ignored, and the built-in mandatory write ' +
-        'protections (.git/hooks, .git/config, shell rc files, .mcp.json, .vscode/.idea, ' +
-        '.claude/commands, .claude/agents) are NOT applied. Use only when the sandboxed process ' +
-        'is trusted with full host filesystem access. Network and credential-env restrictions ' +
-        'still apply. On Linux, /dev is still replaced by the bwrap minimal devtmpfs.',
-    ),
-  denyRead: z
-    .array(filesystemPathEntrySchema)
-    .describe('Paths denied for reading'),
-  allowRead: z
-    .array(filesystemPathEntrySchema)
-    .optional()
-    .describe(
-      'Paths to re-allow reading within denied regions (takes precedence over denyRead). ' +
-        'Use with denyRead to deny a broad region then allow back specific subdirectories.',
-    ),
-  allowWrite: z
-    .array(filesystemPathEntrySchema)
-    .describe('Paths allowed for writing'),
-  denyWrite: z
-    .array(filesystemPathEntrySchema)
-    .describe('Paths denied for writing (takes precedence over allowWrite)'),
-  allowGitConfig: z
-    .boolean()
-    .optional()
-    .describe(
-      'Allow writes to .git/config files (default: false). Enables git remote URL updates while keeping .git/hooks protected.',
-    ),
-})
+export const FilesystemConfigSchema = z
+  .object({
+    disabled: z
+      .boolean()
+      .optional()
+      .describe(
+        'Disable all filesystem policy enforcement. When true, no read or write rules are emitted: ' +
+          'denyRead/allowRead/allowWrite/denyWrite are ignored, and the built-in mandatory write ' +
+          'protections (.git/hooks, .git/config, shell rc files, .mcp.json, .vscode/.idea, ' +
+          '.claude/commands, .claude/agents) are NOT applied. Use only when the sandboxed process ' +
+          'is trusted with full host filesystem access. Network and credential-env restrictions ' +
+          'still apply. On Linux, /dev is still replaced by the bwrap minimal devtmpfs.',
+      ),
+    denyRead: z
+      .array(filesystemPathEntrySchema)
+      .describe('Paths denied for reading'),
+    allowRead: z
+      .array(filesystemPathEntrySchema)
+      .optional()
+      .describe(
+        'Paths to re-allow reading within denied regions (takes precedence over denyRead). ' +
+          'Use with denyRead to deny a broad region then allow back specific subdirectories.',
+      ),
+    allowCreate: z
+      .array(filesystemPathSchema)
+      .optional()
+      .describe(
+        'Existing directories where the sandbox may create new files and directories without granting writes to existing children. Windows srt-win and Linux only.',
+      ),
+    allowWrite: z
+      .array(filesystemPathEntrySchema)
+      .describe('Paths allowed for writing'),
+    denyWrite: z
+      .array(filesystemPathEntrySchema)
+      .describe('Paths denied for writing (takes precedence over allowWrite)'),
+    allowGitConfig: z
+      .boolean()
+      .optional()
+      .describe(
+        'Allow writes to .git/config files (default: false). Enables git remote URL updates while keeping .git/hooks protected.',
+      ),
+  })
+  .superRefine((fs, ctx) => {
+    const writes = new Set(
+      fs.allowWrite.map(p => (typeof p === 'string' ? p : p.path)),
+    )
+    for (const [i, p] of (fs.allowCreate ?? []).entries()) {
+      if (writes.has(p) || fs.disabled) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['allowCreate', i],
+          message: fs.disabled
+            ? 'allowCreate requires filesystem enforcement'
+            : 'allowCreate and allowWrite cannot share a path',
+        })
+      }
+    }
+  })
 
 /**
  * Configuration schema for ignoring specific sandbox violations

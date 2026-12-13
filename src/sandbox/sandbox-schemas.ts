@@ -64,6 +64,7 @@ export interface FsReadRestrictionConfig {
  * and `literalAllowOnly` together.
  */
 export interface FsWriteRestrictionConfig {
+  allowCreate?: string[]
   allowOnly: string[]
   literalAllowOnly?: string[]
   denyWithinAllow: string[]

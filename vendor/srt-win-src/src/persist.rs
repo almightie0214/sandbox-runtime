@@ -119,6 +119,7 @@ pub(crate) fn marker_clear_ever_if_unused(conn: &Connection) -> Result<()> {
 /// One root in the marker: where it was granted and which object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkerRoot {
+    pub create: bool,
     pub file_id: FileId,
     pub path: String,
 }
@@ -132,11 +133,18 @@ impl MarkerRoot {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        format!("{hex}|{}", self.path)
+        format!(
+            "{}{hex}|{}",
+            if self.create { "create:" } else { "" },
+            self.path
+        )
     }
 
     pub fn decode(s: &str) -> Result<Self> {
+        let create = s.starts_with("create:");
         let (hex, path) = s
+            .strip_prefix("create:")
+            .unwrap_or(s)
             .split_once('|')
             .filter(|(h, p)| h.len() == 48 && h.is_ascii() && !p.is_empty())
             .ok_or_else(|| anyhow!("malformed persistent-grant marker entry '{s}'"))?;
@@ -145,6 +153,7 @@ impl MarkerRoot {
             .collect::<Result<Vec<u8>, _>>()
             .with_context(|| format!("malformed persistent-grant marker entry '{s}'"))?;
         Ok(Self {
+            create,
             file_id: FileId::from_bytes(&bytes)?,
             path: path.to_owned(),
         })
@@ -250,10 +259,11 @@ fn write_marker_roots(roots: &[MarkerRoot]) -> Result<()> {
 
 /// List `path` (object `file_id`) in the marker, replacing an entry
 /// for the same path. `EverEnabled` is set first.
-fn marker_add(path: &str, file_id: FileId) -> Result<()> {
+pub(crate) fn marker_add(path: &str, file_id: FileId, create: bool) -> Result<()> {
     let mut m = read_marker()?;
     marker_set_ever()?;
     let entry = MarkerRoot {
+        create,
         file_id,
         path: path.to_owned(),
     };
@@ -286,7 +296,7 @@ pub(crate) fn marker_add_pending(new: &[PendingStrip]) -> Result<()> {
     write_pending(&pending)
 }
 
-fn marker_remove(path: &str) -> Result<()> {
+pub(crate) fn marker_remove(path: &str) -> Result<()> {
     let mut m = read_marker()?;
     if m.roots.iter().any(|r| r.path == path) {
         m.roots.retain(|r| r.path != path);
@@ -371,16 +381,20 @@ fn block_reason_from(
 /// roots, `unknown` otherwise.
 pub fn status_json() -> serde_json::Value {
     let m = read_marker().unwrap_or_default();
+    let create_pending = crate::create::pending(&m);
     let roots: Vec<String> = m.roots.into_iter().map(|r| r.path).collect();
     // Grants waiting for an absent volume: listed, and no reason to
     // refuse the ordinary token until the volume is back.
     let pending: Vec<String> = m.pending.into_iter().map(|p| p.path).collect();
     match write_grant_block_reason() {
-        None => serde_json::json!({ "state": "none", "roots": roots, "pending": pending }),
+        None => {
+            serde_json::json!({ "state": "none", "roots": roots, "pending": pending, "create_pending": create_pending })
+        }
         Some(reason) => serde_json::json!({
             "state": if roots.is_empty() { "unknown" } else { "present" },
             "roots": roots,
             "pending": pending,
+            "create_pending": create_pending,
             "reason": reason,
         }),
     }
@@ -900,7 +914,8 @@ fn record_root(conn: &Connection, ids: &Ids, canon: &str) -> Result<()> {
     if let Some(g) = &ids.group_sid {
         marker_set_group_sid(g)?;
     }
-    marker_add(canon, cur).with_context(|| format!("list '{canon}' in the persistent-grant marker"))
+    marker_add(canon, cur, false)
+        .with_context(|| format!("list '{canon}' in the persistent-grant marker"))
 }
 
 /// A kept deny on a multi-link file is refused, as a per-session one
@@ -1004,7 +1019,7 @@ impl std::fmt::Display for WriteDacDenied {
 
 impl std::error::Error for WriteDacDenied {}
 
-fn check_write_dac(path: &str) -> Result<()> {
+pub(crate) fn check_write_dac(path: &str) -> Result<()> {
     match acl::open_to_write_dacl(path) {
         Ok(_) => Ok(()),
         Err(e) if crate::profile::is_access_denied(&e) => Err(WriteDacDenied {
@@ -1193,7 +1208,7 @@ pub fn capability_sids_for(roots: &[String]) -> Result<Vec<String>> {
         let (canon, _) =
             path_id::canonicalize_path(raw).map_err(|e| anyhow!("write root '{raw}': {e}"))?;
         let cur = path_id::capture_file_id(&canon)?;
-        match root_row(&conn, &canon)? {
+        match crate::create::capability(&conn, &canon)?.or(root_row(&conn, &canon)?) {
             Some((id, sid)) if id == cur && is_capability_sid(&sid) => {
                 if !out.contains(&sid) {
                     out.push(sid);
@@ -1331,6 +1346,14 @@ fn unlocatable(canon: &str, force: bool) -> Result<()> {
 /// DACL write succeeded; an object whose volume is away becomes pending,
 /// and one that cannot be located fails the call unless `force`.
 pub(crate) fn forget_one(conn: &Connection, ids: &Ids, canon: &str, force: bool) -> Result<Forgot> {
+    if crate::create::recorded(conn, canon)?
+        || read_marker()?
+            .roots
+            .iter()
+            .any(|r| r.create && r.path == canon)
+    {
+        return crate::create::forget(conn, canon);
+    }
     forget_one_with(conn, ids, canon, force, path_id::locate_by_file_id)
 }
 
@@ -1639,6 +1662,7 @@ pub fn forget(
     if all {
         targets.extend(read_marker()?.roots.into_iter().map(|r| r.path));
         targets.extend(all_root_paths(conn)?);
+        targets.extend(crate::create::paths(conn)?);
     }
     let mut seen = std::collections::HashSet::new();
     targets.retain(|t| seen.insert(t.clone()));
@@ -1891,6 +1915,153 @@ mod tests {
                     "{table}"
                 );
             }
+        }
+    }
+
+    fn creation_scratch() -> Scratch {
+        let mut t = Scratch::new();
+        t.ids.sandbox_user_sid = Some("S-1-5-21-1-2-3-1003".to_owned());
+        t
+    }
+
+    #[test]
+    fn create_root_last_holder_and_propagation() {
+        let t = creation_scratch();
+        let p = &t.root;
+        let old = format!(r"{p}\before");
+        std::fs::create_dir(&old).unwrap();
+        crate::create::grant_one(&t.conn, &t.ids, p).unwrap();
+        let (_, cap) = crate::create::capability(&t.conn, p).unwrap().unwrap();
+        let group = t.ids.group_sid.as_deref().unwrap();
+        let real = &t.ids.real_user_sid;
+        let entries = acl::create_aces(group, &cap, real);
+        let extra: String = entries.iter().map(AceView::sddl).collect();
+        // SetNamedSecurityInfoW propagates, unlike the initial grant.
+        acl::set_path_dacl_from_sddl(p, &format!("D:PAI(A;;FA;;;{real}){extra}"), "propagate")
+            .unwrap();
+        let inherited = acl::read_aces(&old).unwrap();
+        assert!(
+            inherited
+                .iter()
+                .any(|a| a.sid == *real && a.mask & 0x1301bf == 0x1301bf && a.inherited),
+            "{inherited:?}"
+        );
+        assert!(!inherited.iter().any(|a| a.sid == cap
+            || a.sid == group
+            || Some(&a.sid) == t.ids.sandbox_user_sid.as_ref()));
+        // Two brokers, each with a kept_root hold. Deleting a broker
+        // cascades to its holds, as when recovering a dead session.
+        for pid in [1, 2] {
+            t.conn
+                .execute("INSERT INTO brokers VALUES (?,1,1)", [pid])
+                .unwrap();
+            t.conn.execute("INSERT INTO ace_holders(canonical_path,kind,pid,want_mask) VALUES (?,'kept_root',?,'')",params![p,pid]).unwrap();
+        }
+        t.conn
+            .execute("DELETE FROM brokers WHERE pid=1", [])
+            .unwrap();
+        crate::create::retry_unheld(&t.conn).unwrap();
+        assert!(crate::create::forget(&t.conn, p).is_err());
+        assert!(acl::read_aces(p).unwrap().iter().any(|a| a.sid == cap));
+        t.conn
+            .execute("DELETE FROM brokers WHERE pid=2", [])
+            .unwrap();
+        crate::create::retry_unheld(&t.conn).unwrap();
+        assert!(
+            !acl::read_aces(p)
+                .unwrap()
+                .iter()
+                .any(|a| entries.contains(a))
+        );
+        t.assert_empty();
+    }
+
+    #[test]
+    fn create_root_preserves_existing_children_and_retries_by_identity() {
+        let t = creation_scratch();
+        let root = &t.root;
+        let old = format!(r"{root}\old");
+        let moved = format!(r"{root}\moved");
+        std::fs::create_dir(&old).unwrap();
+        let before = acl::read_aces(root).unwrap();
+        let old_acl = acl::read_aces(&old).unwrap();
+        let counts = acl::write_counts();
+        crate::create::grant_one(&t.conn, &t.ids, root).unwrap();
+        assert_eq!(old_acl, acl::read_aces(&old).unwrap());
+        let new = format!(r"{root}\new");
+        std::fs::create_dir(&new).unwrap();
+        let leaf = format!(r"{new}\leaf");
+        std::fs::write(&leaf, b"hello").unwrap();
+        let sb = t.ids.sandbox_user_sid.as_deref().unwrap();
+        for path in [&new, &leaf] {
+            let a = acl::read_aces(path).unwrap();
+            assert!(
+                a.iter()
+                    .any(|e| e.sid == t.ids.real_user_sid && e.inherited && e.mask == 0x1301bf),
+                "{a:?}"
+            );
+            assert!(
+                a.iter()
+                    .any(|e| e.sid == acl::SID_OWNER_RIGHTS && e.inherited),
+                "{a:?}"
+            );
+        }
+        // Another holder reuses the first snapshot. Renaming an old
+        // object cannot make it new, nor can reusing its name hide a new one.
+        crate::create::grant_one(&t.conn, &t.ids, root).unwrap();
+        std::fs::rename(&old, &moved).unwrap();
+        let access = format!("D:P(A;;FA;;;{})(A;;FR;;;{sb})", t.ids.real_user_sid);
+        acl::set_path_dacl_from_sddl(&moved, &access, "existing").unwrap();
+        std::fs::write(&old, b"new").unwrap();
+        acl::set_path_dacl_from_sddl(&old, &access, "new").unwrap();
+        acl::set_path_dacl_from_sddl(&leaf, &access, "leaf").unwrap();
+        let renamed = format!(r"{root}-away");
+        std::fs::rename(root, &renamed).unwrap();
+        let failed = crate::create::retry_unheld(&t.conn);
+        std::fs::rename(&renamed, root).unwrap();
+        assert!(failed.is_err());
+        assert!(read_marker().unwrap().roots[0].create);
+        crate::create::retry_unheld(&t.conn).unwrap();
+        for p in [&old, &leaf] {
+            assert!(acl::read_aces(p).unwrap().iter().all(|a| a.sid != sb));
+        }
+        assert!(acl::read_aces(&moved).unwrap().iter().any(|a| a.sid == sb));
+        assert_eq!(before, acl::read_aces(root).unwrap());
+        assert_eq!(counts.0, acl::write_counts().0);
+        assert_eq!(
+            t.conn
+                .query_row("SELECT count(*) FROM create_children", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        t.assert_empty();
+    }
+
+    #[test]
+    #[ignore = "creates 200,000 files; run explicitly for the creation-grant timing check"]
+    fn create_root_large_tree() {
+        let t = creation_scratch();
+        let dirs: Vec<_> = (0..60).map(|i| format!(r"{}\old{i}", t.root)).collect();
+        for d in &dirs {
+            std::fs::create_dir(d).unwrap();
+        }
+        for n in [0, 200_000] {
+            for i in 0..n {
+                std::fs::File::create(format!(r"{}\{i}", dirs[i % 60])).unwrap();
+            }
+            let before = acl::write_counts();
+            let start = std::time::Instant::now();
+            crate::create::grant_one(&t.conn, &t.ids, &t.root).unwrap();
+            let grant = start.elapsed();
+            let start = std::time::Instant::now();
+            crate::create::forget(&t.conn, &t.root).unwrap();
+            eprintln!(
+                "{n} nested files: grant {grant:?}, forget {:?}",
+                start.elapsed()
+            );
+            assert_eq!(before.0, acl::write_counts().0);
+            t.assert_empty();
         }
     }
 
@@ -2348,6 +2519,7 @@ mod tests {
     #[test]
     fn marker_entry_round_trips() {
         let r = MarkerRoot {
+            create: false,
             file_id: FileId {
                 volume_serial: 0x0123_4567_89ab_cdef,
                 id128: *b"0123456789abcdef",
@@ -2385,6 +2557,7 @@ mod tests {
             roots: roots
                 .iter()
                 .map(|p| MarkerRoot {
+                    create: false,
                     file_id: FileId::from_bytes(&[0u8; 24]).unwrap(),
                     path: (*p).to_owned(),
                 })

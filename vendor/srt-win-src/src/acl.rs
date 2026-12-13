@@ -656,6 +656,18 @@ fn write_dacl_on_object(
     let inherited = filter_aces(old, |hdr, _| hdr.AceFlags & INHERITED_ACE != 0)?;
     let own = filter_aces(explicit.as_ptr(), |_, _| true)?;
     let full = rebuild_acl_seq(own.2, &[AclPart::Kept(&own), AclPart::Kept(&inherited)])?;
+    set_local_acl(h, &full, protected, auto_inherited, None)
+}
+
+// Never fall back to a propagating write here. The caller may be editing
+// just a directory, or removing *inherited* entries from a new object.
+fn set_local_acl(
+    h: HANDLE,
+    full: &BuiltAcl,
+    protected: bool,
+    auto_inherited: bool,
+    owner: Option<PSID>,
+) -> Result<()> {
     let mut sd = SECURITY_DESCRIPTOR::default();
     let psd = PSECURITY_DESCRIPTOR(&mut sd as *mut _ as *mut c_void);
     let mut set = windows::Win32::Security::SECURITY_DESCRIPTOR_CONTROL(0);
@@ -676,8 +688,12 @@ fn write_dacl_on_object(
             set,
         )
         .context("SetSecurityDescriptorControl")?;
-        SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, psd)
-            .context("SetKernelObjectSecurity")?;
+        let mut info = DACL_SECURITY_INFORMATION;
+        if let Some(sid) = owner {
+            windows::Win32::Security::SetSecurityDescriptorOwner(psd, Some(sid), false)?;
+            info |= OWNER_SECURITY_INFORMATION;
+        }
+        SetKernelObjectSecurity(h, info, psd).context("SetKernelObjectSecurity")?;
     }
     Ok(())
 }
@@ -1593,6 +1609,129 @@ pub fn owner_write_paths(aces: &[AceView]) -> Vec<String> {
         })
         .map(AceView::sddl)
         .collect()
+}
+
+/// Only the two non-inheriting entries authorize creation at the root.
+/// CREATOR OWNER is substituted by Windows on each descendant.
+pub fn create_aces(group: &str, cap: &str, real: &str) -> Vec<AceView> {
+    use windows::Win32::Security::INHERIT_ONLY_ACE;
+    use windows::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, WRITE_OWNER};
+    let add = Mask::DIR_LIST.bits() | FILE_ADD_FILE.0 | FILE_ADD_SUBDIRECTORY.0;
+    let children = OICI | INHERIT_ONLY_ACE;
+    vec![
+        AceView::explicit(false, group, add, NO_INHERIT),
+        AceView::explicit(false, cap, add, NO_INHERIT),
+        AceView::explicit(
+            false,
+            SID_CREATOR_OWNER,
+            Mask::MODIFY_NO_FDC.bits(),
+            children,
+        ),
+        AceView::explicit(false, SID_OWNER_RIGHTS, Mask::READ_CONTROL.bits(), children),
+        AceView::explicit(
+            false,
+            real,
+            Mask::OWNER_IMPLICIT.bits() | WRITE_OWNER.0,
+            children,
+        ),
+    ]
+}
+
+/// Edit only the exact entries introduced by this grant. A matching
+/// CREATOR OWNER entry may already have belonged to the directory.
+pub(crate) fn edit_create_root(
+    h: HANDLE,
+    path: &str,
+    entries: &[AceView],
+    grant: bool,
+) -> Result<()> {
+    let (sd, old) = read_handle_dacl(h, path)?;
+    if old.is_null() {
+        bail!("'{path}' has a null DACL");
+    }
+    let kept = filter_aces(old, |hdr, body| {
+        hdr.AceFlags & INHERITED_ACE == 0
+            && (grant || !ace_view(hdr, body).is_some_and(|a| entries.contains(&a)))
+    })?;
+    let mut sids = Vec::new();
+    if grant {
+        for a in entries {
+            sids.push(LocalPsid::from_string(&a.sid)?);
+        }
+    }
+    let adds: Vec<_> = sids
+        .iter()
+        .zip(entries)
+        .map(|(s, a)| NewAce::Allow(s.as_psid(), a.mask, ACE_FLAGS(u32::from(a.flags))))
+        .collect();
+    let new = rebuild_acl(kept.2, &[], &kept, &adds)?;
+    if explicit_raw(old)? != explicit_raw(new.as_ptr())? {
+        write_dacl_on_object(
+            h,
+            old,
+            &new,
+            sd_dacl_protected(&sd)?,
+            sd_dacl_auto_inherited(&sd)?,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn handle_owner(h: HANDLE) -> Result<String> {
+    let mut sid = PSID::default();
+    let mut psd = PSECURITY_DESCRIPTOR::default();
+    let r = unsafe {
+        GetSecurityInfo(
+            h,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut sid),
+            None,
+            None,
+            None,
+            Some(&mut psd),
+        )
+    };
+    win32_ok(r, "GetSecurityInfo(owner)")?;
+    let _sd = OwnedSd::from_raw(psd);
+    crate::sid::psid_to_string(sid)
+}
+
+/// Replace the owner and remove the sandbox account's entries in a
+/// single object-only write. Never take ownership of a third party's file.
+pub(crate) fn clean_created(h: HANDLE, path: &str, sandbox: &str, real: &str) -> Result<()> {
+    let (sd, old) = read_handle_dacl(h, path)?;
+    if old.is_null() {
+        bail!("'{path}' has a null DACL");
+    }
+    let sb = LocalPsid::from_string(sandbox)?;
+    let owner = (handle_owner(h)? == sandbox)
+        .then(|| LocalPsid::from_string(real))
+        .transpose()?;
+    let mut removed = false;
+    let kept = filter_aces(old, |_, body| {
+        let drop = ace_sid_is(body, sb.as_bytes());
+        removed |= drop;
+        !drop
+    })?;
+    if removed || owner.is_some() {
+        let new = rebuild_acl(kept.2, &[], &kept, &[])?;
+        set_local_acl(
+            h,
+            &new,
+            sd_dacl_protected(&sd)?,
+            sd_dacl_auto_inherited(&sd)?,
+            owner.as_ref().map(LocalPsid::as_psid),
+        )?;
+        if handle_owner(h)? == sandbox
+            || read_aces_at(DaclTarget::Handle(h, path))?
+                .iter()
+                .any(|a| a.sid == sandbox)
+        {
+            bail!("sandbox ownership or access remains on '{path}'");
+        }
+    }
+    Ok(())
 }
 
 /// Converge the explicit persistent ACEs of `canonical_path` to exactly

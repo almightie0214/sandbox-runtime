@@ -449,6 +449,39 @@ fn list_dir_raw(h: HANDLE) -> Result<Vec<RawEntry>> {
     Ok(out)
 }
 
+/// Directory identities returned by Windows, without opening any
+/// pre-existing child or traversing reparse points.
+pub(crate) fn create_listing(h: HANDLE) -> Result<Vec<(String, i64, bool)>> {
+    list_dir_raw(h)?
+        .into_iter()
+        .map(|e| {
+            if !e.valid_name || e.file_id == 0 {
+                bail!("directory entry has no usable name or file ID");
+            }
+            Ok((e.long, e.file_id, e.attrs & ATTR_DIRECTORY != 0))
+        })
+        .collect()
+}
+
+pub(crate) fn open_create_object(
+    path: &str,
+    access: u32,
+    list: bool,
+) -> Result<(OwnedHandle, FileId)> {
+    let o = open_no_follow(
+        path,
+        access | FILE_READ_ATTRIBUTES | if list { FILE_LIST_DIRECTORY } else { 0 },
+    )?;
+    verify_location(&o, path)?;
+    if list && !o.is_dir {
+        bail!("'{path}' is not a directory");
+    }
+    if let Some(reason) = skip_reason(o.attrs, o.is_dir) {
+        bail!("cannot process '{path}': {reason}");
+    }
+    Ok((o.h, o.id))
+}
+
 /// The profile on disk, for [`plan::plan`]. A directory is listed
 /// only after it was opened without following a link, found to be a
 /// plain directory, and found to be where its path says.
@@ -1268,6 +1301,7 @@ pub const CAPABILITIES: &[&str] = &[
     "read-deny-except",
     "exec-holder",
     "profile-retry-stale",
+    "allow-create",
 ];
 
 /// The recorded paths that carry an allow of their own, for working

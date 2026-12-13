@@ -1232,6 +1232,32 @@ async function initializeOnce(
   }
 }
 
+function checkCreateConfig(c: SandboxRuntimeConfig): void {
+  const roots = c.filesystem.allowCreate
+  if (!roots?.length) return
+  if (c.filesystem.disabled)
+    throw new Error('allowCreate requires filesystem enforcement')
+  if (getPlatform() === 'macos')
+    throw new Error('filesystem.allowCreate is not supported on macOS')
+  if (getPlatform() === 'windows' && c.windows?.backend === 'mxc') {
+    throw new WindowsSandboxError(
+      'backend_unsupported',
+      'filesystem.allowCreate requires srt-win',
+    )
+  }
+  const key = (p: string) => {
+    const n = normalizePathForSandbox(p, { literal: true })
+    return getPlatform() === 'windows' ? n.toLowerCase() : n
+  }
+  const writes = new Set(
+    c.filesystem.allowWrite.map(p => key(typeof p === 'string' ? p : p.path)),
+  )
+  for (const root of roots) {
+    if (!root || writes.has(key(root)))
+      throw new Error('allowCreate and allowWrite cannot share a path: ' + root)
+  }
+}
+
 async function initializeSteps(
   runtimeConfig: SandboxRuntimeConfig,
   sandboxAskCallback: SandboxAskCallback | undefined,
@@ -1252,6 +1278,7 @@ async function initializeSteps(
     }
   }
 
+  checkCreateConfig(runtimeConfig)
   // Store config for use by other functions
   config = runtimeConfig
   configInstalls++
@@ -1469,6 +1496,13 @@ async function initializeSteps(
           `provision it.`,
       )
     }
+    if (
+      runtimeConfig.filesystem.allowCreate?.length &&
+      !u.capabilities.includes('allow-create')
+    ) {
+      config = undefined
+      throw windowsSrtWinOutdatedError('allow-create', 'filesystem.allowCreate')
+    }
     // srt-win refuses to launch on an install of another setup
     // version; checked before anything is granted.
     const staleSetup = windowsSetupVersionMismatch(
@@ -1644,9 +1678,13 @@ async function initializeSteps(
           override,
         }),
         ...windowsProfileExclusionConflicts(ownRead, profileExclusions),
-        ...windowsProfileExclusionConflicts(acc.grantWrite, profileExclusions, {
-          write: true,
-        }),
+        ...windowsProfileExclusionConflicts(
+          [...acc.grantWrite, ...(acc.grantCreate ?? [])],
+          profileExclusions,
+          {
+            write: true,
+          },
+        ),
       ]
       if (refused.length > 0) {
         const describe = (c: (typeof refused)[number]): string => {
@@ -1708,6 +1746,7 @@ async function initializeSteps(
         sandboxUserSid: sb,
         read: grantRead,
         write: acc.grantWrite,
+        create: acc.grantCreate,
         denyRead: acc.denyRead,
         denyWrite: acc.denyWrite,
         allowProfileExclusions: override,
@@ -1736,7 +1775,7 @@ async function initializeSteps(
       ) {
         await verifyWindowsWfpEgress({
           proxyPortRange: runtimeConfig.windows?.proxyPortRange,
-          writeRoots: acc.grantWrite,
+          writeRoots: [...acc.grantWrite, ...(acc.grantCreate ?? [])],
           allowLoopback,
           sublayerGuid:
             runtimeConfig.windows?.sublayerGuid ??
@@ -2350,6 +2389,9 @@ function getFsWriteConfig(): FsWriteRestrictionConfig {
 
   return {
     allowOnly,
+    ...(config.filesystem.allowCreate?.length && {
+      allowCreate: config.filesystem.allowCreate,
+    }),
     denyWithinAllow: denyPaths,
     ...literalWriteLists(
       config.filesystem.allowWrite,
@@ -2403,6 +2445,9 @@ function computeWindowsFsAccessSet(
   return rankWindowsFsAccess({
     allowRead: expand(fs?.allowRead ?? [], { mode: 'grant' }),
     allowWrite: expand(fs?.allowWrite ?? [], { mode: 'grant' }),
+    allowCreate: fs.allowCreate?.map(p =>
+      normalizePathForSandbox(p, { literal: true }),
+    ),
     denyRead: expand(fs?.denyRead ?? [], { mode: 'deny' }),
     denyWrite: expand(fs?.denyWrite ?? [], { mode: 'deny' }),
     credentialDeny: [
@@ -2445,6 +2490,7 @@ function rawWindowsFsInputs(c: SandboxRuntimeConfig) {
     denyWrite: [...c.filesystem.denyWrite],
     allowRead: [...(c.filesystem.allowRead ?? [])],
     allowWrite: [...c.filesystem.allowWrite],
+    allowCreate: [...(c.filesystem.allowCreate ?? [])],
     credFiles: getCredentialDenyReadPaths(c.credentials),
   }
 }
@@ -2459,6 +2505,7 @@ function sameRawWindowsFsInputs(
     samePathEntries(a.denyWrite, b.denyWrite) &&
     samePathEntries(a.allowRead, b.allowRead) &&
     samePathEntries(a.allowWrite, b.allowWrite) &&
+    samePathEntries(a.allowCreate, b.allowCreate) &&
     samePathEntries(a.credFiles, b.credFiles)
   )
 }
@@ -2798,11 +2845,17 @@ async function wrapWithSandboxOnce(
   // its `disabled` (defaulting to false) wins outright. A global
   // disabled=true must not silently discard a per-call tightening that
   // omits the new key.
+  const create =
+    customConfig?.filesystem?.allowCreate ?? config?.filesystem.allowCreate
+  if (create?.length && getPlatform() === 'macos')
+    throw new Error('filesystem.allowCreate is not supported on macOS')
   const fsDisabled =
     customConfig?.filesystem !== undefined
       ? (customConfig.filesystem.disabled ?? false)
       : (config?.filesystem.disabled ?? false)
 
+  if (create?.length && fsDisabled)
+    throw new Error('allowCreate requires filesystem enforcement')
   // Credential env handling is independent of filesystem policy: unsetEnvVars /
   // setEnvVars must be applied even when fsDisabled (the credential file
   // deny-reads are dropped, but env scrubbing still happens).
@@ -2824,6 +2877,7 @@ async function wrapWithSandboxOnce(
         [],
     )
     writeConfig = {
+      ...(create?.length && { allowCreate: create }),
       allowOnly: [
         ...defaultWritePathsUnder({
           denyRead:
@@ -3158,6 +3212,10 @@ async function wrapWithSandboxArgv(
     let rawWrite: readonly FilesystemPathEntry[] = []
     let rawCredential: readonly string[] = []
     if (!fsCfg?.disabled) {
+      if (fsCfg?.allowCreate?.length)
+        throw new Error(
+          'Per-exec filesystem.allowCreate is not supported on Windows',
+        )
       if (fsCfg?.allowRead?.length || fsCfg?.allowWrite?.length) {
         throw new Error(
           `Per-exec filesystem.allowRead/allowWrite is not supported ` +
@@ -3251,6 +3309,7 @@ async function wrapWithSandboxArgv(
         [
           ...(windowsFsStampedSet?.grantRead ?? []),
           ...(windowsFsStampedSet?.grantWrite ?? []),
+          ...(windowsFsStampedSet?.grantCreate ?? []),
         ],
         perExecDenyRead,
       ),
@@ -3268,7 +3327,10 @@ async function wrapWithSandboxArgv(
       heldBy: windowsFsSbUserSid !== undefined ? process.pid : undefined,
       // The roots initialize() granted persistently; their capability
       // SIDs are what let this command write them.
-      writeRoots: windowsFsStampedSet?.grantWrite,
+      writeRoots: windowsFsStampedSet && [
+        ...windowsFsStampedSet.grantWrite,
+        ...(windowsFsStampedSet.grantCreate ?? []),
+      ],
       binShell: parseWindowsBinShell(binShell),
       srtWin: customConfig?.windows?.srtWin
         ? resolveSrtWin(customConfig.windows.srtWin)
@@ -3311,6 +3373,7 @@ function assertMxcSessionConfig(c: Partial<SandboxRuntimeConfig>): void {
   // MXC is allow-list in both directions: "no filesystem restrictions"
   // has no faithful mapping, and the nearest request would restrict.
   if (c.filesystem?.disabled) refuse('filesystem.disabled')
+  if (c.filesystem?.allowCreate?.length) refuse('filesystem.allowCreate')
   // A host proxy without a peer identity needs host loopback open, and
   // MXC promises nothing about other loopback ports either way, so
   // opening loopback on request is not something srt can guarantee.
@@ -3505,6 +3568,7 @@ function getConfig(): SandboxRuntimeConfig | undefined {
  * @param newConfig - The new configuration to use
  */
 function updateConfig(newConfig: SandboxRuntimeConfig): void {
+  checkCreateConfig(newConfig)
   if (
     getPlatform() === 'windows' &&
     config &&

@@ -371,9 +371,16 @@ export function literalWriteLists(
  * path the caller marked literal is in `literalAllowOnly` and nowhere else.
  */
 export function writeRootsOf(
-  config: Pick<FsWriteRestrictionConfig, 'allowOnly' | 'literalAllowOnly'>,
+  config: Pick<
+    FsWriteRestrictionConfig,
+    'allowOnly' | 'literalAllowOnly' | 'allowCreate'
+  >,
 ): string[] {
-  return [...(config.allowOnly || []), ...(config.literalAllowOnly ?? [])]
+  return [
+    ...(config.allowOnly || []),
+    ...(config.literalAllowOnly ?? []),
+    ...(config.allowCreate ?? []),
+  ]
 }
 
 /**

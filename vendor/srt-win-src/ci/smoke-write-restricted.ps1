@@ -483,6 +483,67 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
     Write-Host "E-obs: option OFF (not asserted): $($r.out.Trim())"
   }
 
+  # Creation only: repeat after an unrelated grant propagates the ACL.
+  $cr = New-AclDir 'create' @()
+  $existing = Join-Path $cr 'existing'
+  New-Item -ItemType Directory -Path "$existing\.git\hooks" -Force | Out-Null
+  'KEEP' | Set-Content -LiteralPath "$cr\old.txt"
+  $oldAcl = Dacl $existing
+  $request = @{ create=@($cr) } | ConvertTo-Json -Compress
+  Stdin @('acl','grant','--persistent','--holder-pid',$PID,'--sandbox-user-sid',$sbSid) $request
+  if ((Dacl $existing) -ne $oldAcl) { Fail 'create: granting changed an old child' }
+  $nodeCreate = (Get-Command node.exe -ErrorAction Stop).Source
+  $checks = @'
+const fs = require('fs'), path = require('path')
+const at = p => path.join(process.argv[1],p)
+const tag = process.argv[2]
+fs.writeFileSync(at(tag+'.txt'),'new')
+fs.mkdirSync(at(tag))
+fs.mkdirSync(at(tag+'/inner'))
+fs.writeFileSync(at(tag+'/inner/file'),'ok')
+fs.appendFileSync(at(tag+'/inner/file'),'!')
+for (const op of [
+  () => fs.writeFileSync(at('existing/child'),'bad'),
+  () => fs.writeFileSync(at('existing/.git/hooks/x'),'bad'),
+  () => fs.writeFileSync(at('old.txt'),'bad'),
+  () => fs.unlinkSync(at('old.txt')),
+  () => fs.renameSync(at('old.txt'),at('moved')),
+  () => fs.renameSync(at('existing'),at('changed')),
+]) {
+  try { op() } catch (e) {
+    if (['EPERM','EACCES'].includes(e.code)) continue
+    throw e
+  }
+  throw new Error('unexpected write: '+op)
+}
+'@
+  foreach ($stage in 'first','again') {
+    if ($stage -eq 'again') {
+      & icacls $cr /grant '*S-1-5-32-545:(OI)(CI)(RX)' | Out-Null
+      if ($LASTEXITCODE -ne 0 -or (Dacl $existing) -eq $oldAcl) { throw 'create: failed to propagate' }
+    }
+    $r = SbRoots @($cr) @($nodeCreate,'-e',$checks,$cr,$stage)
+    if ($r.exit -ne 0) { throw "create $stage failed: $($r.raw)" }
+    $created = "$cr\$stage\inner\file"
+    if ((Get-Acl $created).GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sbSid) {
+      Fail "create: expected sandbox owner of $created"
+    }
+    $r = SbRoots @($cr) @((Join-Path $env:SystemRoot 'System32\icacls.exe'),$created,'/grant','*S-1-1-0:(F)')
+    if ($r.exit -eq 0) { Fail 'create: sandbox owner rewrote access list' }
+  }
+  Run @('acl','revoke','--holder-pid',$PID,'--sandbox-user-sid',$sbSid)
+  $real = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  foreach ($stage in 'first','again') {
+    foreach ($p in @("$cr\$stage.txt","$cr\$stage","$cr\$stage\inner","$cr\$stage\inner\file")) {
+      if ((Sddl $p) -match [regex]::Escape(";;;$sbSid)") -or
+          (Get-Acl $p).GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $real) {
+        Fail "create: ownership or sandbox ACE left on $p"
+      }
+    }
+  }
+  if ((Has-Persistent $cr) -or (Persist-Status).state -ne 'none') { Fail 'create: grant still recorded' }
+  if ((Get-Content "$cr\old.txt") -ne 'KEEP') { Fail 'create: existing file changed' }
+
   # ══ Write grants kept between sessions ═══════════════════════════
   $pa = New-AclDir 'pa' @()
   $pb = New-AclDir 'pb' @()

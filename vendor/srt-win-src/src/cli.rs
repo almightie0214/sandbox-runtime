@@ -642,6 +642,7 @@ enum AclCmd {
         /// the `read` paths, are per-session as without this flag.
         /// Pass each root to `exec` as `--write-root`.
         ///
+        /// The optional create list grants creation at directory roots only, until the last holder releases them.
         /// Exits **27** if a write root denies WRITE_DAC, before recording any root.
         /// Exits **15** unless the install's setup marker is this
         /// build's: no grant is kept on a machine where a build of
@@ -773,6 +774,8 @@ struct AclGrantInput {
     read: Vec<String>,
     #[serde(default)]
     write: Vec<String>,
+    #[serde(default)]
+    create: Vec<String>,
     /// `--persistent` only — see `acl grant`.
     #[serde(default)]
     deny_read: Vec<String>,
@@ -2109,6 +2112,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             }
             let input: AclGrantInput =
                 serde_json::from_str(&buf).context("parse stdin JSON {read:[…], write:[…]}")?;
+            if !persistent && !input.create.is_empty() {
+                return Err(anyhow!("allowCreate needs --persistent"));
+            }
             let has_denies = !input.deny_read.is_empty() || !input.deny_write.is_empty();
             if has_denies && !persistent {
                 return Err(anyhow!(
@@ -2129,7 +2135,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     )?;
                     // At every session start, for every path, kept roots included:
                     // no grant may reach what the profile read grant excludes.
-                    let grants: Vec<(String, bool)> = at
+                    let mut grants: Vec<(String, bool)> = at
                         .targets
                         .iter()
                         .filter_map(|(p, a)| match a {
@@ -2137,6 +2143,8 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                             _ => None,
                         })
                         .collect();
+                    let create = srt_win::create::canonical_roots(&input.create)?;
+                    grants.extend(create.iter().map(|p| (p.clone(), true)));
                     srt_win::profile::check_session_grants(&grants, &allow_profile_exclusion)?;
                     if !persistent {
                         // These grants are for the ordinary token.
@@ -2159,6 +2167,14 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                              sandbox user"
                         ));
                     }
+                    let modify = acl::SbAce::Grant(acl::GrantMask::Modify);
+                    let mut roots: Vec<String> = at
+                        .targets
+                        .iter()
+                        .filter(|(_, a)| *a == modify)
+                        .map(|(p, _)| p.clone())
+                        .collect();
+                    srt_win::create::preflight(db, &create, &roots)?;
                     // A read deny is not carried onto a recorded profile path
                     // that this same call allows more specifically.
                     let allowed: Vec<String> = grants.iter().map(|(p, _)| p.clone()).collect();
@@ -2178,17 +2194,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     for (p, e) in &at.bad_inputs {
                         eprintln!("srt-win: skipped: '{p}': {e}");
                     }
-                    let modify = acl::SbAce::Grant(acl::GrantMask::Modify);
-                    let roots: Vec<String> = at
-                        .targets
-                        .iter()
-                        .filter(|(_, a)| *a == modify)
-                        .map(|(p, _)| p.clone())
-                        .collect();
                     let (kept, per_session_denies) =
                         persist::apply(db, &ids, &roots, &denies.targets)?;
                     // The session row is taken whether or not a profile
                     // grant is recorded: none is made or changed beside it.
+                    srt_win::create::grant(db, &ids, &create)?;
+                    roots.extend(create);
                     db.hold_kept(&roots, Some(state_db::KEPT_PROFILE_PATH))?;
                     // Per session, for the sandbox user SID: the read
                     // grants, and the denies under no persistent root.
@@ -2391,8 +2402,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             let ((entries, failed), report) = state_db::with_init_lock(holder, false, |db| {
                 // The session is ending: it no longer runs on the
                 // kept grants either.
+                let result = db.release_aces(&sandbox_user_sid, state_db::KIND_GRANT)?;
                 db.release_kept()?;
-                db.release_aces(&sandbox_user_sid, state_db::KIND_GRANT)
+                Ok(result)
             })?;
             // Grants whose ACE may still be on disk (rows kept).
             let pending: Vec<&str> = entries

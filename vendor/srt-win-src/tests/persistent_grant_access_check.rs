@@ -287,3 +287,39 @@ fn profile_grant_access_matrix() {
         );
     }
 }
+
+#[test]
+fn create_root_and_creator_owner_access_matrix() {
+    let me = srt_win::sid::current_user_sid().unwrap();
+    let cap = new_capability_sid().unwrap();
+    let root = srt_win::acl::create_aces(AUTHENTICATED_USERS, &cap, SOMEONE_ELSE);
+    let child = child_token(true, std::slice::from_ref(&cap));
+    let other = child_token(true, &[]);
+    for mask in [2, 4, 0x1200af] {
+        assert!(granted(child, SOMEONE_ELSE, &root, mask));
+        assert!(!granted(other, SOMEONE_ELSE, &root, mask));
+    }
+    for mask in [0x40, 0x10000, WRITE_DAC, 0x80000] {
+        assert!(!granted(child, SOMEONE_ELSE, &root, mask));
+    }
+    // Windows substitutes the owner on inheritance. Model the effective
+    // entries only; the real filesystem tests exercise substitution too.
+    for owner in [me.as_str(), SOMEONE_ELSE] {
+        let mut inherited = root[2..].to_vec();
+        inherited[0].sid = owner.to_owned();
+        for a in &mut inherited {
+            a.flags = 0;
+        }
+        for mask in [2, 4, 0x10000, 0x1301bf] {
+            assert_eq!(granted(child, owner, &inherited, mask), owner == me);
+        }
+        assert!(!granted(child, owner, &inherited, WRITE_DAC));
+        assert!(!granted(child, owner, &inherited, 0x80000));
+        // This is why cleanup is required even for a token without the root.
+        assert_eq!(granted(other, owner, &inherited, 2), owner == me);
+    }
+    unsafe {
+        CloseHandle(child).unwrap();
+        CloseHandle(other).unwrap();
+    }
+}

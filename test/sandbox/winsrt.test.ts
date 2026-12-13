@@ -4110,6 +4110,31 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
   }
 
   describe('session start', () => {
+    it('allowCreate uses a distinct grant but the same token and holder', async () => {
+      capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
+      const cfg = config()
+      cfg.filesystem.allowCreate = [dir]
+      cfg.filesystem.allowWrite = []
+      await SandboxManager.initialize(cfg)
+      const input = acl[0].stdin as Record<string, string[]>
+      expect(input.create).toHaveLength(1)
+      expect(input.write).toEqual([])
+      expect(verifyCalls[0]?.writeRoots).toEqual(input.create)
+      const { argv } = await SandboxManager.wrapWithSandboxArgv('echo x')
+      expect(argv[argv.indexOf('--write-root') + 1]).toBe(input.create[0])
+      await SandboxManager.reset()
+      expect(subs()).toEqual(['grant', 'revoke', 'restore'])
+    })
+
+    it('rejects a creation root on an old helper or beside the same write root', async () => {
+      const cfg = config()
+      cfg.filesystem.allowCreate = [dir]
+      expect((await rejection(cfg)).message).toContain('allowWrite')
+      cfg.filesystem.allowWrite = []
+      expect((await rejection(cfg)).code).toBe('srt_win_outdated')
+      expect(acl).toHaveLength(0)
+    })
+
     it('one acl grant --persistent carries roots and denies; no per-session grant or stamp; the probe gets the roots; exec gets --write-root', async () => {
       await SandboxManager.initialize(config())
       expect(subs()).toEqual(['grant'])

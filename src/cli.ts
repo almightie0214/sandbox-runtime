@@ -178,6 +178,10 @@ async function main(): Promise<void> {
 
   program
     .name('theora-srt')
+    .addHelpText(
+      'after',
+      '\nSettings: filesystem.allowCreate lists existing directories for new entries only (Windows srt-win and Linux). Use allowWrite for whole trees. Do not list a path in both.',
+    )
     .description(
       'Run commands in a sandbox with network and filesystem restrictions',
     )
