@@ -61,6 +61,9 @@ pub fn is_capability_sid(sid: &str) -> bool {
 
 // ─── Marker ─────────────────────────────────────────────────────────
 
+#[cfg(test)]
+pub(crate) const MARKER_KEY: &str = r"Software\theora-sandbox\PersistentGrantTest";
+#[cfg(not(test))]
 pub(crate) const MARKER_KEY: &str = r"Software\theora-sandbox\PersistentGrants";
 const MARKER_ROOTS: &str = "Roots";
 const MARKER_EVER: &str = "EverEnabled";
@@ -587,6 +590,18 @@ fn recorded_denies(want: &[AceView], last_spec: Option<&str>) -> Option<Vec<AceV
 
 // ─── Converge ───────────────────────────────────────────────────────
 
+type WriteRecord = (Vec<u8>, String, i64);
+
+fn write_record(conn: &Connection, canon: &str) -> Result<Option<WriteRecord>> {
+    conn.query_row(
+        "SELECT file_id, spec, done FROM persistent_writes WHERE canonical_path = ?1",
+        params![canon],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .context("SELECT persistent_writes")
+}
+
 /// Bring `canon`'s persistent ACEs to what the rows say; returns
 /// whether it wrote. The write is skipped only when the ACEs on disk
 /// match AND the write record says that exact write completed.
@@ -645,14 +660,7 @@ pub(crate) fn converge_on(
         }
     }
     let spec = spec_of(&want);
-    let record: Option<(Vec<u8>, String, i64)> = conn
-        .query_row(
-            "SELECT file_id, spec, done FROM persistent_writes WHERE canonical_path = ?1",
-            params![canon],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .context("SELECT persistent_writes")?;
+    let record = write_record(conn, canon)?;
     // A group deny the record does not list is not ours: it stays.
     let listed = recorded_denies(&want, record.as_ref().map(|r| r.1.as_str()));
     let t = ids.trustees_for(listed.as_deref());
@@ -715,12 +723,7 @@ pub(crate) fn converge_on(
 
 /// Whether the write record vouches for a path: no write is outstanding
 /// and, with ACEs wanted, a write of exactly `spec` completed on `cur`.
-fn is_settled(
-    record: Option<&(Vec<u8>, String, i64)>,
-    want_empty: bool,
-    spec: &str,
-    cur: &[u8],
-) -> bool {
+fn is_settled(record: Option<&WriteRecord>, want_empty: bool, spec: &str, cur: &[u8]) -> bool {
     match record {
         None => want_empty,
         Some((id, s, done)) => *done == 1 && (want_empty || (s == spec && id.as_slice() == cur)),
@@ -912,26 +915,58 @@ fn refuse_hardlinked_deny(canon: &str, ace: SbAce, links: u32, is_dir: bool) -> 
     Ok(())
 }
 
-fn record_deny(conn: &Connection, canon: &str, ace: SbAce, root: &str) -> Result<()> {
+// A nested root can take over a deny from an older root, and the
+// profile grant can already have a write record on the same object.
+struct NewRoot {
+    previous_write: Option<WriteRecord>,
+    displaced: Vec<DisplacedDeny>,
+}
+
+struct DisplacedDeny {
+    path: String,
+    kind: String,
+    mask: String,
+    id: Vec<u8>,
+    root: String,
+}
+
+fn record_deny(
+    conn: &Connection,
+    canon: &str,
+    ace: SbAce,
+    root: &str,
+    new: Option<&mut NewRoot>,
+) -> Result<()> {
     let (id, links, is_dir) = path_id::capture_id_and_links(canon)?;
     refuse_hardlinked_deny(canon, ace, links, is_dir)?;
-    let prior: Option<(String, Vec<u8>)> = conn
+    let prior: Option<(String, Vec<u8>, String)> = conn
         .query_row(
-            "SELECT mask, file_id FROM persistent_denies \
+            "SELECT mask, file_id, root FROM persistent_denies \
              WHERE canonical_path = ?1 AND kind = ?2",
             params![canon, ace.kind()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .context("SELECT persistent_denies")?;
     // Never narrowed while the object is the same: a deny stays as
     // wide as any session asked for until the root is forgotten.
-    let eff = match prior {
-        Some((mask, old)) if old.as_slice() == id.as_bytes() => {
-            SbAce::parse(ace.kind(), &mask)?.max(ace)
+    let eff = match &prior {
+        Some((mask, old, _)) if old.as_slice() == id.as_bytes() => {
+            SbAce::parse(ace.kind(), mask)?.max(ace)
         }
         _ => ace,
     };
+    if let (Some(new), Some((mask, id, old_root))) = (new, prior)
+        && old_root != root
+    {
+        new.displaced.push(DisplacedDeny {
+            path: canon.to_owned(),
+            kind: ace.kind().to_owned(),
+            mask,
+            id,
+            root: old_root,
+        });
+    }
     conn.execute(
         "INSERT INTO persistent_denies (canonical_path, kind, file_id, mask, root) \
          VALUES (?1, ?2, ?3, ?4, ?5) \
@@ -949,6 +984,99 @@ fn record_deny(conn: &Connection, canon: &str, ace: SbAce, root: &str) -> Result
     Ok(())
 }
 
+pub const EXIT_WRITE_DAC_DENIED: i32 = 27;
+
+#[derive(Debug)]
+pub struct WriteDacDenied {
+    path: String,
+    owner: String,
+}
+
+impl std::fmt::Display for WriteDacDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "'{}' (owner: {}): WRITE_DAC 권리가 없음 (cannot change the access list)",
+            self.path, self.owner
+        )
+    }
+}
+
+impl std::error::Error for WriteDacDenied {}
+
+fn check_write_dac(path: &str) -> Result<()> {
+    match acl::open_to_write_dacl(path) {
+        Ok(_) => Ok(()),
+        Err(e) if crate::profile::is_access_denied(&e) => Err(WriteDacDenied {
+            path: path.to_owned(),
+            owner: acl::owner_sid(path).unwrap_or_else(|e| format!("unknown ({e:#})")),
+        }
+        .into()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Only newly recorded, still uncommitted roots are candidates. Never
+/// infer absence from a read error, a replacement object or a partial ACL.
+fn discard_unwritten(
+    conn: &Connection,
+    ids: &Ids,
+    root: &str,
+    new: NewRoot,
+    prior: &Marker,
+) -> Result<()> {
+    let Some((id, _)) = root_row(conn, root)? else {
+        return Ok(());
+    };
+    let aces = acl::read_aces(root)?;
+    if aces
+        .iter()
+        .any(|a| acl::is_persistent_ace(a, &ids.trustees()))
+        || path_id::capture_file_id(root)? != id
+    {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for d in new.displaced {
+        tx.execute(
+            "UPDATE persistent_denies SET root = ?1, mask = ?2, file_id = ?3 \
+            WHERE canonical_path = ?4 AND kind = ?5 AND root = ?6",
+            params![d.root, d.mask, d.id, d.path, d.kind, root],
+        )?;
+    }
+    tx.execute("DELETE FROM persistent_denies WHERE root = ?1", [root])?;
+    tx.execute(
+        "DELETE FROM persistent_roots WHERE canonical_path = ?1",
+        [root],
+    )?;
+    tx.execute(
+        "DELETE FROM persistent_writes WHERE canonical_path = ?1 AND done = 0",
+        [root],
+    )?;
+    if let Some((id, spec, done)) = new.previous_write {
+        tx.execute(
+            "INSERT OR REPLACE INTO persistent_writes (canonical_path, file_id, spec, done) \
+            VALUES (?1, ?2, ?3, ?4)",
+            params![root, id, spec, done],
+        )?;
+    }
+    tx.commit()?;
+    marker_remove(root)?;
+    marker_clear_ever_if_unused(conn)?;
+    // Do not leave even an empty root list or a newly introduced group
+    // behind when this was the only grant in an unused marker.
+    if prior.nothing_recorded()
+        && read_marker()?.nothing_recorded()
+        && let Some(key) = reg::Key::open_hkcu(MARKER_KEY, true)?
+    {
+        reg::delete_value(&key, MARKER_ROOTS)?;
+        if prior.group_sid.is_none() {
+            reg::delete_value(&key, MARKER_GROUP)?;
+        }
+    }
+    Ok(())
+}
+
 /// Session start with the write-restricted token: record `roots` and
 /// the deny targets under them, then converge every path, roots
 /// first. Deny targets under no root are returned for per-session use.
@@ -958,53 +1086,97 @@ pub fn apply(
     roots: &[String],
     denies: &[(String, SbAce)],
 ) -> Result<(Applied, Vec<(String, SbAce)>)> {
-    let conn = db.conn();
+    apply_roots(db.conn(), ids, roots, denies)
+}
+
+fn apply_roots(
+    conn: &Connection,
+    ids: &Ids,
+    roots: &[String],
+    denies: &[(String, SbAce)],
+) -> Result<(Applied, Vec<(String, SbAce)>)> {
     if ids.group_sid.is_none() {
         bail!("no install record: run `srt-win install`");
+    }
+    // Check the entire batch before recording even the first root.
+    for root in roots {
+        check_write_dac(root)?;
     }
     // A kept grant whose volume was absent when it was forgotten: if
     // the volume is back, its ACEs come off now.
     retry_pending(conn, ids, false)?;
-    let mut touched: Vec<String> = Vec::new();
-    let mut touch = |p: &str| {
-        if !touched.iter().any(|t| t == p) {
-            touched.push(p.to_owned());
-        }
-    };
-    for root in roots {
-        record_root(conn, ids, root)?;
-        touch(root);
-    }
-    let all_roots = all_root_paths(conn)?;
-    let mut per_session = Vec::new();
-    for (canon, ace) in denies {
-        let Some(root) = covering_root(&all_roots, canon) else {
-            per_session.push((canon.clone(), *ace));
-            continue;
+    apply_checked(conn, ids, roots, denies)
+}
+
+fn apply_checked(
+    conn: &Connection,
+    ids: &Ids,
+    roots: &[String],
+    denies: &[(String, SbAce)],
+) -> Result<(Applied, Vec<(String, SbAce)>)> {
+    let marker = read_marker()?;
+    let prior = all_root_paths(conn)?;
+    let mut fresh = std::collections::HashMap::new();
+    let result = (|| {
+        let mut touched: Vec<String> = Vec::new();
+        let mut touch = |p: &str| {
+            if !touched.iter().any(|t| t == p) {
+                touched.push(p.to_owned());
+            }
         };
-        record_deny(conn, canon, *ace, root)?;
-        touch(canon);
-        if matches!(ace, SbAce::Deny(_) | SbAce::DenyDelete)
-            && let Some(parent) = path_id::canonical_parent_of(canon)
-        {
-            record_deny(conn, &parent, SbAce::DenyFdc, root)?;
-            touch(&parent);
+        for root in roots {
+            if !prior.contains(root) && !marker.roots.iter().any(|r| r.path == *root) {
+                fresh.insert(
+                    root.as_str(),
+                    NewRoot {
+                        previous_write: write_record(conn, root)?,
+                        displaced: Vec::new(),
+                    },
+                );
+            }
+            record_root(conn, ids, root)?;
+            touch(root);
+        }
+        let all_roots = all_root_paths(conn)?;
+        let mut per_session = Vec::new();
+        for (canon, ace) in denies {
+            let Some(root) = covering_root(&all_roots, canon) else {
+                per_session.push((canon.clone(), *ace));
+                continue;
+            };
+            record_deny(conn, canon, *ace, root, fresh.get_mut(root))?;
+            touch(canon);
+            if matches!(ace, SbAce::Deny(_) | SbAce::DenyDelete)
+                && let Some(parent) = path_id::canonical_parent_of(canon)
+            {
+                record_deny(conn, &parent, SbAce::DenyFdc, root, fresh.get_mut(root))?;
+                touch(&parent);
+            }
+        }
+        let mut out = Applied {
+            roots: roots.len(),
+            ..Default::default()
+        };
+        let before = acl::write_counts();
+        for p in &touched {
+            if !converge(conn, ids, p).with_context(|| format!("persistent grant '{p}'"))? {
+                out.unchanged += 1;
+            }
+            fresh.remove(p.as_str());
+        }
+        let after = acl::write_counts();
+        out.writes = after.0 - before.0;
+        out.local_writes = after.1 - before.1;
+        Ok((out, per_session))
+    })();
+    if result.is_err() {
+        for (root, new) in fresh {
+            if let Err(e) = discard_unwritten(conn, ids, root, new, &marker) {
+                eprintln!("srt-win: WARNING: cannot discard grant on '{root}': {e:#}");
+            }
         }
     }
-    let mut out = Applied {
-        roots: roots.len(),
-        ..Default::default()
-    };
-    let before = acl::write_counts();
-    for p in &touched {
-        if !converge(conn, ids, p).with_context(|| format!("persistent grant '{p}'"))? {
-            out.unchanged += 1;
-        }
-    }
-    let after = acl::write_counts();
-    out.writes = after.0 - before.0;
-    out.local_writes = after.1 - before.1;
-    Ok((out, per_session))
+    result
 }
 
 /// The capability SIDs of `roots`, for the child token. A root with
@@ -1162,6 +1334,43 @@ pub(crate) fn forget_one(conn: &Connection, ids: &Ids, canon: &str, force: bool)
     forget_one_with(conn, ids, canon, force, path_id::locate_by_file_id)
 }
 
+/// A failed first write can leave an unfinished walk with no ACE
+/// anywhere. Without WRITE_DAC, prove absence instead of retrying the
+/// same walk. Any uncertainty keeps the transaction and marker intact.
+fn strip_recorded(conn: &Connection, ids: &Ids, path: &str) -> Result<bool> {
+    let Err(denied) = check_write_dac(path) else {
+        return converge(conn, ids, path);
+    };
+    if !denied.is::<WriteDacDenied>() {
+        return Err(denied);
+    }
+    let (id, _, dir) = path_id::capture_id_and_links(path)?;
+    if !wanted(conn, ids, path, id)?.is_empty() {
+        return converge(conn, ids, path);
+    }
+    if ids.group_sid.is_none() {
+        return Err(denied.context("cannot identify the group of the recorded grant"));
+    }
+    if acl::read_aces(path)
+        .with_context(|| denied.to_string())?
+        .iter()
+        .any(|a| acl::is_persistent_ace(a, &ids.trustees()))
+    {
+        return Err(denied);
+    }
+    if dir && let Some(child) = crate::profile::write_copies_beneath(path, ids).first() {
+        return Err(denied.context(format!("cannot rule out inherited entries on '{child}'")));
+    }
+    if path_id::capture_file_id(path)? != id {
+        bail!("'{path}' changed during the grant check");
+    }
+    conn.execute(
+        "DELETE FROM persistent_writes WHERE canonical_path = ?1",
+        [path],
+    )?;
+    Ok(false)
+}
+
 fn forget_one_with(
     conn: &Connection,
     ids: &Ids,
@@ -1216,7 +1425,11 @@ fn forget_one_with(
         if matches!(at, AtPath::Recorded | AtPath::Another)
             && !stripped_here.contains(&path.as_str())
         {
-            removed |= converge(&tx, ids, path)?;
+            removed |= if path == canon {
+                strip_recorded(&tx, ids, path)?
+            } else {
+                converge(&tx, ids, path)?
+            };
             stripped_here.push(path);
         }
         match disposition(at, || locate(id), on_network(path)) {
@@ -1602,6 +1815,208 @@ fn unrecorded_grant_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The test build uses a private marker. Serialize its users and
+    // remove the key as well as the scratch directory on panic.
+    static MARKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct Scratch {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        root: String,
+        ids: Ids,
+        conn: Connection,
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+            let w = crate::util::wstr(MARKER_KEY);
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, crate::util::pcwstr(&w));
+            }
+            std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    impl Scratch {
+        fn new() -> Self {
+            let guard = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = std::env::temp_dir()
+                .join(format!("theora-grant-{}", new_capability_sid().unwrap()));
+            std::fs::create_dir(&dir).unwrap();
+            Self {
+                _guard: guard,
+                root: path_id::canonicalize_path(dir.to_str().unwrap()).unwrap().0,
+                ids: Ids {
+                    group_sid: Some("S-1-5-21-1-2-3-1002".to_owned()),
+                    sandbox_user_sid: None,
+                    real_user_sid: crate::sid::current_user_sid().unwrap(),
+                    previous_group_sids: vec![],
+                },
+                conn: crate::state_db::open_memory_db_for_tests(),
+            }
+        }
+
+        // Change this object alone, so a copy already inherited by a
+        // child survives. OWNER RIGHTS suppresses implicit WRITE_DAC.
+        fn lock_root(&self, extra: &str) {
+            use windows::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
+            let h = acl::open_to_write_dacl(&self.root).unwrap();
+            let sd = crate::util::OwnedSd::from_sddl(&format!(
+                "D:P(A;;0x1301bf;;;S-1-3-4)(A;;0x1301bf;;;{}){extra}",
+                self.ids.real_user_sid
+            ))
+            .unwrap();
+            unsafe { SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, sd.ptr).unwrap() };
+            assert!(
+                check_write_dac(&self.root)
+                    .unwrap_err()
+                    .is::<WriteDacDenied>()
+            );
+        }
+
+        fn assert_empty(&self) {
+            let m = read_marker().unwrap();
+            assert!(
+                m.roots.is_empty() && m.pending.is_empty() && !m.ever_enabled,
+                "{m:?}"
+            );
+            for table in ["persistent_roots", "persistent_denies", "persistent_writes"] {
+                assert_eq!(
+                    self.conn
+                        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                            .get::<_, i64>(0))
+                        .unwrap(),
+                    0,
+                    "{table}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_dac_preflight_rejects_the_batch_before_recording() {
+        let t = Scratch::new();
+        let first = format!(r"{}\first", t.root);
+        std::fs::create_dir(&first).unwrap();
+        t.lock_root("");
+        let e = apply_roots(&t.conn, &t.ids, &[first, t.root.clone()], &[]).unwrap_err();
+        assert!(e.is::<WriteDacDenied>());
+        let text = e.to_string();
+        assert!(
+            text.contains(&t.root)
+                && text.contains(&acl::owner_sid(&t.root).unwrap())
+                && text.contains("WRITE_DAC 권리가 없음"),
+            "{text}"
+        );
+        t.assert_empty();
+    }
+
+    #[test]
+    fn write_dac_lost_after_check_discards_only_unwritten_grants() {
+        let t = Scratch::new();
+        let child = format!(r"{}\child", t.root);
+        std::fs::create_dir(&child).unwrap();
+        check_write_dac(&t.root).unwrap();
+        t.lock_root("");
+        let e = apply_checked(
+            &t.conn,
+            &t.ids,
+            std::slice::from_ref(&t.root),
+            &[(child, SbAce::Deny(acl::DenyMask::WriteDeny))],
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("SetNamedSecurityInfoW"), "{e:#}");
+        assert_eq!(read_marker().unwrap(), Marker::default());
+        t.assert_empty();
+    }
+
+    #[test]
+    fn write_dac_rollback_restores_earlier_records() {
+        let t = Scratch::new();
+        let child = format!(r"{}\child", t.root);
+        std::fs::create_dir(&child).unwrap();
+        let deny = SbAce::Deny(acl::DenyMask::WriteDeny);
+        record_deny(&t.conn, &child, deny, "older", None).unwrap();
+        let id = path_id::capture_file_id(&t.root).unwrap();
+        mark_write_unfinished(&t.conn, &t.root, id).unwrap();
+        let prior = write_record(&t.conn, &t.root).unwrap().unwrap();
+        check_write_dac(&t.root).unwrap();
+        t.lock_root("");
+        apply_checked(
+            &t.conn,
+            &t.ids,
+            std::slice::from_ref(&t.root),
+            &[(child, deny)],
+        )
+        .unwrap_err();
+        assert_eq!(write_record(&t.conn, &t.root).unwrap(), Some(prior));
+        let old: String = t
+            .conn
+            .query_row("SELECT root FROM persistent_denies", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old, "older");
+        assert!(root_row(&t.conn, &t.root).unwrap().is_none());
+        assert!(read_marker().unwrap().roots.is_empty());
+    }
+
+    #[test]
+    fn write_dac_lost_with_a_partial_entry_keeps_the_record() {
+        let t = Scratch::new();
+        check_write_dac(&t.root).unwrap();
+        t.lock_root(&format!("(A;;FR;;;{})", t.ids.group_sid.as_ref().unwrap()));
+        apply_checked(&t.conn, &t.ids, std::slice::from_ref(&t.root), &[]).unwrap_err();
+        assert!(root_row(&t.conn, &t.root).unwrap().is_some());
+        assert_eq!(read_marker().unwrap().roots.len(), 1);
+        assert_eq!(
+            t.conn
+                .query_row("SELECT done FROM persistent_writes", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn write_dac_forget_distinguishes_absence_from_inherited_copies() {
+        let t = Scratch::new();
+        record_root(&t.conn, &t.ids, &t.root).unwrap();
+        let (_, cap) = root_row(&t.conn, &t.root).unwrap().unwrap();
+        acl::set_path_dacl_from_sddl(
+            &t.root,
+            &format!(
+                "D:P(A;OICI;FA;;;{})(A;OICI;FR;;;{cap})",
+                t.ids.real_user_sid
+            ),
+            "seed",
+        )
+        .unwrap();
+        let child = format!(r"{}\child", t.root);
+        std::fs::create_dir(&child).unwrap();
+        t.lock_root("");
+        assert!(
+            acl::read_aces(&child)
+                .unwrap()
+                .iter()
+                .any(|a| a.inherited && a.sid == cap)
+        );
+        converge(&t.conn, &t.ids, &t.root).unwrap_err();
+        let err = forget_one(&t.conn, &t.ids, &t.root, false).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("WRITE_DAC") && text.contains(&child),
+            "{text}"
+        );
+        assert!(root_row(&t.conn, &t.root).unwrap().is_some());
+        assert_eq!(read_marker().unwrap().roots.len(), 1);
+        std::fs::remove_dir(&child).unwrap();
+        assert_eq!(
+            forget_one(&t.conn, &t.ids, &t.root, false).unwrap(),
+            Forgot::Absent
+        );
+        marker_clear_ever_if_unused(&t.conn).unwrap();
+        t.assert_empty();
+    }
 
     /// A strip that was begun stays on record when its transaction is
     /// rolled back, and such a record does not vouch for the tree.

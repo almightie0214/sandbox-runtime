@@ -4195,11 +4195,13 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       expect(subs()).toEqual(['grant', 'revoke', 'restore'])
     })
 
-    for (const status of [1, 2]) {
-      it('acl grant --persistent exits ${status} → initialize() rejects; no fallback to a per-session grant, no probe, no command', async () => {
+    for (const status of [1, 2, 27]) {
+      it(`acl grant --persistent exits ${status} → initialize() rejects; no fallback to a per-session grant, no probe, no command`, async () => {
         aclResult.grant = exit(status)
         const e = await rejection(config())
-        expect(e.code).toBe('acl_grant_failed')
+        expect(e.code).toBe(
+          status === 27 ? 'acl_write_dac_denied' : 'acl_grant_failed',
+        )
         expect(subs().filter(s => s === 'grant')).toHaveLength(1)
         expect(subs()).not.toContain('stamp')
         expect(acl[0].argv).toContain('--persistent')
@@ -5212,7 +5214,7 @@ describe.if(isWindows)('Windows sandbox: SandboxManager network', () => {
 
   it('N4: Start-Process -RedirectStandardOutput starts its command', async () => {
     const r = await runSandboxed(
-      `powershell -NoProfile -Command "$o = Join-Path $env:TEMP 'srt-n4-out.txt'; Start-Process cmd -ArgumentList '/c','echo N4-OK' -RedirectStandardOutput $o -Wait -NoNewWindow; Get-Content $o; Remove-Item $o"`,
+      `powershell -NoProfile -Command "$o = Join-Path $env:TEMP 'theora-srt-n4-out.txt'; Start-Process cmd -ArgumentList '/c','echo N4-OK' -RedirectStandardOutput $o -Wait -NoNewWindow; Get-Content $o; Remove-Item $o"`,
       120_000,
     )
     if (!r.stdout.includes('N4-OK')) {
@@ -6112,10 +6114,7 @@ describe.if(isWindows)(
           encoding: 'utf8',
           timeout: 5_000,
         })
-        if (
-          out.stdout.includes(sbSid) ||
-          out.stdout.includes('theora-sandbox')
-        ) {
+        if (out.stdout.includes(sbSid) || /theora-sandbox:/i.test(out.stdout)) {
           throw new Error(
             `H8: theora-sandbox ACE still on '${hScratch}' after reset(): ` +
               out.stdout,
@@ -6234,7 +6233,7 @@ describe.if(isWindows)(
             }).stdout
             expect(acl).toContain(root)
             expect(acl).not.toContain(sbSid)
-            expect(acl).not.toContain('theora-sandbox')
+            expect(acl).not.toMatch(/theora-sandbox:/i)
           }
         }
 

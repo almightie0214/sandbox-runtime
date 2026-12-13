@@ -85,6 +85,10 @@ where
     }
     match run(Cli::parse_from(&args), &args) {
         Ok(()) => 0,
+        Err(e) if e.is::<srt_win::persist::WriteDacDenied>() => {
+            eprintln!("srt-win: error: {e:#}");
+            srt_win::persist::EXIT_WRITE_DAC_DENIED
+        }
         // Kept out by a profile grant or forget in progress: its own
         // exit code and one line of JSON, so the caller can say so.
         Err(e) if e.is::<srt_win::state_db::ProfileBusy>() => {
@@ -638,6 +642,7 @@ enum AclCmd {
         /// the `read` paths, are per-session as without this flag.
         /// Pass each root to `exec` as `--write-root`.
         ///
+        /// Exits **27** if a write root denies WRITE_DAC, before recording any root.
         /// Exits **15** unless the install's setup marker is this
         /// build's: no grant is kept on a machine where a build of
         /// another setup version would still launch the sandbox

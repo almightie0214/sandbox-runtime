@@ -1829,7 +1829,28 @@ const COPIES_NAMED: usize = 8;
 /// unusable name has its own access list read and is not gone into, and a
 /// directory with an entry of the group's own is that entry's business.
 fn copies_beneath(dir: &str, ids: &Ids) -> Vec<String> {
-    let group = |sid: &str| is_group_sid(ids, sid);
+    scan_copies(
+        dir,
+        |a| is_group_sid(ids, &a.sid) && !a.deny,
+        |a| is_group_sid(ids, &a.sid),
+    )
+}
+
+/// A separate group entry does not cut off inheritance of a capability,
+/// OWNER RIGHTS or real-user entry. Check all of them down the tree.
+pub(crate) fn write_copies_beneath(dir: &str, ids: &Ids) -> Vec<String> {
+    scan_copies(
+        dir,
+        |a| acl::is_persistent_ace(a, &ids.trustees()),
+        |_| false,
+    )
+}
+
+fn scan_copies(
+    dir: &str,
+    matches: impl Fn(&acl::AceView) -> bool,
+    stops: impl Fn(&acl::AceView) -> bool,
+) -> Vec<String> {
     let mut found = Vec::new();
     let mut pending = vec![dir.to_owned()];
     while let Some(d) = pending.pop() {
@@ -1853,11 +1874,11 @@ fn copies_beneath(dir: &str, ids: &Ids) -> Vec<String> {
                     if plan::descends_for_copies(
                         e.is_dir,
                         e.skip.is_some(),
-                        aces.iter().any(|a| group(&a.sid) && !a.inherited),
+                        aces.iter().any(|a| !a.inherited && stops(a)),
                     ) {
                         pending.push(p.clone());
                     }
-                    aces.iter().any(|a| group(&a.sid) && a.inherited && !a.deny)
+                    aces.iter().any(|a| a.inherited && matches(a))
                 }
                 Err(e) => !path_id::is_not_found(&e),
             };

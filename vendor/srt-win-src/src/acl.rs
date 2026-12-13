@@ -594,10 +594,31 @@ fn sd_dacl_auto_inherited(sd: &OwnedSd) -> Result<bool> {
     Ok(control & SE_DACL_AUTO_INHERITED.0 != 0)
 }
 
+pub(crate) fn owner_sid(path: &str) -> Result<String> {
+    let w = wstr(path);
+    let mut owner = PSID::default();
+    let mut psd = PSECURITY_DESCRIPTOR::default();
+    let r = unsafe {
+        GetNamedSecurityInfoW(
+            pcwstr(&w),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            &mut psd,
+        )
+    };
+    win32_ok(r, "GetNamedSecurityInfoW(owner)")?;
+    let _sd = OwnedSd::from_raw(psd);
+    crate::sid::psid_to_string(owner)
+}
+
 /// A handle on what `path` names that may write its access list —
 /// resolved as the by-name calls resolve it, so that the list read by
 /// name and the one written through this handle are one object's.
-fn open_to_write_dacl(path: &str) -> Result<crate::util::OwnedHandle> {
+pub(crate) fn open_to_write_dacl(path: &str) -> Result<crate::util::OwnedHandle> {
     use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,

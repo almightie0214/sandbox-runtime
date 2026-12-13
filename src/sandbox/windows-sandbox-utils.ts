@@ -124,6 +124,8 @@ export type WindowsSandboxErrorCode =
   | 'acl_stamp_failed'
   /** `srt-win acl grant` exited non-zero. */
   | 'acl_grant_failed'
+  /** Persistent grant exit 27 — cannot change a write root's access list. */
+  | 'acl_write_dac_denied'
   /**
    * A profile read grant is recorded and cannot be relied on (unfinished,
    * older exclusion list, another profile, unreadable record). An ABSENT
@@ -3269,7 +3271,7 @@ export async function grantWindowsAclPersistent(
   )
   if (r.status !== 0) {
     throw new WindowsSandboxError(
-      'acl_grant_failed',
+      r.status === 27 ? 'acl_write_dac_denied' : 'acl_grant_failed',
       `srt-win acl grant --persistent exited ${r.status} ` +
         (r.status === 2 ? '(partial — some inputs skipped)' : '(failed)') +
         `: ${r.stderr || r.stdout}`,
