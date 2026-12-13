@@ -1423,12 +1423,30 @@ describe('rankWindowsFsAccess (pure, all platforms)', () => {
       ).toBe(true)
     })
 
-    it('a path is handed on as it was spelled', () => {
-      const grant = join(root, 'to-d', 'sub')
+    it('ranks a write through a junction by the same final name sent to srt-win', () => {
+      const allowWrite = winUtils.expandWindowsFsPaths(
+        [join(root, 'to-d', 'sub')],
+        { mode: 'grant' },
+      )
       expect(
-        rank({ allowWrite: [grant], denyWrite: [join(root, 'd')] }).grantRead,
-      ).toEqual([grant])
+        rank({ allowWrite, denyWrite: [join(root, 'd')] }).grantRead,
+      ).toEqual([join(root, 'd', 'sub')])
     })
+
+    it.if(isWindows)(
+      'resolves the existing parent of a missing deny and keeps its directory marker',
+      () => {
+        const missing = join(spelled, 'to-d', 'not-yet', 'leaf')
+        const expected = join(root, 'd', 'not-yet', 'leaf')
+        expect(
+          winUtils.expandWindowsFsPaths([missing], { mode: 'grant' }),
+        ).toEqual([])
+        expect(
+          winUtils.expandWindowsFsPaths([missing + '/'], { mode: 'deny' }),
+        ).toEqual([expected + '\\'])
+        expect(existsSync(expected)).toBe(false)
+      },
+    )
   })
 })
 
@@ -2605,19 +2623,108 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     }
     // An srt-win without the feature, and one with nothing kept.
     expect(statusWith(undefined)).toBeUndefined()
-    expect(statusWith({ state: 'none', roots: [] })).toBeUndefined()
     expect(
-      statusWith({ state: 'present', roots: ['C:\\a'], reason: 'r' }),
+      statusWith({ state: 'none', roots: [], create_pending: [] }),
+    ).toBeUndefined()
+    expect(
+      statusWith({
+        state: 'present',
+        roots: ['C:\\a'],
+        reason: 'r',
+        create_pending: [],
+      }),
     ).toEqual({ state: 'present', roots: ['C:\\a'], reason: 'r' })
-    expect(statusWith({ state: 'unknown', roots: [], reason: 'r' })).toEqual({
+    expect(
+      statusWith({
+        state: 'unknown',
+        roots: [],
+        reason: 'r',
+        create_pending: [],
+      }),
+    ).toEqual({
       state: 'unknown',
       roots: [],
       reason: 'r',
     })
-    expect(statusWith({ state: 'someLaterState' })).toEqual({
-      state: 'unknown',
-      roots: [],
+    const pending = [
+      { path: 'C:\\work', reason: "access denied on 'locked'" },
+      { path: 'C:\\other', reason: 'directory identity changed' },
+    ]
+    const roots = pending.map(item => item.path)
+    expect(
+      statusWith({ state: 'present', roots, create_pending: pending }),
+    ).toEqual({
+      state: 'present',
+      roots,
+      createPending: pending,
     })
+    expect(statusWith({ state: 'someLaterState', create_pending: [] })).toEqual(
+      {
+        state: 'unknown',
+        roots: [],
+      },
+    )
+  })
+
+  it('rejects invalid create_pending entries in user and combined status', async () => {
+    const srtWin = resolveSrtWin({ path: process.execPath })
+    const path = 'C:\\work'
+    const entry = { path, reason: 'access denied' }
+    let pending: unknown = [path]
+    stubSpawn(argv => {
+      const user = {
+        ...JSON.parse(RAW_USER),
+        persistent_grants: {
+          state: 'present',
+          roots: [path],
+          create_pending: pending,
+        },
+      }
+      return {
+        status: 0,
+        stdout: JSON.stringify(
+          argv.includes('user') ? user : { user, wfp: JSON.parse(RAW_WFP) },
+        ),
+      }
+    })
+    for (const [query, subcommand] of [
+      [getWindowsSandboxUserStatus, 'user'],
+      [getWindowsSandboxUserStatusAsync, 'user'],
+      [checkWindowsSandboxStatus, 'status'],
+      [checkWindowsSandboxStatusAsync, 'status'],
+    ] as const) {
+      let error: unknown
+      try {
+        await query({ srtWin })
+      } catch (e) {
+        error = e
+      }
+      expect(error).toBeInstanceOf(WindowsSandboxError)
+      expect(error).toMatchObject({ code: 'srt_win_bad_json', subcommand })
+      expect((error as Error).message).toContain(
+        'persistent_grants.create_pending[0]',
+      )
+      expect((error as Error).message).toContain('path and reason')
+      expect((error as Error).message).toContain('received string')
+    }
+    for (const bad of [path, null, undefined, entry]) {
+      pending = bad
+      expect(() => getWindowsSandboxUserStatus({ srtWin })).toThrow(
+        'create_pending must be an array',
+      )
+    }
+    for (const bad of [
+      path,
+      null,
+      { path },
+      { path: 42, reason: 'denied' },
+      { path, reason: false },
+    ]) {
+      pending = [entry, bad]
+      expect(() => getWindowsSandboxUserStatus({ srtWin })).toThrow(
+        'create_pending[1]',
+      )
+    }
   })
 
   it('verifyWindowsWfpEgress rejects every outcome but blocked', async () => {
@@ -4180,6 +4287,136 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       }
     })
 
+    function expectTargets(
+      actual: readonly string[] | undefined,
+      expected: string[],
+    ) {
+      const finalName = (p: string) => realpathSync.native(p)
+      expect(actual?.map(finalName)).toEqual(expected.map(finalName))
+    }
+
+    for (const createAbove of [true, false]) {
+      it(`passes both nested grants and the git deny to srt-win (createAbove=${createAbove})`, async () => {
+        capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
+        const cfg = config()
+        const child = join(dir, 'child')
+        const git = join(child, '.git')
+        mkdirSync(git, { recursive: true })
+        const create = createAbove ? dir : child
+        const write = createAbove ? child : dir
+        cfg.filesystem.allowCreate = [create]
+        cfg.filesystem.allowWrite = [write]
+        cfg.filesystem.denyWrite = [git]
+        await SandboxManager.initialize(cfg)
+        const input = acl[0].stdin as Record<string, string[]>
+        expectTargets(input.create, [create])
+        expectTargets(input.write, [write])
+        expectTargets(input.denyWrite, [git])
+        expectTargets(verifyCalls[0]?.writeRoots, [write, create])
+        const { argv } = await SandboxManager.wrapWithSandboxArgv('echo x')
+        const roots = argv.filter((_, i) => argv[i - 1] === '--write-root')
+        expectTargets(roots, [write, create])
+      })
+    }
+
+    it('uses one final path for each grant, the probe, execution and denies across aliases', async () => {
+      capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
+      const cfg = config()
+      const spelled = join(dir, 'working tree')
+      const alias = join(dir, 'alias')
+      mkdirSync(join(spelled, 'child', '.git'), { recursive: true })
+      const parent = realpathSync.native(spelled)
+      const child = join(parent, 'child')
+      symlinkSync(parent, alias, 'junction')
+      cfg.filesystem.allowCreate = [alias, spelled, parent]
+      cfg.filesystem.allowWrite = [
+        join(alias, 'child'),
+        join(spelled, 'child'),
+        child,
+      ]
+      cfg.filesystem.denyWrite = [
+        join(alias, 'child', '.git'),
+        join(child, '.git'),
+      ]
+      await SandboxManager.initialize(cfg)
+      const input = acl[0].stdin as Record<string, string[]>
+      expect(input.create).toEqual([parent])
+      expect(input.write).toEqual([child])
+      expect(input.denyWrite).toEqual([join(child, '.git')])
+      expect(input.denyRead).toEqual([realpathSync.native(join(dir, 'secret'))])
+      expect(verifyCalls[0]?.writeRoots).toEqual([child, parent])
+      const { argv } = await SandboxManager.wrapWithSandboxArgv('echo x')
+      expect(argv.filter((_, i) => argv[i - 1] === '--write-root')).toEqual([
+        child,
+        parent,
+      ])
+    })
+
+    it('keeps the requested name for the live read-grant check when a write becomes read-only', async () => {
+      const cfg = config()
+      const target = realpathSync.native(join(dir, 'secret'))
+      const alias = join(dir, 'via-link')
+      symlinkSync(target, alias, 'junction')
+      cfg.filesystem.denyRead = []
+      cfg.filesystem.denyWrite = [target]
+      cfg.filesystem.allowWrite = [alias]
+      await SandboxManager.initialize(cfg)
+      expect(acl[0].stdin).toMatchObject({
+        read: [target],
+        write: [],
+        readSpellings: [[alias, target]],
+      })
+    })
+
+    it('rejects an allowCreate directory also granted by a write glob or a junction', async () => {
+      capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
+      const cfg = config()
+      const child = join(dir, 'child')
+      const alias = join(dir, 'alias')
+      mkdirSync(child)
+      symlinkSync(child, alias, 'junction')
+      cfg.filesystem.allowCreate = [child]
+      cfg.filesystem.allowWrite = [realpathSync.native(child)]
+      expect((await rejection(cfg)).message).toContain(
+        'allowCreate and allowWrite',
+      )
+      cfg.filesystem.allowWrite = [join(dir, 'ch*')]
+      expect((await rejection(cfg)).message).toContain(
+        'allowCreate and allowWrite',
+      )
+      cfg.filesystem.allowWrite = [{ path: alias, literal: true }]
+      expect((await rejection(cfg)).message).toContain(
+        'allowCreate and allowWrite',
+      )
+      cfg.filesystem.allowWrite = [child]
+      cfg.filesystem.allowCreate = [alias]
+      expect((await rejection(cfg)).message).toContain(
+        'allowCreate and allowWrite',
+      )
+      expect(acl).toHaveLength(0)
+    })
+
+    it('requires existing literal creation directories without broadening or dropping them', async () => {
+      capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
+      const cfg = config()
+      const file = join(dir, 'file')
+      writeFileSync(file, 'existing')
+      const literal = join(dir, '[project]')
+      mkdirSync(literal)
+      cfg.filesystem.allowWrite = []
+      for (const invalid of [join(dir, 'missing'), file, join(dir, '*')]) {
+        cfg.filesystem.allowCreate = [literal, invalid]
+        const error = await rejection(cfg)
+        expect(error.message).toContain('allowCreate')
+        expect(error.message).toContain(invalid)
+      }
+      expect(acl).toHaveLength(0)
+      cfg.filesystem.allowCreate = [literal, literal]
+      await SandboxManager.initialize(cfg)
+      const input = acl[0].stdin as Record<string, string[]>
+      expectTargets(input.create, [literal])
+    })
+
     it('allowCreate uses a distinct grant but the same token and holder', async () => {
       capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
       const cfg = config()
@@ -4291,6 +4528,23 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       expect(subs()).toEqual(['grant', 'revoke', 'restore'])
     })
 
+    it('reports the pending creation root and failed path on cleanup access denial', async () => {
+      capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
+      const cfg = config()
+      cfg.filesystem.allowWrite = []
+      cfg.filesystem.allowCreate = [dir]
+      const child = join(dir, 'locked')
+      aclResult.grant = {
+        ...exit(27),
+        stderr: `allowCreate cleanup pending on '${dir}': access denied during allowCreate cleanup: remaining path '${child}'`,
+      }
+      const err = await rejection(cfg)
+      expect(err.code).toBe('acl_write_dac_denied')
+      expect(err.message).toContain(child)
+      expect(err.message).toContain('access denied')
+      expect(verifyCalls).toHaveLength(0)
+    })
+
     for (const status of [1, 2, 27]) {
       it(`acl grant --persistent exits ${status} → initialize() rejects; no fallback to a per-session grant, no probe, no command`, async () => {
         aclResult.grant = exit(status)
@@ -4320,7 +4574,7 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
     })
 
     it('with kept grants reported: nothing is forgotten', async () => {
-      persistentGrants = { state: 'present', roots: [dir] }
+      persistentGrants = { state: 'present', roots: [dir], create_pending: [] }
       await SandboxManager.initialize(config())
       expect(subs()).toEqual(['grant'])
     })
@@ -4339,7 +4593,11 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
   describe('setup version', () => {
     it('an install of another setup version → initialize() asks for a re-install and makes no acl call', async () => {
       setupVersions = { marker_version: 2, setup_version: 3 }
-      persistentGrants = { state: 'present', roots: ['C:\\kept'] }
+      persistentGrants = {
+        state: 'present',
+        roots: ['C:\\kept'],
+        create_pending: [],
+      }
       const stale = (e: Error) => {
         expect(e.message).toMatch(/setup version 2; this release needs 3/)
         expect(e.message).toMatch(/Re-run the install/)
@@ -7104,7 +7362,10 @@ describe('Windows profile read grant (pure, all platforms)', () => {
   const names = () => calls.map(c => `${c.cmd} ${c.sub}`)
   const stdinOf = (name: string) =>
     calls.find(c => `${c.cmd} ${c.sub}` === name)?.stdin as
-      | Record<string, string[]>
+      | Pick<
+          Parameters<typeof winUtils.grantWindowsAclPersistent>[0],
+          'read' | 'write' | 'denyRead' | 'denyWrite' | 'readSpellings'
+        >
       | undefined
   const rec = (kind: string, ...rel: string[]) => ({
     path: join(home, ...rel),
@@ -7887,7 +8148,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
   describe('a session read deny against the grant', () => {
     const denyRead = async (
       ...paths: string[]
-    ): Promise<string[] | undefined> => {
+    ): Promise<readonly string[] | undefined> => {
       await SandboxManager.initialize(config({}, { denyRead: paths }))
       return stdinOf('acl grant')?.denyRead
     }
@@ -8487,7 +8748,10 @@ describe('Windows profile read grant (pure, all platforms)', () => {
         await SandboxManager.initialize(allowRead(path), undefined, false, {
           dangerouslyAllowReadOfProfileExclusions: [override],
         })
-        expect(stdinOf('acl grant')?.read).toEqual([path])
+        const grant = stdinOf('acl grant')
+        expect(grant?.read).toEqual([canonical(path)])
+        if (path === link)
+          expect(grant?.readSpellings).toContainEqual([path, canonical(path)])
         const argv = calls.find(c => c.sub === 'grant')?.argv ?? []
         expect(
           argv.slice(argv.indexOf('--allow-profile-exclusion')).slice(0, 2),

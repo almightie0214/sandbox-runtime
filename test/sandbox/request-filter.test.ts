@@ -2,9 +2,11 @@ import { test, expect, beforeAll, afterAll } from 'bun:test'
 // Every case here runs a proxy configured to terminate TLS, so each is
 // skipped where this runtime cannot terminate it in-process.
 import { describeWithTls as describe } from '../helpers/emitted-connections.js'
+import type { Server as HttpServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import type { Server, AddressInfo } from 'node:net'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
@@ -73,7 +75,7 @@ describe('network.filterRequest', () => {
     try {
       await fn((proxy.address() as AddressInfo).port)
     } finally {
-      await new Promise<void>(r => proxy.close(() => r()))
+      await closeHttpServer(proxy)
     }
   }
 
@@ -310,7 +312,7 @@ describe('network.filterRequest', () => {
           },
         )
       } finally {
-        await new Promise<void>(r => httpUp.close(() => r()))
+        await closeHttpServer(httpUp)
       }
     },
     TEST_TIMEOUT,
@@ -333,15 +335,23 @@ describe('network.filterRequest', () => {
         )
         expect(r.status).toBe(200)
       } finally {
-        await new Promise<void>(r => proxy.close(() => r()))
+        await closeHttpServer(proxy)
       }
     },
     TEST_TIMEOUT,
   )
 })
 
+// Each client is finished before teardown. Do not let an idle keep-alive
+// connection on either HTTP leg hold the server's close callback open.
+function closeHttpServer(server: HttpServer): Promise<void> {
+  return new Promise(resolve => {
+    server.close(() => resolve())
+    server.closeAllConnections()
+  })
+}
+
 type CurlResult = {
-  exit: number
   status: number
   headers: Record<string, string>
   body: string
@@ -374,15 +384,19 @@ async function curl(
 
   const child = spawn('curl', args)
   let out = ''
+  let stderr = ''
   child.stdout.setEncoding('utf8').on('data', c => (out += c))
-  child.stderr.setEncoding('utf8').on('data', () => {})
-  await Promise.all([
-    new Promise<void>(r => child.stdout.once('end', r)),
-    new Promise<void>(r => child.stderr.once('end', r)),
+  child.stderr.setEncoding('utf8').on('data', c => (stderr += c))
+  // Register all three listeners before yielding. A fast curl can close
+  // before the continuation after both streams' end events runs.
+  const [[exit, signal]] = await Promise.all([
+    once(child, 'close'),
+    once(child.stdout, 'end'),
+    once(child.stderr, 'end'),
   ])
-  const exit = await new Promise<number>(r =>
-    child.on('close', code => r(code ?? 1)),
-  )
+  if (exit !== 0) {
+    throw new Error(`curl ${url} exited ${exit ?? signal}: ${stderr.trim()}`)
+  }
 
   const sep = out.lastIndexOf('\r\n\r\n')
   const headerPart = sep >= 0 ? out.slice(0, sep) : ''
@@ -398,5 +412,5 @@ async function curl(
     if (i > 0)
       headers[line.slice(0, i).toLowerCase()] = line.slice(i + 1).trim()
   }
-  return { exit, status, headers, body }
+  return { status, headers, body }
 }

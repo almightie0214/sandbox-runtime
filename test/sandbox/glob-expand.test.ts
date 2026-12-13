@@ -14,6 +14,8 @@ import * as fc from 'fast-check'
 // `import * as fs from 'fs'`), so a spy on it is seen by the code under test.
 import * as fs from 'fs'
 import * as path from 'path'
+import * as realPaths from '../../src/utils/real-path.js'
+import * as ripgrep from '../../src/utils/ripgrep.js'
 import {
   chmodSync,
   mkdirSync,
@@ -627,16 +629,13 @@ describe.if(!isWindows)('walkGlobPattern', () => {
       // on Windows and 'C:/' resolving to itself. The listing is the walk's.
       const root = realPath(mkdtempSync(join(tmpdir(), 'glob-walk-drive-')))
       const cwd = process.cwd()
-      const realpathSync = fs.realpathSync
+      const lookup = realPaths.realPathOf
       const spies = [
         spyOn(path, 'dirname').mockImplementation(win32.dirname),
         spyOn(path, 'isAbsolute').mockImplementation(win32.isAbsolute),
-        spyOn(fs, 'realpathSync').mockImplementation(((
-          ...args: Parameters<typeof fs.realpathSync>
-        ) =>
-          args[0] === 'C:/'
-            ? 'C:/'
-            : realpathSync(...args)) as typeof fs.realpathSync),
+        spyOn(realPaths, 'realPathOf').mockImplementation(p =>
+          p === 'C:/' ? p : lookup(p),
+        ),
       ]
       try {
         mkdirSync(join(root, 'C:', 'Users1', 'deep'), { recursive: true })
@@ -660,7 +659,7 @@ describe.if(!isWindows)('walkGlobPattern', () => {
         expect(middle.baseLocation).toBe('C:/')
         // What the ACL stamp is handed, which is nothing when the walk is.
         expect(expandWindowsFsPaths(['C:/Users*/id.pem'])).toEqual([
-          'C:/Users1/id.pem',
+          join(root, 'C:', 'Users1', 'id.pem'),
         ])
       } finally {
         process.chdir(cwd)
@@ -1998,7 +1997,7 @@ describe('expandWindowsFsPaths beneath a directory named [WIP] project', () => {
   let envFiles: string[]
 
   beforeAll(() => {
-    root = realPath(mkdtempSync(join(tmpdir(), 'win-literal-')))
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'win-literal-')))
     project = join(root, '[WIP] project')
     mkdirSync(join(project, 'keep'), { recursive: true })
     mkdirSync(join(project, 'sub', 'deep'), { recursive: true })
@@ -2132,7 +2131,7 @@ describe('expandWindowsFsPaths beneath a directory named [WIP] project', () => {
       const pattern = `${work}/[ab]/pub/*`
       expect(expandWindowsFsPaths([pattern], { mode: 'grant' })).toEqual([])
       expect(expandWindowsFsPaths([pattern], { mode: 'deny' })).toEqual([
-        join(work, '[ab]', 'pub', 'key'),
+        join(root, 'vault', 'pub', 'key'),
       ])
     },
   )
@@ -2148,7 +2147,7 @@ describe('expandWindowsFsPaths beneath a directory named [WIP] project', () => {
       const pattern = `${work}/[ab]/mid/*/pub`
       expect(expandWindowsFsPaths([pattern], { mode: 'grant' })).toEqual([])
       expect(expandWindowsFsPaths([pattern], { mode: 'deny' })).toEqual([
-        join(work, '[ab]', 'mid', 'deep', 'pub'),
+        join(vault, 'deep', 'pub'),
       ])
     },
   )
@@ -3087,7 +3086,8 @@ describe.if(isLinux)('getFsReadConfig with glob patterns on Linux', () => {
     const root = realPath(mkdtempSync(join(tmpdir(), 'glob-walk-scan-')))
     // Stands in for ripgrep, and outlasts the abort.
     const slowScan = join(root, 'slow-scan')
-    writeFileSync(slowScan, '#!/bin/sh\nsleep 5\n', { mode: 0o755 })
+    // The abort kills the spawned PID. Do not leave sleep behind as a grandchild.
+    writeFileSync(slowScan, '#!/bin/sh\nexec sleep 5\n', { mode: 0o755 })
 
     await SandboxManager.reset()
     await SandboxManager.initialize({
@@ -3097,7 +3097,7 @@ describe.if(isLinux)('getFsReadConfig with glob patterns on Linux', () => {
     })
     const controller = new AbortController()
     const reason = new Error('stopped')
-    setTimeout(() => controller.abort(reason), 200)
+    const abort = setTimeout(() => controller.abort(reason), 200)
     try {
       expect(
         await SandboxManager.wrapWithSandbox(
@@ -3108,6 +3108,7 @@ describe.if(isLinux)('getFsReadConfig with glob patterns on Linux', () => {
         ).catch((e: unknown) => e),
       ).toBe(reason)
     } finally {
+      clearTimeout(abort)
       await SandboxManager.reset()
       rmSync(root, { recursive: true, force: true })
     }
@@ -3332,32 +3333,41 @@ describe.if(isLinux)('wrapWithSandbox while another wrap walks', () => {
   })
 
   it('has walked, and let go of what it listed, before the mandatory denies are looked for', async () => {
-    // Stands in for ripgrep: says that it runs, and goes on until told.
-    const scans = join(root, 'scans')
-    const enough = join(root, 'enough')
-    const slowScan = join(root, 'slow-scan')
-    writeFileSync(
-      slowScan,
-      `#!/bin/sh\necho ran >> ${scans}\nfor i in $(seq 300); do [ -e ${enough} ] && exit; sleep 0.01; done\n`,
-      { mode: 0o755 },
-    )
-    writeFileSync(scans, '')
-    SandboxManager.updateConfig({
-      ...configured([], []),
-      ripgrep: { command: slowScan },
-    })
     const listings: WeakRef<object>[] = []
     inListing = (_, entries) => listings.push(new WeakRef(entries))
 
+    // Hold both scans at the ripgrep call itself. A shell polling a file
+    // could finish early or keep the test waiting for a child to exit.
+    const bothStarted = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<string[]>()
+    let started = 0
+    const scan = spyOn(ripgrep, 'ripGrep').mockImplementation(() => {
+      if (++started === 2) bothStarted.resolve()
+      return release.promise
+    })
+    // If the first wrap holds the walk until its scan finishes, fail
+    // and release both wraps before the test runner tears down the fixture.
+    const deadline = setTimeout(
+      () =>
+        bothStarted.reject(
+          new Error(
+            `Started ${started} of 2 mandatory scans after listing ${listed}`,
+          ),
+        ),
+      10_000,
+    )
     let wrapped = 0
-    const wrapping = Promise.all(
-      ['a', 'b'].map(tree => wrapWalking(tree).then(() => wrapped++)),
+    const wraps = ['a', 'b'].map(tree =>
+      wrapWalking(tree).then(() => wrapped++),
     )
     try {
-      while (fs.readFileSync(scans, 'utf8') !== 'ran\nran\n') await Bun.sleep(5)
-      // The second has walked while the first was scanning.
+      await Promise.race([bothStarted.promise, ...wraps])
+      expect(started).toBe(2)
+      expect(listed).toBe('aaabbb')
       expect(wrapped).toBe(0)
       readdirSpy.mockClear() // It keeps what each call returned.
+      // WeakRef keeps a newly referenced value alive for the current job.
+      await new Promise<void>(resolve => setImmediate(resolve))
       Bun.gc(true)
       // Not none: a collector that reads the stack can take a stale word for a
       // reference. Held by the wraps, it would be all six.
@@ -3365,10 +3375,13 @@ describe.if(isLinux)('wrapWithSandbox while another wrap walks', () => {
         6,
       )
     } finally {
-      writeFileSync(enough, '')
-      await wrapping
+      clearTimeout(deadline)
+      release.resolve([])
+      await Promise.allSettled(wraps)
+      scan.mockRestore()
     }
-  })
+    await Promise.all(wraps)
+  }, 15_000)
 })
 
 // ============================================================================

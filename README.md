@@ -13,7 +13,7 @@ A lightweight sandboxing tool for enforcing filesystem and network restrictions 
 ## Installation
 
 ```bash
-npm install -g https://github.com/almightie0214/sandbox-runtime/releases/download/v0.0.83-theora.1/almightie0214-sandbox-runtime-0.0.83-theora.1.tgz
+npm install -g https://github.com/almightie0214/sandbox-runtime/releases/download/v0.0.83-theora.2/almightie0214-sandbox-runtime-0.0.83-theora.2.tgz
 ```
 
 ## Basic Usage
@@ -536,8 +536,8 @@ Uses two different patterns:
 **Write restrictions** (allow-only pattern) - all writes denied by default:
 
 - `filesystem.allowWrite` - Array of paths to allow write access. Empty array = no write access.
-- `filesystem.allowCreate` - Optional list of existing directory names, for example `"allowCreate": ["./output"]`. A command can create files and directories directly there and work inside what it creates. This adds no write permission to existing children, including nested repositories. Use `allowWrite` for a whole repository. A directory cannot be on both lists. Other grants and pre-existing account permissions still apply.
-  - **Windows (`srt-win`)** — session only. The first holder records the immediate children by name and file ID. The last release cleans up new subtrees, removing the sandbox account's entries and transferring sandbox ownership to the caller. The sandbox account is shared, so other sessions can also write its creations until cleanup. `srt-win user status` lists unfinished roots under `persistent_grants.create_pending`. Close their sessions and run `srt-win acl forget --all` to retry. A helper without `allow-create` support is refused.
+- `filesystem.allowCreate` - Optional list of existing directory names, for example `"allowCreate": ["./output"]`. A command can create files and directories directly there and work inside what it creates. This adds no write permission to existing children, including nested repositories. An explicit `allowWrite` on a parent or descendant still applies, and `denyWrite` takes priority. A directory cannot be on both lists. Other grants and pre-existing account permissions still apply.
+  - **Windows (`srt-win`)** — session only. The first holder records the immediate children by name and file ID. The last release cleans up new subtrees, removing the sandbox account's entries and transferring sandbox ownership to the caller. The sandbox account is shared, so other sessions can also write its creations until cleanup. A new `allowCreate` or `allowWrite` grant retries unfinished cleanup for the same root, its ancestors and its descendants. A failure blocks only overlapping grants. `srt-win user status` reports each unfinished root as `{path, reason}` in `persistent_grants.create_pending`. The TypeScript API returns these objects in `persistentGrants.createPending` and rejects malformed entries with `srt_win_bad_json`. After resolving the cause, retry the grant or run `srt-win acl forget --all` to remove all kept grants. A helper without `allow-create` support is refused.
   - **Linux** — each bubblewrap command binds the directory writable and mounts its existing direct children read-only. A child created by an earlier command is existing at the next wrap. Direct symbolic links are rejected because a bind follows the link. The number of mounts grows with the immediate entries.
   - **macOS and Windows MXC** — unsupported. Initialization fails if requested.
 - `filesystem.denyWrite` - Array of paths to deny write access within allowed paths (takes precedence over allowWrite)
@@ -793,6 +793,8 @@ The fence blocks the identities it can name and lets everything else through, wh
 - `filesystem.allowRead` → an inheriting `READ|EXECUTE` ALLOW ACE
 - `filesystem.denyRead` / `filesystem.denyWrite` → an inheriting DENY ACE on the target, plus a `FILE_DELETE_CHILD` DENY on its parent (non-inheriting for session write denies) — together with the withheld `FILE_DELETE_CHILD` on the working-tree grant, this stops the sandboxed process from renaming or deleting a denied path via its parent directory
 - `credentials.files` → the DENY of `denyRead`, for `mode: "deny"` and `mode: "mask"` alike: an ACL cannot redirect a read, so a masked file is unreadable inside the sandbox, as on macOS
+
+For existing local filesystem rules, the Windows runtime resolves each path to the final long name on disk before comparing grants and passing them to `srt-win`. A junction and an 8.3 short name for the same directory identify one target. For read grants the helper also checks the requested spelling against live grants, so replacing a directory with a junction cannot hide a redirection. A missing deny keeps its missing components under the resolved parent.
 
 The lists rank as on the other platforms. The ACEs set on an object come before the ones it inherits, so an `allowRead` beneath a `denyRead` directory is readable. An `allowWrite` at or beneath a `denyWrite` path grants `READ|EXECUTE` only, and an `allowRead` or `allowWrite` at or beneath a `credentials.files` entry grants nothing. "Beneath" is decided on the paths as they resolve on disk: links, junctions, 8.3 names and letter case make no difference (a UNC path is compared as spelled, whatever its case). A deny that one command brings in its `customConfig` ranks the same way against the session's grants.
 

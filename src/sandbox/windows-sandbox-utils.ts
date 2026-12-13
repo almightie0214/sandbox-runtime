@@ -390,7 +390,8 @@ export interface WindowsSandboxUserStatus {
    */
   persistentGrants?: {
     state: 'present' | 'unknown'
-    createPending?: string[]
+    /** Last cleanup failure or current pending state for each root. */
+    createPending?: { path: string; reason: string }[]
     roots: string[]
     reason?: string
   }
@@ -1147,7 +1148,7 @@ type RawUserStatus = {
   seclogon?: string
   /** Absent from an `srt-win` that keeps no grants between sessions. */
   persistent_grants?: {
-    create_pending?: string[]
+    create_pending: { path: string; reason: string }[]
     state: string
     roots?: string[]
     reason?: string
@@ -1242,7 +1243,34 @@ const SECLOGON_STATES: readonly string[] = [
   'cannot-read',
 ] satisfies WindowsSeclogonState[]
 
-function mapUserStatus(raw: RawUserStatus): WindowsSandboxUserStatus {
+function mapUserStatus(
+  raw: RawUserStatus,
+  subcommand: 'user' | 'status' = 'user',
+): WindowsSandboxUserStatus {
+  const pending = raw.persistent_grants?.create_pending
+  if (raw.persistent_grants) {
+    const command = subcommand === 'user' ? 'user status' : 'status'
+    const field = 'persistent_grants.create_pending'
+    if (!Array.isArray(pending)) {
+      throw new WindowsSandboxError(
+        'srt_win_bad_json',
+        `srt-win ${command}: ${field} must be an array of {path, reason} objects`,
+        subcommand,
+      )
+    }
+    for (const [i, entry] of pending.entries()) {
+      if (
+        typeof entry?.path !== 'string' ||
+        typeof entry?.reason !== 'string'
+      ) {
+        throw new WindowsSandboxError(
+          'srt_win_bad_json',
+          `srt-win ${command}: ${field}[${i}] must be an object with string fields path and reason (received ${entry === null ? 'null' : typeof entry})`,
+          subcommand,
+        )
+      }
+    }
+  }
   return {
     provisioned: raw.user.exists,
     ...(raw.user.sid && { sid: raw.user.sid }),
@@ -1273,9 +1301,7 @@ function mapUserStatus(raw: RawUserStatus): WindowsSandboxUserStatus {
           state:
             raw.persistent_grants.state === 'present' ? 'present' : 'unknown',
           roots: raw.persistent_grants.roots ?? [],
-          ...(raw.persistent_grants.create_pending?.length && {
-            createPending: raw.persistent_grants.create_pending,
-          }),
+          ...(pending?.length && { createPending: pending }),
           ...(raw.persistent_grants.reason && {
             reason: raw.persistent_grants.reason,
           }),
@@ -1350,7 +1376,7 @@ export function checkWindowsSandboxStatus(
   const raw = runSrtWinJson<{ user: RawUserStatus; wfp: RawWfpStatus }>(args, {
     srtWin: opts.srtWin,
   })
-  return { user: mapUserStatus(raw.user), wfp: mapWfpStatus(raw.wfp) }
+  return { user: mapUserStatus(raw.user, 'status'), wfp: mapWfpStatus(raw.wfp) }
 }
 
 /** Async twin of {@link checkWindowsSandboxStatus}. */
@@ -1363,7 +1389,7 @@ export async function checkWindowsSandboxStatusAsync(
     user: RawUserStatus
     wfp: RawWfpStatus
   }>(args, { srtWin: opts.srtWin })
-  return { user: mapUserStatus(raw.user), wfp: mapWfpStatus(raw.wfp) }
+  return { user: mapUserStatus(raw.user, 'status'), wfp: mapWfpStatus(raw.wfp) }
 }
 
 /**
@@ -2635,7 +2661,8 @@ export function uninstallWindowsSandbox(
  * {@link normalizePathForSandbox} chokepoint (Linux/macOS parity:
  * point-in-time expansion at session initialize, not per-exec).
  * Glob patterns are expanded; non-glob paths are normalized and
- * returned 1:1. Directory targets are accepted — the additive
+ * returned by their final local names (long names, junctions resolved).
+ * Directory targets are accepted — the additive
  * sandbox-user ACE carries `(OI)(CI)` so it covers the subtree.
  *
  * Missing literal paths are dropped for `mode: 'grant'` (a grant on
@@ -2671,6 +2698,14 @@ export function expandWindowsFsPaths(
   patterns: readonly FilesystemPathEntry[],
   opts?: { mode?: 'grant' | 'deny' },
 ): string[] {
+  return expandWindowsPaths(patterns, opts?.mode ?? 'grant')
+}
+
+function expandWindowsPaths(
+  patterns: readonly FilesystemPathEntry[],
+  mode: 'grant' | 'deny',
+  spellings?: Map<string, string>,
+): string[] {
   const out = new Set<string>()
   for (const entry of patterns) {
     const marked = typeof entry !== 'string'
@@ -2696,7 +2731,7 @@ export function expandWindowsFsPaths(
     const candidates = isGlob
       ? [
           ...expandGlobPattern(norm, { caseInsensitive: true }),
-          ...literalReadings(raw, opts?.mode === 'deny' ? 'deny' : 'allow', {
+          ...literalReadings(raw, mode === 'deny' ? 'deny' : 'allow', {
             isPattern: containsGlobCharsWin,
           }).flatMap(reading =>
             reading.glob
@@ -2714,12 +2749,17 @@ export function expandWindowsFsPaths(
         // normalizePathForSandbox (path.resolve) strips the
         // trailing separator (the dir-leaf signal — see doc);
         // re-apply it from the raw input.
-        if (opts?.mode === 'deny' && !isGlob) {
-          out.add(/[\\/]$/.test(raw) && !/[\\/]$/.test(c) ? c + '\\' : c)
+        if (mode === 'deny' && !isGlob) {
+          const dest = windowsDenyName(c)
+          out.add(
+            /[\\/]$/.test(raw) && !/[\\/]$/.test(dest) ? dest + '\\' : dest,
+          )
         }
         continue
       }
-      out.add(c)
+      const target = windowsTarget(c)
+      if (target !== c) spellings?.set(c, target)
+      out.add(target)
     }
   }
   return [...out]
@@ -2770,6 +2810,39 @@ function resolveWindowsPath(p: string): ResolvedWindowsPath {
   }
 }
 
+// Send the final DOS path with its on-disk case. Only comparison keys
+// are case-folded. An existing local target must resolve, or we cannot
+// know that the path we checked is the one we are asking Rust to grant.
+function windowsTarget(p: string): string {
+  const target = resolveWindowsPath(p)
+  if (target.state === 'unprobed') return p
+  if (target.state !== 'resolved') {
+    throw new Error(
+      `Cannot resolve Windows path '${p}': ${target.state === 'error' ? target.code : 'not found'}`,
+    )
+  }
+  return stripExtendedPathPrefix(target.path)
+}
+
+// A missing deny has no final name yet. Resolve the existing parent
+// before appending its missing components. Never probe a share here.
+function windowsDenyName(p: string): string {
+  if (process.platform !== 'win32' || isUnprobedWindowsPath(p)) return p
+  const tail: string[] = []
+  let dir = p
+  while (true) {
+    const parent = path.dirname(dir)
+    if (parent === dir) return p
+    tail.unshift(path.basename(dir))
+    const resolved = resolveWindowsPath(parent)
+    if (resolved.state === 'resolved')
+      return path.join(stripExtendedPathPrefix(resolved.path), ...tail)
+    if (resolved.state !== 'absent')
+      throw new Error(`Cannot resolve Windows deny parent '${parent}'`)
+    dir = parent
+  }
+}
+
 /**
  * `p` for comparison with another path: links, junctions, 8.3 names and
  * the case on disk are resolved, as `srt-win` resolves a path it is given.
@@ -2780,16 +2853,57 @@ function windowsPathKey(p: string): string {
 
 /** {@link windowsPathKey} from a look at the path already taken. */
 function windowsPathKeyOf(p: string, resolved: ResolvedWindowsPath): string {
+  return windowsNameKey(resolved.state === 'resolved' ? resolved.path : p)
+}
+
+// Compare the already selected target without resolving an alias again.
+function windowsNameKey(p: string): string {
   return normalizeCaseForComparison(
     path.win32
-      .normalize(
-        stripExtendedPathPrefix(
-          resolved.state === 'resolved' ? resolved.path : p,
-        ),
-      )
+      .normalize(stripExtendedPathPrefix(p))
       .replace(/\\/g, '/')
       .replace(/\/+$/, ''),
   )
+}
+
+/** Creation roots name existing directories, never patterns. Check the
+ * same expanded grants that the session will use, before deny ranking. */
+export function expandWindowsWriteGrants(
+  write: readonly FilesystemPathEntry[],
+  create: readonly string[] = [],
+) {
+  // A write beneath a write deny becomes a read grant. Keep its input
+  // name for the same redirection check as an explicit read grant.
+  const spellings = new Map<string, string>()
+  const allowWrite = expandWindowsPaths(write, 'grant', spellings)
+  if (!create.length) return { allowWrite, spellings }
+
+  const writes = new Set(allowWrite.map(windowsNameKey))
+  const dirs = new Map<string, string>()
+  for (const root of create) {
+    // A missing allowWrite can be dropped. Silently losing a requested
+    // creation root would start the session without the requested grant.
+    const [dir] = expandWindowsFsPaths([{ path: root, literal: true }], {
+      mode: 'grant',
+    })
+    // UNC literals stay unprobed here. srt-win validates them at grant time.
+    if (!dir || (!isUncPath(dir) && !fs.statSync(dir).isDirectory())) {
+      throw new Error('allowCreate requires an existing directory: ' + root)
+    }
+    const key = windowsNameKey(dir)
+    if (writes.has(key)) {
+      throw new Error('allowCreate and allowWrite cannot share a path: ' + root)
+    }
+    dirs.set(key, dir)
+  }
+  return { allowWrite, allowCreate: [...dirs.values()], spellings }
+}
+
+export function expandWindowsReadGrants(
+  read: readonly FilesystemPathEntry[],
+  spellings: Map<string, string>,
+): string[] {
+  return expandWindowsPaths(read, 'grant', spellings)
 }
 
 /** The one of `dirs` that a path is, or lies beneath. */
@@ -2833,6 +2947,8 @@ export function windowsGrantsBeneathDenies(
 
 /** What `srt-win` is handed: see {@link rankWindowsFsAccess}. */
 export interface WindowsFsAccessSet {
+  /** Original name and checked target, for Rust's live read-grant guard. */
+  readSpellings?: [string, string][]
   grantCreate?: string[]
   grantRead: string[]
   grantWrite: string[]
@@ -3270,6 +3386,7 @@ export function grantWindowsAcl(opts: WindowsAclGrantOptions): void {
  */
 export async function grantWindowsAclPersistent(
   opts: WindowsAclGrantOptions & {
+    readSpellings?: readonly [string, string][]
     create?: readonly string[]
     denyRead: readonly string[]
     denyWrite: readonly string[]
@@ -3280,6 +3397,7 @@ export async function grantWindowsAclPersistent(
     read: opts.read,
     write: opts.write,
     ...(opts.create?.length && { create: opts.create }),
+    ...(opts.readSpellings?.length && { readSpellings: opts.readSpellings }),
     denyRead: opts.denyRead,
     denyWrite: opts.denyWrite,
   })

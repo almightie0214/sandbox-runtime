@@ -135,6 +135,10 @@ CREATE TABLE IF NOT EXISTS create_children (
   root TEXT NOT NULL REFERENCES create_roots(canonical_path) ON DELETE CASCADE,
   name TEXT NOT NULL, file_id INTEGER NOT NULL, PRIMARY KEY(root, name)
 );
+CREATE TABLE IF NOT EXISTS create_cleanup_errors (
+  root TEXT PRIMARY KEY REFERENCES create_roots(canonical_path) ON DELETE CASCADE,
+  reason TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS persistent_roots (
   canonical_path TEXT PRIMARY KEY,
   file_id        BLOB NOT NULL,
@@ -854,6 +858,14 @@ pub(crate) fn open_memory_db_for_tests() -> Connection {
     .expect("in-memory session database")
 }
 
+#[cfg(test)]
+pub(crate) fn locked_for_tests() -> Locked {
+    Locked {
+        conn: open_memory_db_for_tests(),
+        holder_pid: HolderPid(std::process::id()),
+    }
+}
+
 /// The machine-wide store dir: `%ProgramData%\theora-sandbox` —
 /// since the move of credential/marker/identity/CA-record/ambient
 /// state to `HKLM\SOFTWARE\theora-sandbox` ([`crate::reg`]), this
@@ -914,6 +926,23 @@ pub fn with_init_lock<R>(
     let mut locked = Locked { conn, holder_pid };
     let out = f(&mut locked)?;
     Ok((out, report))
+}
+
+/// A persistent grant reaps dead holders as usual. Defer creation cleanup
+/// until preflight has the canonical roots, under this same lock.
+pub(crate) fn with_grant_lock<R>(
+    holder: HolderPid,
+    persistent: bool,
+    f: impl FnOnce(&mut Locked) -> Result<R>,
+) -> Result<(R, RecoveryReport)> {
+    if !persistent {
+        return with_init_lock(holder, false, f);
+    }
+    with_init_lock_unrecovered(holder, |db| {
+        let report = recover_sessions(db.conn(), false)?;
+        crate::persist::replay_pending(db.conn());
+        Ok((f(db)?, report))
+    })
 }
 
 /// [`with_init_lock`] WITHOUT crash recovery, for a command that only
@@ -1192,6 +1221,15 @@ impl Locked {
     /// command, is ending). The broker row goes with the last hold of
     /// any kind.
     pub fn release_kept(&self) -> Result<()> {
+        // Only these roots can lose their last holder here. An unrelated
+        // cleanup failure must not make this revoke fail and hold its denies.
+        let released = query_vec(
+            &self.conn,
+            "SELECT canonical_path FROM ace_holders JOIN create_roots USING(canonical_path)
+             WHERE pid=? AND kind='kept_root'",
+            [self.holder_pid.0],
+            |row| row.get(0),
+        )?;
         self.conn
             .execute(
                 "DELETE FROM ace_holders WHERE pid = ?1 AND kind IN ('kept_root', 'profile')",
@@ -1201,7 +1239,7 @@ impl Locked {
         if self.my_ace_holds(None)?.is_empty() {
             self.unregister_broker()?;
         }
-        crate::create::retry_unheld(&self.conn)
+        crate::create::retry_roots(&self.conn, released)
     }
 
     /// The live sessions, other than the holder's own, that run on a
@@ -1372,6 +1410,21 @@ impl Locked {
             }
             Ok((witnesses, failed))
         })
+    }
+
+    /// The caller sends the final path for the grant. Also check the name
+    /// it resolved, both for changes since then and against live grants.
+    pub(crate) fn check_read_alias(&self, name: &str, target: &str) -> Result<()> {
+        let resolve = |p: &str| {
+            path_id::canonicalize_path(p)
+                .map(|(path, _)| path)
+                .map_err(|e| anyhow!("cannot resolve read path '{p}': {e}"))
+        };
+        let canonical = resolve(name)?;
+        if canonical != resolve(target)? {
+            bail!("read path '{name}' no longer resolves to '{target}'");
+        }
+        self.check_read_spelling(name, &canonical)
     }
 
     /// Canonicalization would otherwise follow a newly substituted
@@ -2027,11 +2080,15 @@ fn release_hold(
 
 /// Release the holds of dead brokers, then prune them. Each hold is
 /// its own transaction ([`release_hold`]).
-fn crash_recovery(conn: &Connection, force: bool) -> Result<RecoveryReport> {
+fn recover_sessions(conn: &Connection, force: bool) -> Result<RecoveryReport> {
     // Identity comes from the validated machine-store read, never
     // from raw rows: the session DB is user-writable.
     let sb = crate::install::read_setup()?.map(|s| s.sandbox_user_sid);
-    let report = recover_with(conn, sb.as_deref(), &DISK, force)?;
+    recover_with(conn, sb.as_deref(), &DISK, force)
+}
+
+fn crash_recovery(conn: &Connection, force: bool) -> Result<RecoveryReport> {
+    let report = recover_sessions(conn, force)?;
     // Persistent-grant DACL writes that were started and not seen to
     // finish (they have no holder, so nothing above covers them).
     if let Err(e) = crate::create::retry_unheld(conn) {
@@ -2448,16 +2505,7 @@ mod tests {
     /// stamp (those are integration-tested via the G-rows in
     /// smoke-exec.ps1).
     fn with_mem_db<R>(f: impl FnOnce(&mut Locked) -> R) -> R {
-        let conn = open_db_at(
-            std::path::Path::new(":memory:"),
-            SESSION_SCHEMA_SQL,
-            SESSION_SCHEMA_VERSION,
-        )
-        .unwrap();
-        let mut db = Locked {
-            conn,
-            holder_pid: HolderPid(std::process::id()),
-        };
+        let mut db = locked_for_tests();
         f(&mut db)
     }
 
@@ -2598,6 +2646,7 @@ mod tests {
                 .ensure_ace(&canon, SbAce::Grant(acl::GrantMask::ReadOnly), sid)
                 .unwrap();
             db.check_read_spelling(&short, &canon).unwrap();
+            db.check_read_alias(&short, &canon).unwrap();
             std::fs::rename(&tool, root.join("old")).unwrap();
             let result = std::process::Command::new("cmd.exe")
                 .args(["/d", "/c", "mklink", "/J"])
@@ -2608,6 +2657,22 @@ mod tests {
             assert!(result.status.success());
             let (redirected, _) = path_id::canonicalize_path(raw.to_str().unwrap()).unwrap();
             assert_ne!(canon, redirected);
+            // The alias changed after expansion, or was already pointing
+            // at the replacement when the caller expanded it.
+            let target = other.join("worker.exe");
+            let moved = root.join("old").join("worker.exe");
+            assert!(
+                db.check_read_alias(&short, moved.to_str().unwrap())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no longer resolves")
+            );
+            assert!(
+                db.check_read_alias(&short, target.to_str().unwrap())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("redirected path")
+            );
             for spelling in [raw.to_str().unwrap(), short.as_str(), canon.as_str()] {
                 let err = db.check_read_spelling(spelling, &redirected).unwrap_err();
                 assert!(err.to_string().contains(spelling), "{err:#}");

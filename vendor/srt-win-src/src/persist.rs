@@ -470,7 +470,7 @@ fn prune_gone(conn: &Connection) -> Result<()> {
 /// `{state, roots, reason?}` for `srt-win user status`: `none` when
 /// the ordinary token may be used, `present` when the marker lists
 /// roots, `unknown` otherwise.
-pub fn status_json() -> serde_json::Value {
+pub fn status_json() -> Result<serde_json::Value> {
     let mut m = read_marker().unwrap_or_default();
     let mut db = db_roots_ro();
     let marked: std::collections::HashSet<_> = m.roots.iter().map(|r| &r.path).collect();
@@ -492,7 +492,8 @@ pub fn status_json() -> serde_json::Value {
         m = read_marker().unwrap_or_default();
         db = db_roots_ro();
     }
-    let create_pending = crate::create::pending(&m);
+    let create_pending =
+        crate::create::pending(&m).context("cannot read persistent_grants.create_pending")?;
     let mut roots: Vec<String> = m.roots.into_iter().map(|r| r.path).collect();
     for p in db.into_iter().flatten() {
         if !roots.contains(&p) {
@@ -502,20 +503,22 @@ pub fn status_json() -> serde_json::Value {
     // Grants waiting for an absent volume: listed, and no reason to
     // refuse the ordinary token until the volume is back.
     let pending: Vec<String> = m.pending.into_iter().map(|p| p.path).collect();
-    match write_grant_block_reason().or_else(|| {
-        (!roots.is_empty()).then(|| "write roots recorded in session database".to_owned())
-    }) {
-        None => {
-            serde_json::json!({ "state": "none", "roots": roots, "pending": pending, "create_pending": create_pending })
-        }
-        Some(reason) => serde_json::json!({
-            "state": if roots.is_empty() { "unknown" } else { "present" },
-            "roots": roots,
-            "pending": pending,
-            "create_pending": create_pending,
-            "reason": reason,
-        }),
-    }
+    Ok(
+        match write_grant_block_reason().or_else(|| {
+            (!roots.is_empty()).then(|| "write roots recorded in session database".to_owned())
+        }) {
+            None => {
+                serde_json::json!({ "state": "none", "roots": roots, "pending": pending, "create_pending": create_pending })
+            }
+            Some(reason) => serde_json::json!({
+                "state": if roots.is_empty() { "unknown" } else { "present" },
+                "roots": roots,
+                "pending": pending,
+                "create_pending": create_pending,
+                "reason": reason,
+            }),
+        },
+    )
 }
 
 // ─── Identities ─────────────────────────────────────────────────────
@@ -2315,6 +2318,156 @@ mod tests {
         assert_eq!(stored_security(&root), before);
         assert_eq!(counts.0, acl::write_counts().0);
         t.assert_empty();
+    }
+
+    #[test]
+    fn creation_status_rejects_a_missing_cleanup_errors_table() {
+        let conn = crate::state_db::open_memory_db_for_tests();
+        conn.execute("DROP TABLE create_cleanup_errors", [])
+            .unwrap();
+        let path = String::from(r"\\?\C:\work");
+        let err = crate::create::pending_in(&conn, &[&path], |_, _| false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid session database schema for create_cleanup_errors")
+        );
+    }
+
+    #[test]
+    fn creation_cleanup_only_blocks_overlapping_grants_and_retries_them() {
+        use crate::create::{forget, grant_one, pending_in, preflight, recorded};
+        let t = creation_scratch();
+        let db = crate::state_db::locked_for_tests();
+        let conn = db.conn();
+        let a = format!(r"{}\work", t.root);
+        let sub = format!(r"{a}\child");
+        let b = format!(r"{}\work-old", t.root);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        grant_one(conn, &t.ids, &a).unwrap();
+
+        // A new file carrying the sandbox SID needs cleanup, but its
+        // OWNER RIGHTS entry withholds WRITE_DAC. DELETE is still allowed.
+        let file = format!(r"{a}\locked");
+        std::fs::write(&file, b"new").unwrap();
+        let sandbox = t.ids.sandbox_user_sid.as_deref().unwrap();
+        let real = &t.ids.real_user_sid;
+        acl::set_path_dacl_from_sddl(
+            &file,
+            &format!("D:P(A;;0x1301bf;;;S-1-3-4)(A;;0x1301bf;;;{real})(A;;FR;;;{sandbox})"),
+            "lock new file",
+        )
+        .unwrap();
+        assert!(
+            forget(conn, &a)
+                .unwrap_err()
+                .is::<crate::create::CleanupAccessDenied>()
+        );
+
+        // A common text prefix is not a shared path component.
+        preflight(&db, std::slice::from_ref(&b), &[]).unwrap();
+        crate::create::grant(&db, &t.ids, std::slice::from_ref(&b)).unwrap();
+        db.hold_kept(std::slice::from_ref(&b), None).unwrap();
+        // A new holder can share B. A live holder is not a cleanup request.
+        preflight(&db, std::slice::from_ref(&b), &[]).unwrap();
+        assert_eq!(pending_in(conn, &[&a, &b], |_, _| true).unwrap().len(), 1);
+        assert!(recorded(conn, &a).unwrap() && recorded(conn, &b).unwrap());
+        let pending = pending_in(conn, &[&a, &b], |_, _| false).unwrap();
+        let json = serde_json::to_value(pending).unwrap();
+        assert_eq!(json[0]["path"], a);
+        assert!(json[0]["reason"].as_str().unwrap().contains(&file));
+        assert_eq!(json[1]["path"], b);
+        assert!(!json[1]["reason"].as_str().unwrap().contains(&file));
+        db.release_kept().unwrap();
+        assert!(!recorded(conn, &b).unwrap() && recorded(conn, &a).unwrap());
+
+        for root in [&a, &sub, &t.root] {
+            for write in [false, true] {
+                let paths = std::slice::from_ref(root);
+                let failed = if write {
+                    preflight(&db, &[], paths)
+                } else {
+                    preflight(&db, paths, &[])
+                }
+                .unwrap_err();
+                assert!(failed.is::<crate::create::CleanupAccessDenied>());
+                let msg = format!("{failed:#}");
+                assert!(
+                    msg.contains(&a) && msg.contains(&file) && msg.contains("access denied"),
+                    "{msg}"
+                );
+            }
+        }
+
+        // Once the failure is resolved a disjoint start still leaves A
+        // alone. An overlapping start retries and can take a fresh grant.
+        std::fs::remove_file(&file).unwrap();
+        preflight(&db, &[], std::slice::from_ref(&b)).unwrap();
+        assert!(recorded(conn, &a).unwrap());
+        preflight(&db, std::slice::from_ref(&sub), &[]).unwrap();
+        assert!(!recorded(conn, &a).unwrap());
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM create_cleanup_errors", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        grant_one(conn, &t.ids, &sub).unwrap();
+        forget(conn, &sub).unwrap();
+        assert!(crate::create::paths(conn).unwrap().is_empty());
+        assert!(read_marker().unwrap().roots.is_empty());
+    }
+
+    #[test]
+    fn creation_above_and_below_a_write_grant_preserves_its_access_entries() {
+        let t = creation_scratch();
+        let parent = &t.root;
+        let repo = format!(r"{parent}\child");
+        let output = format!(r"{repo}\output");
+        let old = format!(r"{output}\old");
+        let git = format!(r"{repo}\.git");
+        let sibling = format!(r"{parent}\other");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir(&git).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+
+        // Match acl grant: apply the write and deny before the creation grants.
+        apply_checked(
+            &t.conn,
+            &t.ids,
+            std::slice::from_ref(&repo),
+            &[(git.clone(), SbAce::Deny(acl::DenyMask::WriteDeny))],
+        )
+        .unwrap();
+        let (_, write_cap) = root_row(&t.conn, &repo).unwrap().unwrap();
+        for create in [parent, &output] {
+            crate::create::grant_one(&t.conn, &t.ids, create).unwrap();
+            let (_, cap) = crate::create::capability(&t.conn, create).unwrap().unwrap();
+            assert!(acl::allows_more_than_read(
+                &acl::read_aces(create).unwrap(),
+                &cap
+            ));
+        }
+        for path in [&repo, &output, &old] {
+            let aces = acl::read_aces(path).unwrap();
+            assert!(
+                acl::allows_more_than_read(&aces, &write_cap),
+                "{path}: {aces:?}"
+            );
+        }
+        assert!(!acl::allows_more_than_read(
+            &acl::read_aces(&sibling).unwrap(),
+            t.ids.group_sid.as_ref().unwrap()
+        ));
+        assert!(acl::read_aces(&git).unwrap().iter().any(|a| a.deny
+            && Some(&a.sid) == t.ids.group_sid.as_ref()
+            && a.mask & windows::Win32::Storage::FileSystem::FILE_ADD_FILE.0 != 0));
+
+        crate::create::forget(&t.conn, &output).unwrap();
+        crate::create::forget(&t.conn, parent).unwrap();
+        forget_one(&t.conn, &t.ids, &repo, false).unwrap();
+        let marker = read_marker().unwrap();
+        assert!(marker.roots.is_empty() && marker.pending.is_empty());
     }
 
     #[test]
