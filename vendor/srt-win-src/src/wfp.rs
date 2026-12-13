@@ -11,7 +11,7 @@
 //!
 //!   - **PERMIT loopback** (weight [`W_LOOPBACK`]) —
 //!     `IP_REMOTE_ADDRESS` is `127.0.0.0/8` (v4) / `::1` (v6) **and**
-//!     `IP_REMOTE_PORT` is in `[low, high]` (default 60180–60435). No
+//!     `IP_REMOTE_PORT` is in `[low, high]` (default 48896–49151). No
 //!     user condition. The sandboxed child reaches the host proxies —
 //!     which on Windows bind inside this range — but not arbitrary
 //!     loopback listeners. (Linux/macOS restrict the child to exactly
@@ -85,12 +85,12 @@ use windows::core::{GUID, PCWSTR, PWSTR};
 /// theirs. {62056549-39a5-4ffc-a215-81c62fc84555}
 pub const DEFAULT_SUBLAYER_GUID: GUID = GUID::from_u128(0x62056549_39a5_4ffc_a215_81c62fc84555);
 
-/// Default loopback port range for the PERMIT filter. The JS mux
+/// Preferred loopback port range for the PERMIT filter. The JS mux
 /// proxy (front-end + http backend) binds inside this range on
 /// Windows so the sandboxed child can reach it. 256 ports leave
 /// headroom for both listeners and for `EADDRINUSE` retries.
 /// Overridable via `--proxy-port-range`.
-pub const DEFAULT_PROXY_PORT_RANGE: (u16, u16) = (60180, 60435);
+pub const DEFAULT_PROXY_PORT_RANGE: (u16, u16) = (48896, 49151);
 
 const FILTER_TOOL: &str = "theora-srt-win";
 
@@ -775,6 +775,9 @@ pub struct WfpStatus {
     pub filters: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port_range: Option<[u16; 2]>,
+    /// Current machine setting, checked against the installed permit on session start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_port_range: Option<[u16; 2]>,
     /// Whether the set opens loopback: read from the filters when
     /// elevated, else from the install record.
     pub allow_loopback: bool,
@@ -897,6 +900,7 @@ pub fn filter_status(sublayer: &GUID) -> Result<WfpStatus> {
         state: if have_block { "installed" } else { "absent" },
         filters: tags.len(),
         port_range,
+        dynamic_port_range: None,
         allow_loopback: tags_open_loopback(&tags),
         loopback_notice: None,
         user_sid,
@@ -909,6 +913,7 @@ fn cannot_read(e: anyhow::Error) -> WfpStatus {
         state: "cannot-read",
         filters: 0,
         port_range: None,
+        dynamic_port_range: None,
         allow_loopback: false,
         loopback_notice: None,
         user_sid: None,
@@ -924,7 +929,7 @@ fn cannot_read(e: anyhow::Error) -> WfpStatus {
 pub fn parse_port_range(s: &str) -> Result<(u16, u16)> {
     let (lo_s, hi_s) = s
         .split_once('-')
-        .ok_or_else(|| anyhow!("expected LOW-HIGH (e.g. 60180-60435)"))?;
+        .ok_or_else(|| anyhow!("expected LOW-HIGH (e.g. 48896-49151)"))?;
     let lo: u16 = lo_s
         .trim()
         .parse()
@@ -1007,13 +1012,13 @@ mod tests {
 
     #[test]
     fn filter_list_with_loopback_closed_is_the_two_filter_set() {
-        let specs = filter_specs((60180, 60435), false);
+        let specs = filter_specs((48896, 49151), false);
         assert_eq!(
             specs.iter().map(|s| s.kind).collect::<Vec<_>>(),
             ["permit-loopback-user", "block-user"]
         );
-        assert_eq!(specs[0].shape, FilterShape::PermitLoopback((60180, 60435)));
-        assert_eq!(specs[0].port_range(), Some((60180, 60435)));
+        assert_eq!(specs[0].shape, FilterShape::PermitLoopback((48896, 49151)));
+        assert_eq!(specs[0].port_range(), Some((48896, 49151)));
         assert_eq!(specs[1].shape, FilterShape::BlockUser);
         assert_eq!(specs[1].port_range(), None);
         assert_eq!(filter_count(false), 4);
@@ -1021,8 +1026,8 @@ mod tests {
 
     #[test]
     fn filter_list_with_loopback_open_adds_exactly_one_permit() {
-        let closed = filter_specs((60180, 60435), false);
-        let open = filter_specs((60180, 60435), true);
+        let closed = filter_specs((48896, 49151), false);
+        let open = filter_specs((48896, 49151), true);
         assert_eq!(
             open.iter().map(|s| s.kind).collect::<Vec<_>>(),
             ["permit-loopback-user", "permit-loopback-open", "block-user"]
@@ -1133,6 +1138,7 @@ mod tests {
             state,
             filters: 0,
             port_range: None,
+            dynamic_port_range: None,
             allow_loopback: false,
             loopback_notice: None,
             user_sid: None,
@@ -1151,8 +1157,8 @@ mod tests {
         let bk = FilterTag::user("block-user", sid, None);
         assert_eq!(bk.user_sid.as_deref(), Some(sid));
         assert_eq!(bk.port_range, None);
-        let lb = FilterTag::user("permit-loopback-user", sid, Some((60180, 60435)));
-        assert_eq!(lb.port_range, Some([60180, 60435]));
+        let lb = FilterTag::user("permit-loopback-user", sid, Some((48896, 49151)));
+        assert_eq!(lb.port_range, Some([48896, 49151]));
         // Round-trips through JSON.
         let back: FilterTag = serde_json::from_slice(&lb.to_blob_bytes()).unwrap();
         assert_eq!(back, lb);
@@ -1179,15 +1185,15 @@ mod tests {
 
     #[test]
     fn parse_port_range_ok() {
-        assert_eq!(parse_port_range("60180-60435").unwrap(), (60180, 60435));
+        assert_eq!(parse_port_range("48896-49151").unwrap(), (48896, 49151));
         assert_eq!(parse_port_range(" 1 - 1 ").unwrap(), (1, 1));
         assert_eq!(parse_port_range("1-65535").unwrap(), (1, 65535));
     }
 
     #[test]
     fn parse_port_range_rejects() {
-        assert!(parse_port_range("60435-60180").is_err()); // low>high
-        assert!(parse_port_range("60180").is_err()); // no dash
+        assert!(parse_port_range("49151-48896").is_err()); // low>high
+        assert!(parse_port_range("48896").is_err()); // no dash
         assert!(parse_port_range("a-b").is_err()); // not u16
         assert!(parse_port_range("0-65536").is_err()); // overflow
         assert!(parse_port_range("0-9").is_err()); // port 0

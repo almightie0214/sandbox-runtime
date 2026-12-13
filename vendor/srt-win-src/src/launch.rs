@@ -856,28 +856,28 @@ mod tests {
         let entries = merged(
             &[("SystemRoot", r"C:\Windows")],
             &[
-                ("HTTP_PROXY", "http://localhost:60180"),
-                ("HTTPS_PROXY", "http://localhost:60180"),
-                ("http_proxy", "http://localhost:60180"),
-                ("https_proxy", "http://localhost:60180"),
-                ("ALL_PROXY", "http://localhost:60180"),
-                ("all_proxy", "http://localhost:60180"),
-                ("GRPC_PROXY", "http://localhost:60180"),
-                ("grpc_proxy", "http://localhost:60180"),
-                ("FTP_PROXY", "socks5h://localhost:60181"),
-                ("ftp_proxy", "socks5h://localhost:60181"),
-                ("RSYNC_PROXY", "localhost:60181"),
+                ("HTTP_PROXY", "http://localhost:48896"),
+                ("HTTPS_PROXY", "http://localhost:48896"),
+                ("http_proxy", "http://localhost:48896"),
+                ("https_proxy", "http://localhost:48896"),
+                ("ALL_PROXY", "http://localhost:48896"),
+                ("all_proxy", "http://localhost:48896"),
+                ("GRPC_PROXY", "http://localhost:48896"),
+                ("grpc_proxy", "http://localhost:48896"),
+                ("FTP_PROXY", "socks5h://localhost:48897"),
+                ("ftp_proxy", "socks5h://localhost:48897"),
+                ("RSYNC_PROXY", "localhost:48897"),
             ],
         );
         assert_eq!(entries.len(), 7, "{entries:?}");
         for name in ["http_proxy", "https_proxy", "all_proxy", "grpc_proxy"] {
-            assert_eq!(value_of(&entries, name), Some("http://localhost:60180"));
+            assert_eq!(value_of(&entries, name), Some("http://localhost:48896"));
         }
         assert_eq!(
             value_of(&entries, "ftp_proxy"),
-            Some("socks5h://localhost:60181")
+            Some("socks5h://localhost:48897")
         );
-        assert_eq!(value_of(&entries, "RSYNC_PROXY"), Some("localhost:60181"));
+        assert_eq!(value_of(&entries, "RSYNC_PROXY"), Some("localhost:48897"));
     }
 
     #[test]
@@ -905,7 +905,7 @@ mod tests {
     fn env_other_names_keep_their_spelling_and_get_no_second_one() {
         let over = [
             ("NODE_USE_ENV_PROXY", "1"),
-            ("DOCKER_HTTP_PROXY", "http://localhost:60180"),
+            ("DOCKER_HTTP_PROXY", "http://localhost:48896"),
             ("Foo_Proxy", "x"),
             ("HTTP_PROXYX", "x"),
             ("PATH", r"C:\Windows"),
@@ -928,7 +928,7 @@ mod tests {
             ],
             &[
                 ("PATH", r"C:\Windows"),
-                ("https_proxy", "http://localhost:60180"),
+                ("https_proxy", "http://localhost:48896"),
                 ("NODE_USE_ENV_PROXY", "0"),
             ],
         );
@@ -936,7 +936,7 @@ mod tests {
         assert_eq!(value_of(&entries, "PATH"), Some(r"C:\Windows"));
         assert_eq!(
             value_of(&entries, "https_proxy"),
-            Some("http://localhost:60180")
+            Some("http://localhost:48896")
         );
         assert_eq!(value_of(&entries, "NODE_USE_ENV_PROXY"), Some("0"));
         assert_eq!(value_of(&entries, "TEMP"), Some(r"C:\Users\sandbox\Temp"));
@@ -970,7 +970,7 @@ mod tests {
                 ("NODE_USE_ENV_PROXY", "1"),
                 ("node_use_env_proxy", ""),
                 ("HTTPS_PROXY", "http://masked"),
-                ("https_proxy", "http://localhost:60180"),
+                ("https_proxy", "http://localhost:48896"),
             ],
         );
         assert_eq!(
@@ -978,7 +978,7 @@ mod tests {
             vec![
                 (
                     "https_proxy".to_string(),
-                    "http://localhost:60180".to_string()
+                    "http://localhost:48896".to_string()
                 ),
                 ("node_use_env_proxy".to_string(), String::new()),
             ]

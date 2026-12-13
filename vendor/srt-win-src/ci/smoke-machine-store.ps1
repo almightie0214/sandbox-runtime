@@ -31,7 +31,7 @@ $ErrorActionPreference = 'Stop'
 
 # Fixed test-only sublayer; referenced by cleanup.ps1.
 $Sublayer  = '16fb9ab7-82e6-43db-b438-7e5d9abd221d'
-$PortRange = '60180-60435'
+$PortRange = '48896-49151'
 
 function Run { param([string[]] $argv)
   & $Exe @argv

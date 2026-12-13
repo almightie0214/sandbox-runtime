@@ -204,7 +204,7 @@ async function main(): Promise<void> {
     .option('--sublayer-guid <guid>', 'WFP sublayer GUID')
     .option(
       '--proxy-port-range <lo-hi>',
-      'loopback PERMIT port range (e.g. 60180-60435)',
+      'loopback PERMIT port range (e.g. 48896-49151)',
     )
     .option(
       '--allow-loopback',

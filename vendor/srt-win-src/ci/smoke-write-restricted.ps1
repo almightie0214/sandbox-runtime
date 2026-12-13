@@ -23,9 +23,9 @@ $ErrorActionPreference = 'Stop'
 
 # Fixed test-only sublayer; referenced by cleanup.ps1.
 $Sublayer  = 'db91c9db-0a83-4a58-8cfc-92f106c905fb'
-$PortRange = '60180-60435'
-$PortLo    = 60180
-$PortHi    = 60435
+$PortRange = '48896-49151'
+$PortLo    = 48896
+$PortHi    = 49151
 
 # Absolute: sandboxed children run these binaries and do not share our cwd.
 $ExeAbs = (Resolve-Path $Exe).Path
@@ -78,16 +78,8 @@ function Bind-Listener { param([int[]] $Candidates)
   }
   throw "no free port among: $($Candidates -join ',')"
 }
-# An ephemeral loopback listener OUTSIDE the WFP permit range.
 function Bind-OutOfRange {
-  do {
-    $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-    $l.Start()
-    $p = $l.LocalEndpoint.Port
-    $inPermit = $p -ge $PortLo -and $p -le $PortHi
-    if ($inPermit) { $l.Stop() }
-  } while ($inPermit)
-  return $l
+  return Bind-Listener (($PortLo - 1)..($PortLo - 256))
 }
 
 # The broker forwards only what it is told via --env, so pass PATH/PATHEXT.

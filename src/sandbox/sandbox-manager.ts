@@ -236,8 +236,7 @@ let windowsFsRawInputs: ReturnType<typeof rawWindowsFsInputs> | undefined
 // user's profile). The WFP fence is install-scoped, not config- or
 // session-scoped — reset() does NOT clear this, so updateConfig()'s
 // reset+reinit and the test suite's per-test reset() don't re-verify.
-// Remembered as the sandbox account the check passed for: a different
-// account (a reinstall) is checked again.
+// Re-check if a reinstall changed the account or the proxy permit.
 let windowsWfpVerifiedFor: string | undefined
 // And the loopback mode (`network.allowLocalBinding`) it was run with: a
 // session configured with the other is checked, and refused, again.
@@ -1335,6 +1334,7 @@ async function initializeSteps(
       : undefined
 
   // Check dependencies
+  let installedPermit: readonly [number, number] | undefined
   let checkedUser:
     | Awaited<ReturnType<typeof getWindowsSandboxUserStatusAsync>>
     | undefined
@@ -1343,8 +1343,9 @@ async function initializeSteps(
     {
       windowsMxcSdk: mxcSdk,
     },
-    user => {
+    (user, permit) => {
       checkedUser = user
+      installedPermit = permit
     },
   )
   stopIfReset()
@@ -1777,14 +1778,15 @@ async function initializeSteps(
       // The egress probe, under the token this session's commands
       // get; anything but a refused connect throws, and so does an
       // install whose loopback mode is not this session's. Remembered
-      // per account and loopback mode.
+      // per account, installed permit and loopback mode.
+      const verificationKey = `${sb}:${installedPermit?.join('-')}`
       const allowLoopback = runtimeConfig.network?.allowLocalBinding === true
       if (
-        windowsWfpVerifiedFor !== sb ||
+        windowsWfpVerifiedFor !== verificationKey ||
         windowsWfpVerifiedLoopback !== allowLoopback
       ) {
         await verifyWindowsWfpEgress({
-          proxyPortRange: runtimeConfig.windows?.proxyPortRange,
+          proxyPortRange: installedPermit,
           writeRoots: [...acc.grantWrite, ...(acc.grantCreate ?? [])],
           allowLoopback,
           sublayerGuid:
@@ -1794,7 +1796,7 @@ async function initializeSteps(
           srtWin,
         })
         stopIfReset()
-        windowsWfpVerifiedFor = sb
+        windowsWfpVerifiedFor = verificationKey
         windowsWfpVerifiedLoopback = allowLoopback
       }
       windowsFsRawInputs = rawWindowsFsInputs(runtimeConfig)
@@ -1822,7 +1824,9 @@ async function initializeSteps(
       // they keep using port 0.
       const portRange: readonly [number, number] | undefined =
         getPlatform() === 'windows'
-          ? (config.windows?.proxyPortRange ?? DEFAULT_WINDOWS_PROXY_PORT_RANGE)
+          ? (config.windows?.proxyPortRange ??
+            installedPermit ??
+            DEFAULT_WINDOWS_PROXY_PORT_RANGE)
           : undefined
 
       // The auth token is only set when this process owns the proxy; an
@@ -2065,6 +2069,7 @@ async function checkDependenciesAsync(
   options?: CheckDependenciesOptions,
   onUser?: (
     user: Awaited<ReturnType<typeof getWindowsSandboxUserStatusAsync>>,
+    permit?: readonly [number, number],
   ) => void,
 ): Promise<SandboxDependencyCheck> {
   const mxc = mxcDependencies(options)

@@ -13,11 +13,13 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer, type Server } from 'node:net'
-import type { AddressInfo } from 'node:net'
 import { isWindows } from '../helpers/platform.js'
 import { spawnAsync } from '../helpers/spawn.js'
 import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import {
+  DEFAULT_WINDOWS_PROXY_PORT_RANGE,
+  getWindowsWfpStatusAsync,
+  listenOutsideWindowsProxyRange,
   getSrtWinPath,
   resolveSrtWin,
   installWindowsSandbox,
@@ -425,18 +427,18 @@ describe.if(isWindows)('Windows sandbox boundaries', () => {
     async () => {
       // A live host-process listener OUTSIDE the proxy port range —
       // reaching it would mean the loopback escape is broader than
-      // the proxy. The ephemeral range (49152+) contains the WFP
-      // loopback permit (default 60180–60435, which srt-win PERMITs
-      // for any process), so re-roll a listener that lands inside it.
-      let server: Server = createServer(() => {})
-      await new Promise<void>(res => server.listen(0, '127.0.0.1', res))
-      let port = (server.address() as AddressInfo).port
-      while (port >= 60180 && port <= 60435) {
-        server.close()
-        server = createServer(() => {})
-        await new Promise<void>(res => server.listen(0, '127.0.0.1', res))
-        port = (server.address() as AddressInfo).port
-      }
+      // the proxy. A custom install can have a different permit.
+      const permit =
+        BOUNDARY_BACKEND === 'srt-win'
+          ? (
+              await getWindowsWfpStatusAsync({
+                srtWin: resolveSrtWin({ path: SRT_WIN_PATH! }),
+              })
+            ).portRange
+          : DEFAULT_WINDOWS_PROXY_PORT_RANGE
+      if (!permit) throw new Error('Missing installed proxy permit')
+      const server: Server = createServer(() => {})
+      const port = await listenOutsideWindowsProxyRange(server, permit)
       try {
         const r = await runSandboxed(connectProbeCmd('127.0.0.1', port), {
           binShell: 'powershell',

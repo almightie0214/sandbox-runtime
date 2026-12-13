@@ -454,7 +454,7 @@ function listenOn(port: number): Promise<BoundListener> {
 
 /**
  * Bind the first free port from `candidates`, retrying on
- * EADDRINUSE. Used by the IN-range loopback row (C6) where the
+ * EADDRINUSE or EACCES. Used by the IN-range loopback row (C6) where the
  * candidate list is the proxy range minus the live proxy ports.
  */
 async function bindFirstFree(candidates: number[]): Promise<BoundListener> {
@@ -464,7 +464,8 @@ async function bindFirstFree(candidates: number[]): Promise<BoundListener> {
       return await listenOn(p)
     } catch (e) {
       lastErr = e
-      if ((e as NodeJS.ErrnoException)?.code !== 'EADDRINUSE') throw e
+      const code = (e as NodeJS.ErrnoException)?.code
+      if (code !== 'EADDRINUSE' && code !== 'EACCES') throw e
     }
   }
   throw new Error(
@@ -472,25 +473,10 @@ async function bindFirstFree(candidates: number[]): Promise<BoundListener> {
   )
 }
 
-/**
- * Bind an ephemeral loopback port (the OS picks) and return it
- * provided it falls OUTSIDE the WFP-allowed proxy port range. If
- * the assigned port lands in the range (the Windows ephemeral pool
- * 49152–65535 overlaps it), close and retry — capped at 5; the
- * chance of all 5 landing in a 10-port window of ~16k is
- * effectively zero.
- */
-async function bindOutOfRange(): Promise<BoundListener> {
-  for (let i = 0; i < 5; i++) {
-    const l = await listenOn(0)
-    if (l.port < PORT_RANGE[0] || l.port > PORT_RANGE[1]) {
-      return l
-    }
-    await l.close()
-  }
-  throw new Error(
-    `bindOutOfRange: 5 ephemeral binds all landed in ` +
-      `[${PORT_RANGE[0]}, ${PORT_RANGE[1]}]`,
+// The fixture installs PORT_RANGE. Keep this probe below its lower bound.
+function bindOutOfRange(): Promise<BoundListener> {
+  return bindFirstFree(
+    Array.from({ length: 256 }, (_, i) => PORT_RANGE[0] - 1 - i),
   )
 }
 
@@ -557,7 +543,7 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const on = wrapCommandWithSandboxWindows({
       command: 'exit 0',
-      httpProxyPort: 60180,
+      httpProxyPort: 48896,
       srtWin,
     })
     // `path` verbatim at argv[0]; the multicall sentinel at argv[1]
@@ -570,7 +556,7 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     // proxy set. Values follow each --env as KEY=VALUE.
     const envArgs = on.argv.filter((_, i) => on.argv[i - 1] === '--env')
     expect(envArgs.some(e => e.startsWith('PATH='))).toBe(true)
-    expect(envArgs).toContain('http_proxy=http://localhost:60180')
+    expect(envArgs).toContain('http_proxy=http://localhost:48896')
     // No caCertPath passed → CA-bundle vars absent from the overlay.
     // (G1 below covers the caCertPath-set case.)
     expect(envArgs.some(e => e.startsWith('NODE_EXTRA_CA_CERTS='))).toBe(false)
@@ -697,8 +683,8 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const { argv } = wrapCommandWithSandboxWindows({
       command: 'curl http://127.0.0.1:9000/',
-      httpProxyPort: 60180,
-      socksProxyPort: 60180,
+      httpProxyPort: 48896,
+      socksProxyPort: 48896,
       srtWin,
     })
     const envArgs = argv.filter((_, i) => argv[i - 1] === '--env')
@@ -719,8 +705,8 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const { argv } = wrapCommandWithSandboxWindows({
       command: 'exit 0',
-      httpProxyPort: 60180,
-      socksProxyPort: 60181,
+      httpProxyPort: 48896,
+      socksProxyPort: 48897,
       caCertPath: 'C:\\ca\\bundle.pem',
       setEnvVars: {
         Https_Proxy: 'http://caller.invalid',
@@ -732,12 +718,12 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     const envArgs = argv.filter((_, i) => argv[i - 1] === '--env')
     const names = envArgs.map(e => e.slice(0, e.indexOf('=')))
     expect(repeatedIgnoringCase(names)).toEqual([])
-    expect(envArgs).toContain('http_proxy=http://localhost:60180')
-    expect(envArgs).toContain('all_proxy=http://localhost:60180')
-    expect(envArgs).toContain('grpc_proxy=http://localhost:60180')
-    expect(envArgs).toContain('ftp_proxy=socks5h://localhost:60181')
-    expect(envArgs).toContain('RSYNC_PROXY=localhost:60181')
-    expect(envArgs).toContain('https_proxy=http://localhost:60180')
+    expect(envArgs).toContain('http_proxy=http://localhost:48896')
+    expect(envArgs).toContain('all_proxy=http://localhost:48896')
+    expect(envArgs).toContain('grpc_proxy=http://localhost:48896')
+    expect(envArgs).toContain('ftp_proxy=socks5h://localhost:48897')
+    expect(envArgs).toContain('RSYNC_PROXY=localhost:48897')
+    expect(envArgs).toContain('https_proxy=http://localhost:48896')
     expect(envArgs).toContain('NODE_USE_ENV_PROXY=1')
     expect(envArgs).toContain('Path=C:\\caller')
     expect(names).toContain('DOCKER_HTTP_PROXY')
@@ -793,8 +779,8 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const proxied = {
       command: 'curl http://127.0.0.1:3000/',
-      httpProxyPort: 60180,
-      socksProxyPort: 60180,
+      httpProxyPort: 48896,
+      socksProxyPort: 48896,
       srtWin,
     }
     const envOf = (argv: string[]) =>
@@ -824,8 +810,8 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const proxied = {
       command: 'node app.js',
-      httpProxyPort: 60180,
-      socksProxyPort: 60180,
+      httpProxyPort: 48896,
+      socksProxyPort: 48896,
       proxyAuthToken: 'tok',
       srtWin,
     }
@@ -844,7 +830,7 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
       named({ ...proxied, setEnvVars: { node_use_env_proxy: '' } }),
     ).toEqual(['node_use_env_proxy='])
     expect(
-      named({ command: 'node app.js', socksProxyPort: 60181, srtWin }),
+      named({ command: 'node app.js', socksProxyPort: 48897, srtWin }),
     ).toEqual([])
     expect(named({ command: 'node app.js', srtWin })).toEqual([])
   })
@@ -2391,7 +2377,8 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
   const RAW_WFP = JSON.stringify({
     state: 'installed',
     filters: 4,
-    port_range: [60180, 60435],
+    port_range: [48896, 49151],
+    dynamic_port_range: [49152, 65535],
     user_sid: 'S-1-5-21-1',
   })
   // `srt-win status` (combined readback after install).
@@ -2738,7 +2725,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const opts = {
       sublayerGuid: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-      proxyPortRange: [60180, 60435] as const,
+      proxyPortRange: [48896, 49151] as const,
       sandboxUser: 'theora-srt-sb-test',
       force: true,
       skipProfileGrant: true,
@@ -2757,7 +2744,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       '--sublayer-guid',
       opts.sublayerGuid,
       '--proxy-port-range',
-      '60180-60435',
+      '48896-49151',
       '--sandbox-user',
       'theora-srt-sb-test',
       '--force',
@@ -3188,7 +3175,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     stubSpawn(argv => ({ status: 0, stdout: stdoutFor(argv) }))
     const srtWin = resolveSrtWin({ path: process.execPath })
     const opts = {
-      proxyPortRange: [60180, 60435] as const,
+      proxyPortRange: [48896, 49151] as const,
       allowLoopback: true,
       force: true,
       srtWin,
@@ -3200,7 +3187,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       SRT_WIN_DISPATCH_ARG1,
       'install',
       '--proxy-port-range',
-      '60180-60435',
+      '48896-49151',
       '--allow-loopback',
       '--force',
     ])
@@ -3249,7 +3236,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     }))
     const sync = getWindowsWfpStatus({ srtWin })
     expect(sync.allowLoopback).toBe(true)
-    expect(sync.portRange).toEqual([60180, 60435])
+    expect(sync.portRange).toEqual([48896, 49151])
     expect(await getWindowsWfpStatusAsync({ srtWin })).toEqual(sync)
     spawnSpy.mockRestore()
     spawnSyncSpy.mockRestore()
@@ -3714,70 +3701,88 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     ).toBe('wfp_verify_inconclusive')
   })
 
-  /**
-   * Stand-in for net.createServer. `taken` ports fail to listen; a
-   * listen on port 0 is handed the next of `ephemeral`.
-   */
-  const fakeServers = (taken: number[], ephemeral: number[] = []) => {
-    const asked: number[] = []
-    const closed: number[] = []
-    const spy = spyOn(net, 'createServer').mockImplementation((() => {
-      let port = -1
-      const s = new EventEmitter() as EventEmitter & {
-        listen(p: number): void
-        address(): { port: number }
-        close(): void
+  for (const allowLoopback of [true, false]) {
+    it(`verifyWindowsWfpEgress skips occupied, excluded and permitted ports (allowLoopback=${allowLoopback})`, async () => {
+      const asked: number[] = []
+      const closed: number[] = []
+      const spy = spyOn(net, 'createServer').mockImplementation(() => {
+        const server = new EventEmitter()
+        let port = -1
+        return Object.assign(server, {
+          listen(p: number) {
+            asked.push(p)
+            port = p
+            const code = p % 2 ? 'EADDRINUSE' : 'EACCES'
+            setImmediate(() =>
+              p > 65525
+                ? server.emit('error', Object.assign(new Error(code), { code }))
+                : server.emit('listening'),
+            )
+          },
+          close() {
+            closed.push(port)
+          },
+        }) as unknown as Server
+      })
+      try {
+        stubSpawn(argv => ({
+          status: 0,
+          stdout: argv.includes('status')
+            ? rawWfp({ port_range: [65530, 65532] })
+            : allowLoopback
+              ? openOut()
+              : verifyOut(),
+        }))
+        await verifyWindowsWfpEgress({
+          allowLoopback,
+          srtWin: resolveSrtWin({ path: process.execPath }),
+        })
+        const argv = spawnSpy.mock.calls.at(-1)![1] as string[]
+        expect(argv[argv.indexOf('--target') + 1]).toBe('127.0.0.1:65525')
+        expect(asked).toEqual([
+          65535, 65534, 65533, 65529, 65528, 65527, 65526, 65525,
+        ])
+        expect(closed).toEqual([65525])
+      } finally {
+        spy.mockRestore()
       }
-      s.listen = (p: number) => {
-        asked.push(p)
-        port = p === 0 ? ephemeral.shift()! : p
-        setImmediate(() =>
-          taken.includes(port)
-            ? s.emit('error', new Error('EADDRINUSE'))
-            : s.emit('listening'),
-        )
-      }
-      s.address = () => ({ port })
-      s.close = () => void closed.push(port)
-      return s
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    }) as any)
-    return { asked, closed, spy }
+    })
   }
 
-  it('verifyWindowsWfpEgress: with loopback open the listener is likewise an ephemeral port outside the proxy range', async () => {
-    const servers = fakeServers([], [60185, 49999])
-    try {
-      stubSpawn(() => ({ status: 0, stdout: openOut() }))
-      await verifyWindowsWfpEgress({
-        allowLoopback: true,
-        srtWin: resolveSrtWin({ path: process.execPath }),
-      })
-      const argv = spawnSpy.mock.calls[0][1] as string[]
-      // The proxy range is reachable with loopback closed too, so a
-      // listener there would not show that loopback is open.
-      expect(argv[argv.indexOf('--target') + 1]).toBe('127.0.0.1:49999')
-      expect(argv).not.toContain('--proxy-port-range')
-      expect(servers.closed).toEqual([60185, 49999])
-    } finally {
-      servers.spy.mockRestore()
-    }
+  it('verifyWindowsWfpEgress fails closed if there is no candidate', async () => {
+    const err = await verifyWindowsWfpEgress({
+      proxyPortRange: [1, 65535],
+    }).catch(e => e as WindowsSandboxError)
+    expect(err).toMatchObject({ code: 'wfp_verify_bind_failed' })
   })
 
-  it('verifyWindowsWfpEgress: with loopback closed the listener is an ephemeral port outside the proxy range', async () => {
-    const servers = fakeServers([], [60185, 49999])
-    try {
-      stubSpawn(() => ({ status: 0, stdout: verifyOut() }))
-      await verifyWindowsWfpEgress({
-        srtWin: resolveSrtWin({ path: process.execPath }),
-      })
-      const argv = spawnSpy.mock.calls[0][1] as string[]
-      expect(argv[argv.indexOf('--target') + 1]).toBe('127.0.0.1:49999')
-      expect(servers.asked).toEqual([0, 0])
-      expect(servers.closed).toEqual([60185, 49999])
-    } finally {
-      servers.spy.mockRestore()
+  it('checks the installed range even without WFP enumeration, and rejects dynamic overlap or drift', async () => {
+    const srtWin = resolveSrtWin({ path: process.execPath })
+    let status: Record<string, unknown> = {
+      state: 'cannot-read',
+      port_range: [41000, 41255],
     }
+    stubSpawn(argv => ({
+      status: 0,
+      stdout: argv.includes('user') ? RAW_USER : rawWfp(status),
+    }))
+    let permit: readonly [number, number] | undefined
+    const checked = await checkWindowsDependenciesAsync({ srtWin }, (_, p) => {
+      permit = p
+    })
+    expect(checked.errors).toEqual([])
+    expect(permit).toEqual([41000, 41255])
+    const check = (proxyPortRange?: [number, number]) =>
+      checkWindowsDependencies({ srtWin, proxyPortRange }).errors
+    expect(check([41010, 41011])).toEqual([])
+    expect(check([41000, 41256])[0]).toContain('41000-41255')
+    expect(check([49151, 49152])[0]).toContain('dynamic TCP range 49152-65535')
+    status = { dynamic_port_range: [49151, 65535] }
+    expect(check()[0]).toContain('Installed WFP permit 48896-49151 overlaps')
+    status = { state: 'cannot-read', port_range: undefined }
+    expect(check()[0]).toContain('windows-install --force')
+    status = { dynamic_port_range: undefined }
+    expect(check()[0]).toContain('Update srt-win')
   })
 
   it('checkWindowsDependencies: the suggested install carries the configured loopback mode and install options', () => {
@@ -3990,7 +3995,8 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
   const RAW_WFP = {
     state: 'installed',
     filters: 4,
-    port_range: [60180, 60435],
+    port_range: [48896, 49151],
+    dynamic_port_range: [49152, 65535],
     user_sid: SID,
   }
   type SyncResult = { status: number; stdout: string; stderr: string }
@@ -4145,6 +4151,35 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
   }
 
   describe('session start', () => {
+    it('uses the installed permit for both listeners and rechecks a changed permit on the same account', async () => {
+      const original = RAW_WFP.port_range
+      const permits: [number, number][] = [
+        [41000, 41255],
+        [42000, 42255],
+      ]
+      try {
+        for (const permit of permits) {
+          RAW_WFP.port_range = permit
+          const cfg = config()
+          delete cfg.network.httpProxyPort
+          delete cfg.network.socksProxyPort
+          await SandboxManager.initialize(cfg)
+          expect(verifyCalls.at(-1)?.proxyPortRange).toEqual(permit)
+          for (const port of [
+            SandboxManager.getProxyPort(),
+            SandboxManager.getSocksProxyPort(),
+          ]) {
+            expect(port).toBeGreaterThanOrEqual(permit[0])
+            expect(port).toBeLessThanOrEqual(permit[1])
+          }
+          await SandboxManager.reset()
+        }
+        expect(verifyCalls).toHaveLength(2)
+      } finally {
+        RAW_WFP.port_range = original
+      }
+    })
+
     it('allowCreate uses a distinct grant but the same token and holder', async () => {
       capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
       const cfg = config()
@@ -4376,7 +4411,8 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
   const RAW_WFP = {
     state: 'installed',
     filters: 4,
-    port_range: [60180, 60435],
+    port_range: [48896, 49151],
+    dynamic_port_range: [49152, 65535],
     user_sid: SID,
   }
   const stdoutFor = (argv: readonly string[]): string =>
@@ -6569,8 +6605,8 @@ describe('wrapCommandWithSandboxWindows tlsTerminate trust env (pure, all platfo
   } {
     const r = wrapCommandWithSandboxWindows({
       command: 'echo',
-      httpProxyPort: 60180,
-      socksProxyPort: 60180,
+      httpProxyPort: 48896,
+      socksProxyPort: 48896,
       caCertPath,
       srtWin: resolveSrtWin({ path: process.execPath }),
     })
@@ -6916,54 +6952,58 @@ describe.if(isWindows)('Windows sandbox: persistent CA (P)', () => {
     }
   }, 120_000)
 
-  it('P2: initialize() with tlsTerminate:{} auto-loads the persistent CA', async () => {
-    // No caCertPath/caKeyPath → the Windows branch of initialize()
-    // calls ensurePersistentWindowsCa(), then createMitmCA on its
-    // paths. First run generates; the returned MitmCA's certPath
-    // must be under the state-dir `ca/` (not a mkdtemp `srt-ca-`).
-    const cfg = createTestConfig(['example.com'])
-    await SandboxManager.initialize({
-      ...cfg,
-      network: { ...cfg.network, tlsTerminate: {} },
-    })
-    const ca = SandboxManager.getMitmCA()
-    expect(ca).toBeTruthy()
-    expect(ca!.ephemeral).toBe(false)
-    // Case-insensitive prefix match — Windows path casing varies.
-    expect(ca!.certPath.toLowerCase()).toBe(
-      join(caDir, 'cert.pem').toLowerCase(),
+  describe('persistent TLS session', () => {
+    beforeAll(async () => {
+      // No caCertPath/caKeyPath → the Windows branch of initialize()
+      // calls ensurePersistentWindowsCa(), then createMitmCA on its
+      // paths. First run generates; the returned MitmCA's certPath
+      // must be under the state-dir `ca/` (not a mkdtemp `srt-ca-`).
+      const cfg = createTestConfig(['example.com'])
+      await SandboxManager.initialize({
+        ...cfg,
+        network: { ...cfg.network, tlsTerminate: {} },
+      })
+    }, 60_000)
+    it('P2: initialize() with tlsTerminate:{} auto-loads the persistent CA', () => {
+      const ca = SandboxManager.getMitmCA()
+      expect(ca).toBeTruthy()
+      expect(ca!.ephemeral).toBe(false)
+      // Case-insensitive prefix match — Windows path casing varies.
+      expect(ca!.certPath.toLowerCase()).toBe(
+        join(caDir, 'cert.pem').toLowerCase(),
+      )
+      // `srt-win user status` now reports the same thumb the session
+      // CA carries — proves ensurePersistentWindowsCa's trust step
+      // landed and the initialize() gate would have passed the
+      // explicit-path check too.
+      const u = getWindowsSandboxUserStatus({ srtWin: TEST_SRT_WIN })
+      expect(u.caCertThumb).toBeTruthy()
+    }, 60_000)
+
+    it.skipIf(!HAS_OWN_TLS_CLIENT)(
+      'P3: a client with its own TLS stack trusts the persistent CA end-to-end',
+      async () => {
+        const r = await runSandboxedUntil(ownTlsGet('example.com'), got200)
+        expectStatus('P3', r, [0])
+        expect(got200(r)).toBe(true)
+      },
+      90_000,
     )
-    // `srt-win user status` now reports the same thumb the session
-    // CA carries — proves ensurePersistentWindowsCa's trust step
-    // landed and the initialize() gate would have passed the
-    // explicit-path check too.
-    const u = getWindowsSandboxUserStatus({ srtWin: TEST_SRT_WIN })
-    expect(u.caCertThumb).toBeTruthy()
-  }, 60_000)
 
-  it.skipIf(!HAS_OWN_TLS_CLIENT)(
-    'P3: a client with its own TLS stack trusts the persistent CA end-to-end',
-    async () => {
-      const r = await runSandboxedUntil(ownTlsGet('example.com'), got200)
-      expectStatus('P3', r, [0])
-      expect(got200(r)).toBe(true)
-    },
-    90_000,
-  )
-
-  it('P4: ca.json (key custody) is unreadable from inside the sandbox', async () => {
-    // The `ca/` dir inherits the state-dir's `(OI)(CI)` real-user
-    // -only DACL + `theora-sandbox-users` DENY. `type` from inside
-    // the sandbox must fail. Gate on stdout NOT containing the PEM
-    // header (cmd `type` exit codes are unreliable on access-denied).
-    const jsonPath = join(caDir, 'ca.json')
-    // Broker (real user) CAN read it.
-    expect(readFileSync(jsonPath, 'utf8')).toContain('PRIVATE KEY')
-    const r = await runSandboxed(`type "${jsonPath}"`)
-    expect(r.stdout).not.toContain('PRIVATE KEY')
-    // stderr should carry the access-denied — tolerant match.
-    expect(`${r.stdout} ${r.stderr}`).toMatch(/denied|Access is denied/i)
-  }, 30_000)
+    it('P4: ca.json (key custody) is unreadable from inside the sandbox', async () => {
+      // The `ca/` dir inherits the state-dir's `(OI)(CI)` real-user
+      // -only DACL + `theora-sandbox-users` DENY. `type` from inside
+      // the sandbox must fail. Gate on stdout NOT containing the PEM
+      // header (cmd `type` exit codes are unreliable on access-denied).
+      const jsonPath = join(caDir, 'ca.json')
+      // Broker (real user) CAN read it.
+      expect(readFileSync(jsonPath, 'utf8')).toContain('PRIVATE KEY')
+      const r = await runSandboxed(`type "${jsonPath}"`)
+      expect(r.stdout).not.toContain('PRIVATE KEY')
+      // stderr should carry the access-denied — tolerant match.
+      expect(`${r.stdout} ${r.stderr}`).toMatch(/denied|Access is denied/i)
+    }, 30_000)
+  })
 })
 
 describe('Windows profile read grant (pure, all platforms)', () => {
@@ -7201,7 +7241,8 @@ describe('Windows profile read grant (pure, all platforms)', () => {
       const wfp = {
         state: 'installed',
         filters: 4,
-        port_range: [60180, 60435],
+        port_range: [48896, 49151],
+        dynamic_port_range: [49152, 65535],
         user_sid: SID,
       }
       return argv.includes('install')

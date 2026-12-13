@@ -1143,9 +1143,9 @@ export const WindowsConfigSchema = z.object({
     .optional()
     .describe(
       'Inclusive [low, high] port range the JS mux proxy listeners bind ' +
-        'inside. MUST match the range passed to `srt-win install ' +
-        '--proxy-port-range` (default 60180–60435) — the WFP loopback ' +
-        'permit only covers ports in that range.',
+        'inside. Defaults to the installed permit and must stay within it. Set with `srt-win install ' +
+        '--proxy-port-range`. The Windows dynamic TCP range ' +
+        'must not overlap either range.',
     ),
   srtWin: SrtWinConfigSchema.optional().describe(
     'How to locate/invoke the srt-win helper binary. `srtWin.path` is ' +

@@ -34,7 +34,7 @@ Write-Host "srt-win smoke: exe=$Exe sublayer=$InstallSublayer"
 $isl = @('--sublayer-guid', $InstallSublayer)
 # Explicit so the assertions below are deterministic even if the
 # compiled-in default changes.
-$pr = @('--proxy-port-range', '60180-60435')
+$pr = @('--proxy-port-range', '48896-49151')
 
 function Run([string[]]$argv) {
   & $Exe @argv
@@ -53,7 +53,7 @@ function MustFail([string[]]$argv, [string]$why) {
 # ── negative input ──────────────────────────────────────────────────
 MustFail (@('install', '--proxy-port-range', '100-50') + $isl) 'low>high'
 MustFail (@('install', '--proxy-port-range', '1-65536') + $isl) 'invalid high port'
-MustFail (@('install', '--proxy-port-range', '60180') + $isl) 'missing dash'
+MustFail (@('install', '--proxy-port-range', '48896') + $isl) 'missing dash'
 
 # ── pre-install absent ───────────────────────────────────────────────
 # CI runners are elevated so BFE enum succeeds; a non-elevated caller
@@ -73,8 +73,8 @@ $iw = J (@('wfp', 'status') + $isl)
 if ($iw.state -ne 'installed' -or $iw.filters -lt 4) {
   throw "install: wfp expected installed/>=4, got $($iw.state)/$($iw.filters)"
 }
-if ($iw.port_range[0] -ne 60180 -or $iw.port_range[1] -ne 60435) {
-  throw "install: expected port_range [60180,60435], got [$($iw.port_range -join ',')]"
+if ($iw.port_range[0] -ne 48896 -or $iw.port_range[1] -ne 49151) {
+  throw "install: expected port_range [48896,49151], got [$($iw.port_range -join ',')]"
 }
 
 # ── sandbox user provisioned by install ────────────────────────────
@@ -159,6 +159,12 @@ Write-Host 'install ok: logon-type denials stamped on the sandbox group (interac
 # subkey deny for the sandbox group and no BU write; Ca subkey BU
 # KEY_SET_VALUE (unelevated trust-ca) but sandbox-group DENY.
 $reg = Get-ItemProperty 'HKLM:\SOFTWARE\theora-sandbox' -ea Stop
+$permitName = "ProxyPorts-$InstallSublayer"
+if ($reg.$permitName -ne ($iw.port_range -join '-')) { throw 'install: recorded proxy permit differs from WFP' }
+if ($iw.dynamic_port_range.Count -ne 2 -or
+    ($iw.port_range[0] -le $iw.dynamic_port_range[1] -and $iw.dynamic_port_range[0] -le $iw.port_range[1])) {
+  throw 'install: missing or overlapping dynamic port range'
+}
 if (-not $reg.MarkerVersion) { throw 'install: MarkerVersion missing from HKLM store' }
 $credAcl = Get-Acl 'HKLM:\SOFTWARE\theora-sandbox\Cred'
 if (-not ($credAcl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and $_.IdentityReference.Value -match 'theora-sandbox-users$' })) {
@@ -243,21 +249,24 @@ if ($iw2.filters -ne $iw.filters) {
 }
 
 # Conflict, different range without --force: exits 13.
-& $Exe @(@('install', '--proxy-port-range', '50000-50001') + $isl) 2>$null
+& $Exe @(@('install', '--proxy-port-range', '47000-47001') + $isl) 2>$null
 if ($LASTEXITCODE -ne 13) {
   throw "install conflict: different-range without --force expected exit 13, got $LASTEXITCODE"
 }
 # Original range still in place.
 $iw3 = J (@('wfp', 'status') + $isl)
-if ($iw3.port_range[0] -ne 60180) {
+if ($iw3.port_range[0] -ne 48896) {
   throw "install conflict: range was overwritten without --force"
 }
 
 # --force replaces.
-Run (@('install', '--proxy-port-range', '50000-50001', '--force') + $isl)
+Run (@('install', '--proxy-port-range', '47000-47001', '--force') + $isl)
 $iwF = J (@('wfp', 'status') + $isl)
-if ($iwF.port_range[0] -ne 50000 -or $iwF.port_range[1] -ne 50001) {
-  throw "install --force: expected port_range [50000,50001], got [$($iwF.port_range -join ',')]"
+if ((Get-ItemProperty 'HKLM:\SOFTWARE\theora-sandbox').$permitName -ne '47000-47001') {
+  throw 'force: recorded proxy permit did not change'
+}
+if ($iwF.port_range[0] -ne 47000 -or $iwF.port_range[1] -ne 47001) {
+  throw "install --force: expected port_range [47000,47001], got [$($iwF.port_range -join ',')]"
 }
 
 # `wfp verify` and `user trust-ca` route through
@@ -276,24 +285,23 @@ try { Start-Service seclogon -ea Stop } catch {
 # the host so it's in the CI log; stdout is JUST the JSON line.
 #
 # `--target` is a local listener bound below, OUT of the WFP loopback
-# permit range (50000-50001 here), so block-user fires when the fence
+# permit range (47000-47001 here), so block-user fires when the fence
 # is active and the connect succeeds when it isn't. Deterministic;
 # no internet. This is the same shape as the product path
-# (`verifyWindowsWfpEgress` binds an ephemeral out-of-range loopback
-# listener and passes it as `--target`).
-#
-# Ephemeral, not a fixed port: Windows reserves blocks of the dynamic
-# range at boot (excluded port ranges, which differ per machine), and
-# a bind inside one fails with WSAEACCES. Re-draw if the OS hands out
-# a port inside the permit range.
-do {
-  $probeLsn = [System.Net.Sockets.TcpListener]::new(
-    [System.Net.IPAddress]::Loopback, 0)
-  $probeLsn.Start()
-  $probePort = $probeLsn.LocalEndpoint.Port
-  $inPermit = $probePort -ge 50000 -and $probePort -le 50001
-  if ($inPermit) { $probeLsn.Stop() }
-} while ($inPermit)
+# (verifyWindowsWfpEgress explicitly binds outside the permit).
+$probeLsn = $null
+foreach ($probePort in 46999..46744) {
+  $candidate = [System.Net.Sockets.TcpListener]::new(
+    [System.Net.IPAddress]::Loopback, $probePort)
+  try {
+    $candidate.Start()
+    $probeLsn = $candidate
+    break
+  } catch [System.Net.Sockets.SocketException] {
+    if ($_.Exception.GetBaseException().SocketErrorCode -notin 'AddressAlreadyInUse','AccessDenied') { throw }
+  }
+}
+if (-not $probeLsn) { throw 'No free loopback port below the test permit' }
 $probeTgt = "127.0.0.1:$probePort"
 function WfpVerify([string]$tgt) {
   $out = & $Exe wfp verify --target $tgt
@@ -384,6 +392,9 @@ try {
 # --keep-user: filters removed, sandbox user + cred file kept.
 Run (@('uninstall', '--keep-user') + $isl)
 $uw0 = J (@('wfp', 'status') + $isl)
+if ((Get-ItemProperty 'HKLM:\SOFTWARE\theora-sandbox').PSObject.Properties[$permitName]) {
+  throw 'uninstall --keep-user: stale proxy permit'
+}
 if ($uw0.state -ne 'absent') {
   throw "uninstall --keep-user: wfp expected absent, got $($uw0.state)"
 }

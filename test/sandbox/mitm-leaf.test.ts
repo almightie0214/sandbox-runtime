@@ -76,7 +76,7 @@ describe('mitm-leaf: mintLeafCert', () => {
     ).toBeFalsy()
 
     const withUrl = createMitmCA({ caCertPath: CA_CERT, caKeyPath: CA_KEY })
-    withUrl.crlUrl = 'http://127.0.0.1:60180/srt.crl'
+    withUrl.crlUrl = 'http://127.0.0.1:48896/srt.crl'
     try {
       const leaf = pki.certificateFromPem(
         firstPemBlock(mintLeafCert(withUrl, 'cdp.example').certPem),
@@ -87,7 +87,7 @@ describe('mitm-leaf: mintLeafCert', () => {
       expect(cdp).toBeTruthy()
       // node-forge stores the DER value as a binary string; the URI is a
       // GeneralName IA5String inside it.
-      expect(cdp.value).toContain('http://127.0.0.1:60180/srt.crl')
+      expect(cdp.value).toContain('http://127.0.0.1:48896/srt.crl')
     } finally {
       await disposeMitmCA(withUrl)
     }

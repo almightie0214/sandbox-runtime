@@ -442,6 +442,28 @@ fn set_loopback_mode(sublayer: &GUID, mode: Option<&str>) -> Result<()> {
     base.set_multi_sz(LOOPBACK_MODES_VALUE, &lines)
 }
 
+/// A non-elevated session cannot enumerate the filters. Keep their actual
+/// proxy permit next to the loopback mode, separately for each sublayer.
+pub fn read_proxy_range(sublayer: &GUID) -> Result<Option<(u16, u16)>> {
+    let Some(base) = crate::reg::Key::open(crate::reg::BASE, false)? else {
+        return Ok(None);
+    };
+    base.get_sz(&format!("ProxyPorts-{}", sublayer_key(sublayer)))?
+        .map(|s| crate::wfp::parse_port_range(&s))
+        .transpose()
+}
+
+pub fn record_proxy_range(sublayer: &GUID, range: Option<(u16, u16)>) -> Result<()> {
+    let name = format!("ProxyPorts-{}", sublayer_key(sublayer));
+    if let Some((lo, hi)) = range {
+        let base = crate::reg::Key::create(crate::reg::BASE, None)?.0;
+        base.set_sz(&name, &format!("{lo}-{hi}"))?;
+    } else if let Some(base) = crate::reg::Key::open(crate::reg::BASE, true)? {
+        crate::reg::delete_value(&base, &name)?;
+    }
+    Ok(())
+}
+
 /// Record the loopback mode of the filters committed under `sublayer`.
 /// Call only AFTER the WFP transaction commits.
 pub fn write_loopback_mode(sublayer: &GUID, open: bool) -> Result<()> {

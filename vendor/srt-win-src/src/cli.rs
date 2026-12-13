@@ -140,7 +140,7 @@ enum Cmd {
         /// Sublayer GUID (default: compile-time constant).
         #[arg(long)]
         sublayer_guid: Option<String>,
-        /// Loopback port range (`LOW-HIGH`, default 60180-60435).
+        /// Loopback port range (`LOW-HIGH`, prefers 48896-49151 outside dynamic and excluded ports).
         #[arg(long, value_name = "LOW-HIGH")]
         proxy_port_range: Option<String>,
         /// Open loopback: the sandbox account may connect to
@@ -1067,6 +1067,7 @@ fn remove_fence(sublayer: &windows::core::GUID) -> anyhow::Result<usize> {
     use anyhow::Context;
     use srt_win::{install, wfp};
     let n = wfp::uninstall_filters(sublayer)?;
+    install::record_proxy_range(sublayer, None).context("clear the recorded proxy range")?;
     install::clear_loopback_mode(sublayer).context("clear the recorded loopback mode")?;
     Ok(n)
 }
@@ -1075,7 +1076,14 @@ fn remove_fence(sublayer: &windows::core::GUID) -> anyhow::Result<usize> {
 /// the `wfp` object both status commands print.
 fn wfp_status(sublayer: &windows::core::GUID) -> anyhow::Result<srt_win::wfp::WfpStatus> {
     use srt_win::{install, wfp};
-    let st = wfp::filter_status(sublayer)?;
+    let mut st = wfp::filter_status(sublayer)?;
+    if st.state == "cannot-read" {
+        st.port_range = install::read_proxy_range(sublayer)?.map(|(lo, hi)| [lo, hi]);
+    }
+    if st.port_range.is_some() {
+        let (lo, hi) = crate::ports::dynamic()?;
+        st.dynamic_port_range = Some([lo, hi]);
+    }
     // An unreadable record is treated as none here; `wfp verify` and
     // `exec` fail on it and say why.
     let recorded = install::read_loopback_mode(sublayer).ok().flatten();
@@ -1379,11 +1387,14 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             use srt_win::{install, user};
             // The range is validated before the elevation prompt: one
             // that will be refused should not cost a prompt.
-            let range = match &proxy_port_range {
-                Some(s) => wfp::parse_port_range(s)
-                    .with_context(|| format!("invalid --proxy-port-range '{s}'"))?,
-                None => wfp::DEFAULT_PROXY_PORT_RANGE,
-            };
+            let requested = proxy_port_range
+                .as_deref()
+                .map(|s| {
+                    wfp::parse_port_range(s)
+                        .with_context(|| format!("invalid --proxy-port-range '{s}'"))
+                })
+                .transpose()?;
+            let range = crate::ports::for_install(requested)?;
             // The proxy PERMIT would open the port the fence check needs blocked.
             if allow_loopback && range.0 <= wfp::LOOPBACK_PROBE_PORT {
                 return Err(anyhow!(
@@ -1480,6 +1491,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     && mv == Some(install::SETUP_VERSION)
                     && st.state == "installed"
                     && st.allow_loopback == allow_loopback
+                    && install::read_proxy_range(&sl)? == Some(range)
                     && install::read_loopback_mode(&sl)
                         .ok()
                         .flatten()
@@ -1621,12 +1633,17 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 eprintln!("srt-win: error: mark the loopback mode as changing: {e:#}");
                 std::process::exit(12);
             }
+            // Never leave an old permit recorded beside new filters on failure.
+            if install::read_proxy_range(&sl)? != Some(range) {
+                install::record_proxy_range(&sl, None)?;
+            }
             if let Err(e) = wfp::install_filters(&sl, &pu.sid, range, allow_loopback) {
                 eprintln!("srt-win: error: WFP install: {e:#}");
                 std::process::exit(12);
             }
             // Only now that the filters are committed: the non-elevated
             // broker goes by this record, as it cannot enumerate them.
+            install::record_proxy_range(&sl, Some(range)).context("record the WFP proxy range")?;
             if let Err(e) = install::write_loopback_mode(&sl, allow_loopback) {
                 eprintln!("srt-win: error: record loopback mode: {e:#}");
                 std::process::exit(12);

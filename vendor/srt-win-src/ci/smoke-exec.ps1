@@ -21,9 +21,9 @@ $Sublayer  = 'e33e8071-d570-4dec-b97d-cb615dd8ea71'
 # Loopback PERMIT is scoped to this port range. Anything on
 # 127.0.0.1 outside it is BLOCKed. Match srt-win's default but pass
 # it explicitly so this script doesn't drift if the default changes.
-$PortRange = '60180-60435'
-$PortLo    = 60180
-$PortHi    = 60435
+$PortRange = '48896-49151'
+$PortLo    = 48896
+$PortHi    = 49151
 
 # Bind a TcpListener on the first free port from $candidates, on
 # 127.0.0.1 unless another address is given. Throws if none bind.
@@ -94,7 +94,7 @@ Write-Host "R: sandbox user provisioned (sid=$sbSid)"
 # stdout is JUST the JSON line. `--target` is required: bind a
 # local listener on an out-of-range loopback port (same shape as
 # the product path — `verifyWindowsWfpEgress` does this in TS).
-$v1Lsn = Bind-Listener (49990..49999)
+$v1Lsn = Bind-Listener (48000..48255)
 $v1Tgt = "127.0.0.1:$($v1Lsn.LocalEndpoint.Port)"
 $vout = & $Exe wfp verify --target $v1Tgt --anonymous-egress
 $vexit = $LASTEXITCODE
@@ -411,7 +411,7 @@ try {
 }
 
 # ── R5c: out-of-range loopback blocked ───────────────────────────
-$outRange = Bind-Listener (50000, 50001, 50002, 49999)
+$outRange = Bind-Listener (48000..48255)
 $portOut  = $outRange.LocalEndpoint.Port
 try {
   $r = RExec @('--', $pwsh, '-NoProfile', '-Command',
@@ -438,16 +438,8 @@ try {
 # would leave [::1] as a silent hole to every local service. Real
 # listener on [::1], child connect must be denied (an
 # AccessDenied/timeout, never a successful connect).
-# Ephemeral, not a fixed port: a bind inside one of Windows' per-machine
-# excluded port ranges fails with WSAEACCES. Re-draw if the OS hands out a
-# port inside the permit range.
-do {
-  $v6l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::IPv6Loopback, 0)
-  $v6l.Start()
-  $portV6 = $v6l.LocalEndpoint.Port
-  $inPermit = $portV6 -ge $PortLo -and $portV6 -le $PortHi
-  if ($inPermit) { $v6l.Stop() }
-} while ($inPermit)
+$v6l = Bind-Listener (($PortLo - 1)..($PortLo - 256)) ([System.Net.IPAddress]::IPv6Loopback)
+$portV6 = $v6l.LocalEndpoint.Port
 try {
   $r = RExec @('--', $pwsh, '-NoProfile', '-Command',
     "try { `$c = New-Object Net.Sockets.TcpClient([Net.Sockets.AddressFamily]::InterNetworkV6); " +
@@ -715,7 +707,7 @@ if (-not $lanIp) {
 
 # R5h, R5i, R5j share one out-of-range LOOPBACK listener, live from
 # the broker, so "not blocked" is an actual connect.
-$tokLsn = Bind-Listener (50003, 50004, 50005, 49997)
+$tokLsn = Bind-Listener (48000..48255)
 $tokPort = $tokLsn.LocalEndpoint.Port
 try {
   $bs = (Test-NetConnection 127.0.0.1 -Port $tokPort `
@@ -949,7 +941,7 @@ if ($r.out -match 'CHILD_DESK=Default') {
 Write-Host 'R12 ok: child on broker-created theora-srt-sb-* desktop (not Default)'
 
 # ── R13: the child's stdio handles are pipe CLIENT ends ──────────
-$r13Lsn  = Bind-Listener (50003, 50004, 50005, 49997)
+$r13Lsn  = Bind-Listener (48000..48255)
 $r13Port = $r13Lsn.LocalEndpoint.Port
 try {
   $probeR13 = @"
@@ -1608,7 +1600,7 @@ if ($r.raw -match 'L9-RAN') { throw "L9: child RAN expecting closed loopback on 
 if ($r.raw -notmatch '(?i)loopback mode' -or $r.raw -notmatch '(?i)srt-win install') {
   throw "L9: exec message lacks the loopback mode / reinstall hint. raw: $($r.raw)"
 }
-$l9Lsn = Bind-Listener (49950..49959)
+$l9Lsn = Bind-Listener (48000..48255)
 $l9out = & $Exe wfp verify --target "127.0.0.1:$($l9Lsn.LocalEndpoint.Port)"
 $l9exit = $LASTEXITCODE
 $l9Lsn.Stop()

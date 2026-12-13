@@ -14,18 +14,18 @@ it('tries occupied and excluded ports and reports exhaustion without a wait', as
     server,
     p => {
       tried.push(p)
-      if (p < 60400)
+      if (p < 49116)
         server.emit(
           'error',
           Object.assign(new Error(), { code: p % 2 ? 'EADDRINUSE' : 'EACCES' }),
         )
       else server.emit('listening')
     },
-    [60180, 60435],
-    new Set([60181]),
+    [48896, 49151],
+    new Set([48897]),
   )
-  expect(tried.at(-1)).toBe(60400)
-  expect(tried).not.toContain(60181)
+  expect(tried.at(-1)).toBe(49116)
+  expect(tried).not.toContain(48897)
   expect(server.listenerCount('listening')).toBe(0)
   const exhausted = await listenInRange(
     server,
@@ -37,10 +37,10 @@ it('tries occupied and excluded ports and reports exhaustion without a wait', as
   ).catch((e: Error) => e.message)
   expect(exhausted).toContain('EACCES: 3')
   expect(
-    WindowsConfigSchema.safeParse({ proxyPortRange: [60180, 60435] }).success,
+    WindowsConfigSchema.safeParse({ proxyPortRange: [48896, 49151] }).success,
   ).toBe(true)
   expect(
-    WindowsConfigSchema.safeParse({ proxyPortRange: [60180, 65536] }).success,
+    WindowsConfigSchema.safeParse({ proxyPortRange: [48896, 65536] }).success,
   ).toBe(false)
 })
 it.if(isLinux)(

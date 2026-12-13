@@ -777,7 +777,7 @@ Running under a distinct user SID structurally closes the surrogate-spawn class 
 
 **Network isolation** is a set of two WFP filters, optionally three, at each of `FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6`, installed machine-wide:
 
-- a PERMIT for loopback destinations inside the configured proxy port range (default `60180–60435`);
+- a PERMIT for loopback destinations inside the installed proxy port range (preferably `48896–49151`);
 - optionally, a second PERMIT for loopback destinations on every port but one — absent unless installed with `--allow-loopback` (see [Local servers on Windows](#local-servers-on-windows));
 - a BLOCK for any connect whose token is the `theora-sandbox` account — including an AppContainer process started under that account;
 
@@ -1002,7 +1002,9 @@ The MXC backend does not support `network.tlsTerminate`: `initialize()` refuses 
 The cross-platform `filesystem` and `network` blocks apply as described above. Windows-only settings live under `windows`:
 
 - `windows.backend` — `'mxc'` or `'srt-win'`. Defaults to `'srt-win'`. `initialize()` throws a `WindowsSandboxError` with code `backend_unsupported` when `'mxc'` cannot run the configuration on this host. Nothing falls back from one backend to the other, so the caller decides what to try next.
-- `windows.proxyPortRange` — `[low, high]` inclusive port range the JS proxies bind inside. **Must match** the range passed to `windows-install --proxy-port-range` (default `[60180, 60435]`) — the WFP loopback PERMIT only covers that range. Occupied and excluded ports are skipped. All local services in this range are reachable by the sandbox. Keep it as narrow as your concurrency needs allow. Reinstall with matching settings when upgrading from a narrower range.
+- `windows.proxyPortRange` — inclusive `[low, high]` for the JS proxies. Omit it to use the installed WFP permit or specify a subset. The probe always avoids the entire permit. Every listener in the permit is reachable by the sandbox, so keep the installed range as narrow as your concurrency requires.
+  - `windows-install` prefers `48896–49151`, the 256 ports immediately below the usual Windows dynamic TCP range. It reads the machine's IPv4 TCP settings and picks another contiguous block if dynamic or excluded ports overlap. Use `--proxy-port-range LOW-HIGH` to set the permit explicitly. Occupied or excluded ports are skipped at bind time.
+  - Installation and session startup reject overlaps with the current dynamic TCP range. When upgrading an older install or after a conflicting system change, remove conflicting overrides and run `windows-install --force` with your other installation options. An ordinary session uses the recorded permit and never moves the filters.
 - `windows.sublayerGuid` — WFP sublayer GUID under which the filters were installed. Omit to use the compile-time default; set only when enterprise tooling installed the filters under a custom sublayer.
 - `windows.srtWin.path` — path to the `srt-win` binary. Omit to resolve the packaged `vendor/srt-win/<arch>/srt-win.exe`. Set when embedding `srt-win`'s CLI into a multicall binary; spawns then pass `--srt-win` as `argv[1]` so the embedder's dispatcher can route to `srt_win::run_from_args`.
 

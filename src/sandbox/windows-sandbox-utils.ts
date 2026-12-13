@@ -210,8 +210,9 @@ export class WindowsSandboxError extends Error {
 // Types
 // ────────────────────────────────────────────────────────────────────
 
+/** Preferred at install. The installed permit may differ on a customized host. */
 export const DEFAULT_WINDOWS_PROXY_PORT_RANGE: readonly [number, number] = [
-  60180, 60435,
+  48896, 49151,
 ]
 
 /**
@@ -252,6 +253,8 @@ export interface WindowsWfpStatusResult {
   filters: number
   /** `[low, high]` for the loopback PERMIT, when known. */
   portRange?: [number, number]
+  /** Current Windows IPv4 TCP dynamic range, inclusive. */
+  dynamicPortRange?: [number, number]
   /**
    * Whether the installed filter set opens loopback — see
    * {@link WINDOWS_ALLOW_LOOPBACK_EFFECT}.
@@ -1099,6 +1102,7 @@ type RawWfpStatus = {
   state: WindowsWfpStatus
   filters: number
   port_range?: [number, number]
+  dynamic_port_range?: [number, number]
   allow_loopback?: boolean
   user_sid?: string
   hint?: string
@@ -1115,6 +1119,7 @@ function mapWfpStatus(raw: RawWfpStatus): WindowsWfpStatusResult {
     state: raw.state,
     filters: raw.filters,
     ...(raw.port_range && { portRange: raw.port_range }),
+    ...(raw.dynamic_port_range && { dynamicPortRange: raw.dynamic_port_range }),
     allowLoopback: raw.allow_loopback === true,
     ...(raw.user_sid && { userSid: raw.user_sid }),
     ...(raw.hint && { hint: raw.hint }),
@@ -1436,10 +1441,9 @@ function windowsInstallFlags(
   force: boolean,
 ): string {
   const [lo, hi] = ctx.proxyPortRange ?? DEFAULT_WINDOWS_PROXY_PORT_RANGE
-  const [defLo, defHi] = DEFAULT_WINDOWS_PROXY_PORT_RANGE
   return (
     (ctx.sublayerGuid ? ` --sublayer-guid ${ctx.sublayerGuid}` : '') +
-    (lo !== defLo || hi !== defHi ? ` --proxy-port-range ${lo}-${hi}` : '') +
+    (ctx.proxyPortRange ? ` --proxy-port-range ${lo}-${hi}` : '') +
     (ctx.sandboxUser && ctx.sandboxUser !== 'theora-sandbox'
       ? ` --sandbox-user ${ctx.sandboxUser}`
       : '') +
@@ -1647,9 +1651,38 @@ export function interpretWindowsWfpVerify(
   return { target: raw.target, stderr: r.stderr, probes, residuals, warnings }
 }
 
+/** Bind the probe itself so no other listener can take the chosen port. */
+export async function listenOutsideWindowsProxyRange(
+  listener: net.Server,
+  permit: readonly [number, number],
+): Promise<number> {
+  const [lo, hi] = permit
+  // A successful connect must be outside the proxy exception in both
+  // modes. Leave port 1 alone: it is the separate blocked target.
+  for (let port = 65535; port >= 1024; port--) {
+    if (port >= lo && port <= hi) continue
+    try {
+      listener.listen(port, '127.0.0.1')
+      await once(listener, 'listening')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'EADDRINUSE' || code === 'EACCES') continue
+      throw new WindowsSandboxError(
+        'wfp_verify_bind_failed',
+        `verifyWindowsWfpEgress: cannot listen on 127.0.0.1:${port}: ${String(err)}`,
+      )
+    }
+    return port
+  }
+  throw new WindowsSandboxError(
+    'wfp_verify_bind_failed',
+    `verifyWindowsWfpEgress: no free loopback port outside the WFP permit range [${lo},${hi}]`,
+  )
+}
+
 /**
  * Behavioral proof that the WFP egress fence is active for the
- * sandbox user. Binds a local listener on an ephemeral loopback port
+ * sandbox user. Binds a local listener on an explicit loopback port
  * outside the WFP loopback-permit range, then spawns `srt-win
  * runner` as the sandbox user (via `CreateProcessWithLogonW`) to
  * attempt direct TCP connects, one per token shape a sandboxed
@@ -1673,8 +1706,7 @@ export function interpretWindowsWfpVerify(
  * @param opts.target overrides the probe target (skips the local
  *   listener bind).
  * @param opts.proxyPortRange the WFP loopback-permit range the
- *   listener must avoid. Default
- *   {@link DEFAULT_WINDOWS_PROXY_PORT_RANGE}.
+ *   listener must avoid. Defaults to the installed permit.
  * @param opts.allowLoopback the session's `network.allowLocalBinding`;
  *   `srt-win` compares it with the installed loopback mode.
  * @param opts.sublayerGuid, opts.sandboxUser the session's install
@@ -1701,32 +1733,17 @@ export async function verifyWindowsWfpEgress(
   let target = opts.target
   let server: net.Server | undefined
   if (!target) {
-    // Bind ephemeral; retry if it lands inside the WFP
-    // loopback-permit range (a port in-range would be PERMITted
-    // even with the fence active → false `connected`).
-    const [lo, hi] = opts.proxyPortRange ?? DEFAULT_WINDOWS_PROXY_PORT_RANGE
-    for (let i = 0; i < 5; i++) {
-      // A connect that gets through is accepted while `srt-win` runs:
-      // drop it, and keep its errors from being uncaught.
-      const s = net.createServer(c => c.on('error', () => {}).destroy())
-      s.listen(0, '127.0.0.1')
-      await once(s, 'listening')
-      const p = (s.address() as net.AddressInfo).port
-      if (p < lo || p > hi) {
-        server = s
-        target = `127.0.0.1:${p}`
-        break
-      }
-      s.close()
-    }
-    if (!target) {
+    const permit =
+      opts.proxyPortRange ?? (await getWindowsWfpStatusAsync(opts)).portRange
+    if (!permit) {
       throw new WindowsSandboxError(
         'wfp_verify_bind_failed',
-        `verifyWindowsWfpEgress: could not bind a loopback ` +
-          `listener outside the WFP permit range [${lo},${hi}] in ` +
-          `5 attempts`,
+        'Cannot determine the installed proxy port range. Re-run windows-install --force.',
       )
     }
+    server = net.createServer(c => c.on('error', () => {}).destroy())
+    const port = await listenOutsideWindowsProxyRange(server, permit)
+    target = `127.0.0.1:${port}`
   }
   const args = ['wfp', 'verify', '--target', target]
   if (opts.anonymousEgress) args.push('--anonymous-egress')
@@ -2155,9 +2172,8 @@ export interface WindowsInstallOptions {
   /** WFP sublayer GUID. Omit for srt-win's compile-time default. */
   sublayerGuid?: string
   /**
-   * Loopback PERMIT port range. Must match what
-   * `SandboxRuntimeConfig.windows.proxyPortRange` will be set to.
-   * Default {@link DEFAULT_WINDOWS_PROXY_PORT_RANGE}.
+   * Loopback PERMIT port range. When omitted, the installer prefers
+   * {@link DEFAULT_WINDOWS_PROXY_PORT_RANGE} and avoids dynamic and excluded ports.
    */
   proxyPortRange?: readonly [number, number]
   /**
@@ -4768,6 +4784,37 @@ function interpretDependencyProbes(
     warnings.push(WINDOWS_ALLOW_LOOPBACK_EFFECT)
   }
 
+  if (fenced) {
+    const permit = ws.portRange
+    const pool = ws.dynamicPortRange
+    const configured = install.proxyPortRange
+    const reinstall = windowsInstallCommand(install, true)
+    if (!permit || !pool) {
+      errors.push(
+        `Cannot determine the installed WFP permit and dynamic TCP ranges. Update srt-win and re-run: ${reinstall}`,
+      )
+    } else if (
+      configured &&
+      configured[0] <= pool[1] &&
+      pool[0] <= configured[1]
+    ) {
+      errors.push(
+        `windows.proxyPortRange ${configured.join('-')} overlaps the Windows dynamic TCP range ${pool.join('-')}. Remove it or choose a disjoint range and reinstall.`,
+      )
+    } else if (permit[0] <= pool[1] && pool[0] <= permit[1]) {
+      errors.push(
+        `Installed WFP permit ${permit.join('-')} overlaps the Windows dynamic TCP range ${pool.join('-')}. Re-run: ${reinstall}`,
+      )
+    } else if (
+      configured &&
+      (configured[0] < permit[0] || configured[1] > permit[1])
+    ) {
+      errors.push(
+        `windows.proxyPortRange ${configured.join('-')} must be within the installed WFP permit ${permit.join('-')}. Omit it or re-run: ${reinstall}`,
+      )
+    }
+  }
+
   return result()
 }
 
@@ -4816,7 +4863,10 @@ export function checkWindowsDependencies(
  */
 export async function checkWindowsDependenciesAsync(
   opts: WindowsInstallContext & { srtWin?: SrtWinSpawn } = {},
-  onUser?: (user: WindowsSandboxUserStatus) => void,
+  onUser?: (
+    user: WindowsSandboxUserStatus,
+    permit?: readonly [number, number],
+  ) => void,
 ): Promise<SandboxDependencyCheck> {
   let srtWin: SrtWinSpawn
   try {
@@ -4829,6 +4879,10 @@ export async function checkWindowsDependenciesAsync(
     getWindowsSandboxUserStatusAsync({ srtWin }),
     getWindowsWfpStatusAsync({ sublayerGuid: opts.sublayerGuid, srtWin }),
   ])
-  if (user.status === 'fulfilled') onUser?.(user.value)
+  if (user.status === 'fulfilled')
+    onUser?.(
+      user.value,
+      wfp.status === 'fulfilled' ? wfp.value.portRange : undefined,
+    )
   return interpretDependencyProbes(opts, user, () => wfp)
 }
