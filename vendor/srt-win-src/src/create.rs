@@ -273,12 +273,27 @@ pub(crate) fn forget(conn: &Connection, path: &str) -> Result<Forgot> {
     }
     let root = load(conn, path)?
         .context("missing allowCreate snapshot; will not walk existing children")?;
-    clean_new(conn, path, &root, &crate::sid::current_user_sid()?)
-        .with_context(|| format!("allowCreate cleanup '{path}'"))?;
+    // A removed directory cannot leave an entry on its old object.
+    // A rename, an unreadable object or an offline disk is not proof.
+    let gone = path_id::is_drive_path(path)
+        && !path_id::on_network_drive(path)
+        && path_id::capture_file_id(path).is_err_and(|e| path_id::is_not_found(&e))
+        && matches!(
+            path_id::locate_by_file_id_local(&root.id),
+            path_id::Located::Gone
+        );
+    if !gone {
+        clean_new(conn, path, &root, &crate::sid::current_user_sid()?)
+            .with_context(|| format!("allowCreate cleanup '{path}'"))?;
+    }
     persist::marker_remove(path)?;
     conn.execute("DELETE FROM create_roots WHERE canonical_path=?", [path])?;
     persist::marker_clear_ever_if_unused(conn)?;
-    Ok(Forgot::Removed)
+    Ok(if gone {
+        Forgot::Absent
+    } else {
+        Forgot::Removed
+    })
 }
 
 pub(crate) fn retry_unheld(conn: &Connection) -> Result<()> {

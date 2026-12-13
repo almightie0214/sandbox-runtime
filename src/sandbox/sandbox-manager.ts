@@ -1335,9 +1335,18 @@ async function initializeSteps(
       : undefined
 
   // Check dependencies
-  const deps = await checkDependenciesAsync(undefined, {
-    windowsMxcSdk: mxcSdk,
-  })
+  let checkedUser:
+    | Awaited<ReturnType<typeof getWindowsSandboxUserStatusAsync>>
+    | undefined
+  const deps = await checkDependenciesAsync(
+    undefined,
+    {
+      windowsMxcSdk: mxcSdk,
+    },
+    user => {
+      checkedUser = user
+    },
+  )
   stopIfReset()
   if (deps.errors.length > 0) {
     if (deps.reinstallRequired) {
@@ -1484,7 +1493,8 @@ async function initializeSteps(
     // Resolve once (stats disk); captured module-level for wrap/reset.
     srtWinSpawn = resolveSrtWin(runtimeConfig.windows?.srtWin)
     const srtWin = srtWinSpawn
-    const u = await getWindowsSandboxUserStatusAsync({ srtWin })
+    const u =
+      checkedUser ?? (await getWindowsSandboxUserStatusAsync({ srtWin }))
     stopIfReset()
     if (!u.provisioned || !u.credPresent) {
       config = undefined
@@ -2053,6 +2063,9 @@ function checkDependencies(
 async function checkDependenciesAsync(
   ripgrepConfig?: RipgrepConfig,
   options?: CheckDependenciesOptions,
+  onUser?: (
+    user: Awaited<ReturnType<typeof getWindowsSandboxUserStatusAsync>>,
+  ) => void,
 ): Promise<SandboxDependencyCheck> {
   const mxc = mxcDependencies(options)
   if (mxc) return mxc
@@ -2064,7 +2077,7 @@ async function checkDependenciesAsync(
   }
   const common = checkDependenciesCommon(ripgrepConfig)
   if ('done' in common) return common.done
-  return checkWindowsDependenciesAsync(common.windows)
+  return checkWindowsDependenciesAsync(common.windows, onUser)
 }
 
 /**
@@ -2407,12 +2420,9 @@ function getFsWriteConfig(): FsWriteRestrictionConfig {
  * covered). Directory targets are accepted (the `(OI)(CI)` ACEs
  * cover the subtree).
  *
- * The sandbox user has no inherent rights on real-user-owned files,
- * so `allowWrite` (the working-tree roots) becomes a per-session
- * `MODIFY_NO_FDC` ALLOW ACE for `<sb-SID>`, `allowRead` a
- * `READ|EXECUTE` ALLOW ACE, and `denyRead`/`denyWrite` become an
- * explicit DENY ACE for `<sb-SID>` on the target plus a
- * `(OI)(CI) FILE_DELETE_CHILD` DENY on its parent.
+ * Write grants use a per-root restricting SID. Write denies use a
+ * different restricting SID for each holder. Read grants and profile
+ * exclusions remain separate from that write check.
  * {@link rankWindowsFsAccess} ranks the lists against each other.
  *
  * `maskedFiles`: see {@link windowsMaskedFileDenies}.
@@ -3070,6 +3080,7 @@ async function wrapWithSandboxOnce(
 
     case 'linux':
       return wrapCommandWithSandboxLinux({
+        allowEnv: customConfig?.linux?.allowEnv ?? config?.linux?.allowEnv,
         command,
         commandId,
         needsNetworkRestriction,

@@ -136,6 +136,18 @@ pub fn provision(name: &str, we_own_it: bool) -> Result<ProvisionedUser> {
     })
 }
 
+/// CreateProfile is idempotent for an existing profile. This runs only
+/// in the elevated install step, never on an ordinary session start.
+pub fn ensure_profile(name: &str, sid: &str) -> Result<()> {
+    use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    use windows::Win32::UI::Shell::CreateProfile;
+    let mut path = [0u16; 260];
+    match unsafe { CreateProfile(pcwstr(&wstr(sid)), pcwstr(&wstr(name)), &mut path) } {
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.into() => Ok(()),
+        result => result.context("create sandbox user profile"),
+    }
+}
+
 /// Delete `name`'s roaming/local profile (best-effort), the account
 /// itself, [`SANDBOX_GROUP`], and the Winlogon hide value.
 /// Idempotent — every step tolerates already-absent state.

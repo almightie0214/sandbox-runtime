@@ -62,6 +62,7 @@ export interface LinuxSandboxParams {
   javaAgentJarPath?: string
   readConfig?: FsReadRestrictionConfig
   writeConfig?: FsWriteRestrictionConfig
+  allowEnv?: readonly string[]
   /** Environment variable names to unset inside the sandbox (bwrap --unsetenv) */
   unsetEnvVars?: string[]
   /** Environment variables to set inside the sandbox (bwrap --setenv NAME VALUE) */
@@ -3610,22 +3611,26 @@ export async function wrapCommandWithSandboxLinux(
     (readConfig && readConfig.denyOnly.length > 0) ||
     (maskedFileBinds !== undefined && maskedFileBinds.length > 0)
   const hasWriteRestrictions = writeConfig !== undefined
-  const hasEnvRestrictions =
-    (unsetEnvVars !== undefined && unsetEnvVars.length > 0) ||
-    (setEnvVars !== undefined && Object.keys(setEnvVars).length > 0)
-  const hasGitConfig = (gitSafeDirectories?.length ?? 0) > 0
+  // The environment boundary applies even without a filesystem or network rule.
+  const inherited = new Set([
+    'PATH',
+    'HOME',
+    'USER',
+    'LOGNAME',
+    'LANG',
+    'LC_ALL',
+    'LC_CTYPE',
+    'TERM',
+    'TZ',
+    ...(params.allowEnv ?? []),
+  ])
+  for (const k of unsetEnvVars ?? []) inherited.delete(k)
+  for (const k of Object.keys(setEnvVars ?? {})) inherited.delete(k)
 
-  // Check if we need any sandboxing
-  if (
-    !needsNetworkRestriction &&
-    !hasReadRestrictions &&
-    !hasWriteRestrictions &&
-    !hasEnvRestrictions &&
-    !hasGitConfig
-  ) {
-    return command
+  for (const key of inherited) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
+      throw new Error('Invalid linux.allowEnv name')
   }
-
   // Mark this sandbox invocation as active. cleanupBwrapMountPoints() will
   // defer file deletion until this (and every other concurrent) invocation
   // has been cleaned up. The matching decrement happens in
@@ -3643,7 +3648,15 @@ export async function wrapCommandWithSandboxLinux(
     attributionKeyFor(command, commandId),
   )
 
-  const bwrapArgs: string[] = ['--new-session', '--die-with-parent']
+  const bwrapArgs: string[] = [
+    '--new-session',
+    '--die-with-parent',
+    '--clearenv',
+  ]
+  for (const key of inherited) {
+    const value = process.env[key]
+    if (value !== undefined) bwrapArgs.push('--setenv', key, value)
+  }
   let applySeccompPrefix: string | undefined
 
   try {
@@ -3699,27 +3712,27 @@ export async function wrapCommandWithSandboxLinux(
     // before the proxy --setenv flags below: bwrap applies env operations in
     // argument order, so SRT's own proxy plumbing vars survive even if a
     // caller lists one of them as a denied credential.
-    if (hasEnvRestrictions) {
-      for (const name of unsetEnvVars ?? []) {
-        bwrapArgs.push('--unsetenv', name)
-      }
-      // Masked credentials override the inherited real value with a
-      // sentinel; bwrap --setenv replaces any inherited value of NAME.
-      for (const [name, value] of Object.entries(setEnvVars ?? {})) {
-        bwrapArgs.push('--setenv', name, value)
-      }
+    for (const name of unsetEnvVars ?? []) {
+      bwrapArgs.push('--unsetenv', name)
+    }
+    // Masked credentials override the inherited real value with a
+    // sentinel; bwrap --setenv replaces any inherited value of NAME.
+    for (const [name, value] of Object.entries(setEnvVars ?? {})) {
+      bwrapArgs.push('--setenv', name, value)
     }
 
     // ========== GIT CONFIG (safe.directory) ==========
     // Under `--unshare-user` the repo owner's uid is unmapped so git
     // sees dubious ownership. `buildPosixGitSafeDirEnv` composes
-    // against the child's actual starting env (process.env inherited,
+    // against the child's actual starting env (allowed names only,
     // unsetEnvVars dropped, setEnvVars overlaid) so an ambient
     // GIT_CONFIG_COUNT is continued, not clobbered.
     if (gitSafeDirectories && gitSafeDirectories.length > 0) {
       const gitCfg = buildPosixGitSafeDirEnv({
         safeDirs: gitSafeDirectories,
-        unsetEnvVars,
+        unsetEnvVars: inherited.has('GIT_CONFIG_COUNT')
+          ? unsetEnvVars
+          : [...(unsetEnvVars ?? []), 'GIT_CONFIG_COUNT'],
         setEnvVars,
       })
       for (const [name, value] of Object.entries(gitCfg)) {
@@ -3763,6 +3776,13 @@ export async function wrapCommandWithSandboxLinux(
         // Add proxy environment variables
         // HTTP_PROXY points to the socat listener inside the sandbox (port 3128)
         // which forwards to the Unix socket that bridges to the host's proxy server
+        if (
+          (!inherited.has('NODE_USE_ENV_PROXY') ||
+            process.env.NODE_USE_ENV_PROXY === undefined) &&
+          setEnvVars?.NODE_USE_ENV_PROXY === undefined
+        ) {
+          bwrapArgs.push('--setenv', 'NODE_USE_ENV_PROXY', '1')
+        }
         const proxyEnv = generateProxyEnvVars(
           3128, // Internal HTTP listener port
           1080, // Internal SOCKS listener port
@@ -3783,11 +3803,13 @@ export async function wrapCommandWithSandboxLinux(
         // JVMs ignore the proxy env vars above; the agent jar translates
         // them into system properties + an Authenticator at JVM start
         // (see java-proxy-agent.ts). Composed against the inherited value
-        // so a caller's own JAVA_TOOL_OPTIONS survives.
+        // so an explicitly allowed JAVA_TOOL_OPTIONS survives.
         const javaToolOptions = buildJavaToolOptions({
           agentJarPath: javaAgentJarPath,
           unsetEnvVars,
-          inherited: process.env.JAVA_TOOL_OPTIONS,
+          inherited: inherited.has('JAVA_TOOL_OPTIONS')
+            ? process.env.JAVA_TOOL_OPTIONS
+            : undefined,
         })
         if (javaToolOptions !== undefined) {
           bwrapArgs.push('--setenv', 'JAVA_TOOL_OPTIONS', javaToolOptions)
@@ -3949,7 +3971,7 @@ export async function wrapCommandWithSandboxLinux(
     if (needsNetworkRestriction) restrictions.push('network')
     if (hasReadRestrictions || hasWriteRestrictions)
       restrictions.push('filesystem')
-    if (hasEnvRestrictions) restrictions.push('env')
+    restrictions.push('env')
     if (applySeccompPrefix) restrictions.push('seccomp(unix-block)')
 
     logForDebugging(

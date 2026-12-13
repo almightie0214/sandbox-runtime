@@ -2391,7 +2391,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
   const RAW_WFP = JSON.stringify({
     state: 'installed',
     filters: 4,
-    port_range: [60180, 60189],
+    port_range: [60180, 60435],
     user_sid: 'S-1-5-21-1',
   })
   // `srt-win status` (combined readback after install).
@@ -2738,7 +2738,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const opts = {
       sublayerGuid: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-      proxyPortRange: [60180, 60189] as const,
+      proxyPortRange: [60180, 60435] as const,
       sandboxUser: 'theora-srt-sb-test',
       force: true,
       skipProfileGrant: true,
@@ -2757,7 +2757,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       '--sublayer-guid',
       opts.sublayerGuid,
       '--proxy-port-range',
-      '60180-60189',
+      '60180-60435',
       '--sandbox-user',
       'theora-srt-sb-test',
       '--force',
@@ -3148,7 +3148,11 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       20,
       () => inFlight--,
     )
-    await checkWindowsDependenciesAsync({ srtWin })
+    let checked = false
+    await checkWindowsDependenciesAsync({ srtWin }, user => {
+      checked = user.provisioned
+    })
+    expect(checked).toBe(true)
     expect(maxInFlight).toBe(2)
   })
 
@@ -3156,7 +3160,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     stubSpawn(argv => ({ status: 0, stdout: stdoutFor(argv) }))
     const srtWin = resolveSrtWin({ path: process.execPath })
     const opts = {
-      proxyPortRange: [60180, 60189] as const,
+      proxyPortRange: [60180, 60435] as const,
       allowLoopback: true,
       force: true,
       srtWin,
@@ -3168,7 +3172,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       SRT_WIN_DISPATCH_ARG1,
       'install',
       '--proxy-port-range',
-      '60180-60189',
+      '60180-60435',
       '--allow-loopback',
       '--force',
     ])
@@ -3217,7 +3221,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     }))
     const sync = getWindowsWfpStatus({ srtWin })
     expect(sync.allowLoopback).toBe(true)
-    expect(sync.portRange).toEqual([60180, 60189])
+    expect(sync.portRange).toEqual([60180, 60435])
     expect(await getWindowsWfpStatusAsync({ srtWin })).toEqual(sync)
     spawnSpy.mockRestore()
     spawnSyncSpy.mockRestore()
@@ -3958,7 +3962,7 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
   const RAW_WFP = {
     state: 'installed',
     filters: 4,
-    port_range: [60180, 60189],
+    port_range: [60180, 60435],
     user_sid: SID,
   }
   type SyncResult = { status: number; stdout: string; stderr: string }
@@ -3977,7 +3981,9 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
   /** The sandbox account of this test: the fence check is kept per account. */
   let sid = SID
   let accounts = 0
+  let userStatusCalls = 0
   const stdoutFor = (argv: readonly string[]): string => {
+    if (argv.includes('user') && argv.includes('status')) userStatusCalls++
     const user = {
       ...RAW_USER,
       user: { ...RAW_USER.user, sid },
@@ -4011,6 +4017,7 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
 
   beforeEach(() => {
     sid = `${SID}-${++accounts}`
+    userStatusCalls = 0
     persistentGrants = undefined
     capabilities = SRT_WIN_CAPABILITIES
     setupVersions = {}
@@ -4137,6 +4144,7 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
 
     it('one acl grant --persistent carries roots and denies; no per-session grant or stamp; the probe gets the roots; exec gets --write-root', async () => {
       await SandboxManager.initialize(config())
+      expect(userStatusCalls).toBe(1)
       expect(subs()).toEqual(['grant'])
       expect(acl[0].argv).toContain('--persistent')
       const stdin = acl[0].stdin as Record<string, string[]>
@@ -4340,7 +4348,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
   const RAW_WFP = {
     state: 'installed',
     filters: 4,
-    port_range: [60180, 60189],
+    port_range: [60180, 60435],
     user_sid: SID,
   }
   const stdoutFor = (argv: readonly string[]): string =>
@@ -7166,7 +7174,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
       const wfp = {
         state: 'installed',
         filters: 4,
-        port_range: [60180, 60189],
+        port_range: [60180, 60435],
         user_sid: SID,
       }
       return argv.includes('install')

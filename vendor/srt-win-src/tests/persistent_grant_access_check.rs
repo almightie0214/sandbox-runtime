@@ -323,3 +323,40 @@ fn create_root_and_creator_owner_access_matrix() {
         CloseHandle(other).unwrap();
     }
 }
+
+#[test]
+fn writer_deny_only_matches_the_holder_token() {
+    let cap = new_capability_sid().unwrap();
+    let deny = srt_win::persist::new_session_deny_sid().unwrap();
+    assert!(!srt_win::persist::is_capability_sid(&deny));
+    assert!(srt_win::persist::is_session_deny_sid(&deny));
+    let want = PersistentWant {
+        group_sid: AUTHENTICATED_USERS,
+        real_user_sid: SOMEONE_ELSE,
+        capability_sid: Some(&cap),
+        deny: None,
+        deny_fdc: false,
+        deny_delete: false,
+        profile: None,
+    };
+    let mut entries = persistent_aces(&want);
+    entries.insert(
+        0,
+        AceView {
+            deny: true,
+            inherited: false,
+            flags: 3,
+            mask: 0x10116,
+            sid: deny.clone(),
+        },
+    );
+    let a = child_token(true, &[cap.clone(), deny]);
+    let b = child_token(true, &[cap]);
+    assert!(!granted(a, SOMEONE_ELSE, &entries, FILE_WRITE_DATA));
+    assert!(granted(a, SOMEONE_ELSE, &entries, FILE_READ_DATA));
+    assert!(granted(b, SOMEONE_ELSE, &entries, FILE_WRITE_DATA));
+    unsafe {
+        CloseHandle(a).unwrap();
+        CloseHandle(b).unwrap();
+    }
+}

@@ -21,9 +21,9 @@ $Sublayer  = 'e33e8071-d570-4dec-b97d-cb615dd8ea71'
 # Loopback PERMIT is scoped to this port range. Anything on
 # 127.0.0.1 outside it is BLOCKed. Match srt-win's default but pass
 # it explicitly so this script doesn't drift if the default changes.
-$PortRange = '60180-60189'
+$PortRange = '60180-60435'
 $PortLo    = 60180
-$PortHi    = 60189
+$PortHi    = 60435
 
 # Bind a TcpListener on the first free port from $candidates, on
 # 127.0.0.1 unless another address is given. Throws if none bind.

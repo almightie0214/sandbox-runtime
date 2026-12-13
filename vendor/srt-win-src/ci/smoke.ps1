@@ -34,7 +34,7 @@ Write-Host "srt-win smoke: exe=$Exe sublayer=$InstallSublayer"
 $isl = @('--sublayer-guid', $InstallSublayer)
 # Explicit so the assertions below are deterministic even if the
 # compiled-in default changes.
-$pr = @('--proxy-port-range', '60180-60189')
+$pr = @('--proxy-port-range', '60180-60435')
 
 function Run([string[]]$argv) {
   & $Exe @argv
@@ -52,7 +52,7 @@ function MustFail([string[]]$argv, [string]$why) {
 
 # ── negative input ──────────────────────────────────────────────────
 MustFail (@('install', '--proxy-port-range', '100-50') + $isl) 'low>high'
-MustFail (@('install', '--proxy-port-range', '1-1000') + $isl) 'range too wide'
+MustFail (@('install', '--proxy-port-range', '1-65536') + $isl) 'invalid high port'
 MustFail (@('install', '--proxy-port-range', '60180') + $isl) 'missing dash'
 
 # ── pre-install absent ───────────────────────────────────────────────
@@ -73,8 +73,8 @@ $iw = J (@('wfp', 'status') + $isl)
 if ($iw.state -ne 'installed' -or $iw.filters -lt 4) {
   throw "install: wfp expected installed/>=4, got $($iw.state)/$($iw.filters)"
 }
-if ($iw.port_range[0] -ne 60180 -or $iw.port_range[1] -ne 60189) {
-  throw "install: expected port_range [60180,60189], got [$($iw.port_range -join ',')]"
+if ($iw.port_range[0] -ne 60180 -or $iw.port_range[1] -ne 60435) {
+  throw "install: expected port_range [60180,60435], got [$($iw.port_range -join ',')]"
 }
 
 # ── sandbox user provisioned by install ────────────────────────────
@@ -83,6 +83,11 @@ Write-Host "user status: $($us | ConvertTo-Json -Compress)"
 if (-not $us.user.exists)            { throw "install: sandbox user not provisioned" }
 if (-not $us.user.sid -or -not $us.user.sid.StartsWith('S-1-5-21-')) {
   throw "install: sandbox user SID missing or malformed: '$($us.user.sid)'"
+}
+$profileKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($us.user.sid)"
+$preloaded = (Get-ItemProperty -LiteralPath $profileKey -ErrorAction Stop).ProfileImagePath
+if (-not (Test-Path -LiteralPath ([Environment]::ExpandEnvironmentVariables($preloaded)))) {
+  throw 'install: profile not created before first exec'
 }
 if (-not $us.user.group_exists)      { throw "install: theora-sandbox-users group missing" }
 if (-not $us.user.in_builtin_users)  { throw "install: sandbox user not in BUILTIN\Users" }

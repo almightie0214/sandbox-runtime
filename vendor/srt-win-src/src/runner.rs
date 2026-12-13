@@ -60,6 +60,9 @@ pub enum RunnerCmd {
 /// Inputs to a single [`RunnerCmd::Exec`].
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RunnerSpec {
+    /// The broker's user, never the sandbox user or an environment override.
+    #[serde(default)]
+    pub broker_sid: Option<String>,
     /// `argv[0]` = target executable; `argv[1..]` = its arguments.
     pub argv: Vec<String>,
     /// `(KEY, VALUE)` pairs overlaid on the runner's own environment
@@ -137,6 +140,7 @@ pub fn run() -> Result<u32> {
                 &spec.env_overlay,
                 spec.write_restricted_token,
                 &spec.capability_sids,
+                spec.broker_sid.as_deref(),
             )
         }
         RunnerCmd::InstallCa { der } => {
@@ -169,6 +173,7 @@ mod tests {
     #[test]
     fn cmd_roundtrip() {
         let s = RunnerCmd::Exec(RunnerSpec {
+            broker_sid: Some(crate::sid::current_user_sid().unwrap()),
             argv: vec!["cmd.exe".into(), "/c".into(), "echo hi".into()],
             env_overlay: vec![("PATH".into(), r"C:\a;C:\b".into())],
             write_restricted_token: true,

@@ -87,6 +87,9 @@ pub struct Mask(u32);
 
 impl Mask {
     // Standard rights.
+    pub const PROCESS_TERMINATE: Self = Self(0x1);
+    pub const JOB_TERMINATE: Self = Self(0x8);
+    pub const TRAVERSE_ATTRIBUTES: Self = Self(0xa0);
     pub const DELETE: Self = Self(0x0001_0000);
     pub const READ_CONTROL: Self = Self(0x0002_0000);
     pub const WRITE_DAC: Self = Self(0x0004_0000);
@@ -1245,7 +1248,11 @@ fn apply_sandbox_aces_how(
     // stay unmoved; the set's entries go around them.
     let (denies, allows) = set.aces(sid.as_psid());
     let stays = |hdr: &ACE_HEADER, body: &[u8]| {
-        hdr.AceFlags & INHERITED_ACE == 0 && !ace_sid_is(body, sid_bytes)
+        hdr.AceFlags & INHERITED_ACE == 0
+            && (!ace_sid_is(body, sid_bytes)
+                || ace_view(hdr, body).is_some_and(|a| {
+                    !a.deny && a.mask == Mask::TRAVERSE_ATTRIBUTES.bits() && a.flags == 0
+                }))
     };
     let group = sandbox_group_sid
         .map(LocalPsid::from_string)
@@ -1730,6 +1737,59 @@ pub(crate) fn clean_created(h: HANDLE, path: &str, sandbox: &str, real: &str) ->
         {
             bail!("sandbox ownership or access remains on '{path}'");
         }
+    }
+    Ok(())
+}
+
+/// Only the deny on a named target propagates. Parent grants and
+/// delete-child guards never expose or rewrite sibling subtrees.
+pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Result<()> {
+    let (deny, mask, flags) = match kind {
+        "traverse" => (false, Mask::TRAVERSE_ATTRIBUTES.bits(), NO_INHERIT),
+        "session_fdc" => (true, Mask::FILE_DELETE_CHILD.bits(), NO_INHERIT),
+        "session_write" => (true, DenyMask::WriteDeny.bits(), OICI),
+        _ => bail!("unknown access entry {kind}"),
+    };
+    let trustee = LocalPsid::from_string(sid)?;
+    let h = open_to_write_dacl(path)?;
+    let (sd, old) = read_handle_dacl(h.raw(), path)?;
+    if old.is_null() {
+        bail!("null DACL on '{path}'");
+    }
+    let kept = filter_aces(old, |hdr, body| {
+        hdr.AceFlags & INHERITED_ACE == 0
+            && !ace_view(hdr, body).is_some_and(|a| {
+                a.sid == sid
+                    && a.deny == deny
+                    && a.mask == mask
+                    && (kind == "session_write" || a.flags == 0)
+            })
+    })?;
+    let mut head = Vec::new();
+    let mut tail = Vec::new();
+    if add && deny {
+        head.push(NewAce::Deny(trustee.as_psid(), mask, flags));
+    }
+    if add && !deny {
+        tail.push(NewAce::Allow(trustee.as_psid(), mask, flags));
+    }
+    let new = rebuild_acl(kept.2, &head, &kept, &tail)?;
+    if kind == "session_write" {
+        commit_dacl(
+            DaclTarget::Handle(h.raw(), path),
+            &sd,
+            old,
+            &new,
+            Commit::Walk,
+        )?;
+    } else if explicit_raw(old)? != explicit_raw(new.as_ptr())? {
+        write_dacl_on_object(
+            h.raw(),
+            old,
+            &new,
+            sd_dacl_protected(&sd)?,
+            sd_dacl_auto_inherited(&sd)?,
+        )?;
     }
     Ok(())
 }

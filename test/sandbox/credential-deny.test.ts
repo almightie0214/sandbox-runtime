@@ -418,6 +418,7 @@ describe.if(isLinux)('credential deny on Linux (bwrap)', () => {
     await SandboxManager.reset()
     await SandboxManager.initialize(
       baseConfig({
+        linux: { allowEnv: [ALLOWED_ENV_VAR, DENIED_ENV_VAR] },
         filesystem: {
           denyRead: [],
           allowWrite: [TEST_DIR, '/tmp'],
@@ -524,10 +525,19 @@ describe.if(isLinux)('credential deny on Linux (bwrap)', () => {
       expect(result.stdout).not.toContain('super-secret-value')
     })
 
-    it('a non-denied env var is still inherited inside the sandbox', async () => {
-      const wrapped = await SandboxManager.wrapWithSandbox(
-        `printenv ${ALLOWED_ENV_VAR}`,
-      )
+    it('an explicitly allowed env var is inherited inside the sandbox', async () => {
+      // The allow list is evaluated by the host at wrap time.
+      const prior = process.env[ALLOWED_ENV_VAR]
+      process.env[ALLOWED_ENV_VAR] = childEnv[ALLOWED_ENV_VAR]
+      let wrapped: string
+      try {
+        wrapped = await SandboxManager.wrapWithSandbox(
+          'printenv ' + ALLOWED_ENV_VAR,
+        )
+      } finally {
+        if (prior === undefined) delete process.env[ALLOWED_ENV_VAR]
+        else process.env[ALLOWED_ENV_VAR] = prior
+      }
       const result = runInSandbox(wrapped)
 
       expect(result.status).toBe(0)

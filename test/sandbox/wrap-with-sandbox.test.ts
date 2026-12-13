@@ -182,9 +182,9 @@ describe('restriction pattern semantics', () => {
 
   describe('no sandboxing needed (early return)', () => {
     it.if(isLinux)(
-      'returns command unchanged when no restrictions on Linux',
+      'still filters the environment when no restrictions on Linux',
       async () => {
-        // No network, empty read deny, no write config = no sandboxing
+        // No network, empty read deny, no write config still leaves the environment boundary
         const result = await wrapCommandWithSandboxLinux({
           command,
           needsNetworkRestriction: false,
@@ -192,7 +192,7 @@ describe('restriction pattern semantics', () => {
           writeConfig: undefined,
         })
 
-        expect(result).toBe(command)
+        expect(result).toContain('--clearenv')
       },
     )
 
@@ -212,7 +212,7 @@ describe('restriction pattern semantics', () => {
     )
 
     it.if(isLinux)(
-      'returns command unchanged with undefined readConfig on Linux',
+      'still filters the environment with undefined readConfig on Linux',
       async () => {
         const result = await wrapCommandWithSandboxLinux({
           command,
@@ -221,7 +221,7 @@ describe('restriction pattern semantics', () => {
           writeConfig: undefined,
         })
 
-        expect(result).toBe(command)
+        expect(result).toContain('--clearenv')
       },
     )
 

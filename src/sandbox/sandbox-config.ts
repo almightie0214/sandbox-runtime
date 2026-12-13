@@ -1137,14 +1137,14 @@ export const WindowsConfigSchema = z.object({
     .describe('Deprecated alias for sublayerGuid.'),
   proxyPortRange: z
     .tuple([z.number().int().min(1), z.number().int().max(65535)])
-    .refine(([lo, hi]) => lo <= hi && hi - lo <= 64, {
-      message: 'low must be ≤ high and range width ≤ 64',
+    .refine(([lo, hi]) => lo <= hi, {
+      message: 'low must be ≤ high',
     })
     .optional()
     .describe(
       'Inclusive [low, high] port range the JS mux proxy listeners bind ' +
         'inside. MUST match the range passed to `srt-win install ' +
-        '--proxy-port-range` (default 60180–60189) — the WFP loopback ' +
+        '--proxy-port-range` (default 60180–60435) — the WFP loopback ' +
         'permit only covers ports in that range.',
     ),
   srtWin: SrtWinConfigSchema.optional().describe(
@@ -1297,6 +1297,16 @@ export const SandboxRuntimeConfigSchema = z
           'When set, used instead of looking under vendor/java-proxy-agent/. ' +
           'For consumers that bundle sandbox-runtime and ship the jar separately.',
       ),
+    linux: z
+      .object({
+        allowEnv: z
+          .array(envVarNameSchema)
+          .optional()
+          .describe(
+            'Additional host environment variable names to pass to Linux commands.',
+          ),
+      })
+      .optional(),
     windows: WindowsConfigSchema.optional().describe(
       'Windows-specific settings (WFP sublayer, proxy port range).',
     ),

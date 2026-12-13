@@ -211,7 +211,7 @@ export class WindowsSandboxError extends Error {
 // ────────────────────────────────────────────────────────────────────
 
 export const DEFAULT_WINDOWS_PROXY_PORT_RANGE: readonly [number, number] = [
-  60180, 60189,
+  60180, 60435,
 ]
 
 /**
@@ -4816,6 +4816,7 @@ export function checkWindowsDependencies(
  */
 export async function checkWindowsDependenciesAsync(
   opts: WindowsInstallContext & { srtWin?: SrtWinSpawn } = {},
+  onUser?: (user: WindowsSandboxUserStatus) => void,
 ): Promise<SandboxDependencyCheck> {
   let srtWin: SrtWinSpawn
   try {
@@ -4828,5 +4829,6 @@ export async function checkWindowsDependenciesAsync(
     getWindowsSandboxUserStatusAsync({ srtWin }),
     getWindowsWfpStatusAsync({ sublayerGuid: opts.sublayerGuid, srtWin }),
   ])
+  if (user.status === 'fulfilled') onUser?.(user.value)
   return interpretDependencyProbes(opts, user, () => wfp)
 }

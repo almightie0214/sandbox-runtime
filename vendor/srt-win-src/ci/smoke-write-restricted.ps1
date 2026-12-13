@@ -23,9 +23,9 @@ $ErrorActionPreference = 'Stop'
 
 # Fixed test-only sublayer; referenced by cleanup.ps1.
 $Sublayer  = 'db91c9db-0a83-4a58-8cfc-92f106c905fb'
-$PortRange = '60180-60189'
+$PortRange = '60180-60435'
 $PortLo    = 60180
-$PortHi    = 60189
+$PortHi    = 60435
 
 # Absolute: sandboxed children run these binaries and do not share our cwd.
 $ExeAbs = (Resolve-Path $Exe).Path
@@ -483,6 +483,19 @@ const n=require('net');const p=String.raw`\\.\pipe\NAME`;let t=0;(function go(){
     Write-Host "E-obs: option OFF (not asserted): $($r.out.Trim())"
   }
 
+  # Traversal is granted on this directory only. An unreadable
+  # sibling stays hidden and the directory cannot be enumerated.
+  $parentOnly = New-AclDir 'parentOnly' @()
+  $tool = Join-Path $parentOnly 'tool.txt'
+  Set-Content $tool 'allowed'
+  Set-Content "$parentOnly\other.txt" 'hidden'
+  Stdin @('acl','grant','--persistent','--holder-pid',$PID,'--sandbox-user-sid',$sbSid) (ConvertTo-Json -Compress @{read=@($tool)})
+  $probe = 'const fs=require("fs"),p=process.argv[1];fs.lstatSync(p);fs.readFileSync(p+"/tool.txt");for(const f of [()=>fs.readdirSync(p),()=>fs.readFileSync(p+"/other.txt")]){try{f();process.exit(9)}catch(e){if(!["EACCES","EPERM"].includes(e.code))throw e}}'
+  $r = SbOn @((Get-Command node.exe).Source,'-e',$probe,$parentOnly)
+  if ($r.exit -ne 0) { Fail "parent stat/list isolation failed: $($r.raw)" }
+  End-Session
+  if ((Sddl $parentOnly) -match [regex]::Escape(";;;$sbSid)")) { Fail 'parent traversal entry left behind' }
+
   # Creation only: repeat after an unrelated grant propagates the ACL.
   $cr = New-AclDir 'create' @()
   $existing = Join-Path $cr 'existing'
@@ -777,7 +790,7 @@ for (const op of [
     $line = "echo $tag>> `"$denyF`" & echo $tag>> `"$sbOwned`" & " +
             "icacls `"$sbOwned`" /remove:d *$($script:grpSid) & icacls `"$sbOwned`" /grant *${sbSid}:(F) & " +
             "echo $tag-2>> `"$sbOwned`" & del /q `"$denyF`" `"$sbOwned`" & echo $tag-SIB> `"$pa\$tag.txt`""
-    $r = SbRoots @($pa) @($cmd, '/d', '/s', '/c', $line)
+    $r = Wait-Sb (Start-Sb @('--write-restricted-token','--held-by',"$PID",'--write-root',$pa,'--',$cmd,'/d','/s','/c',$line))
     $bad = @()
     foreach ($f in @($denyF, $sbOwned)) {
       if (-not (Test-Path $f)) { $bad += "$f deleted" }
@@ -789,17 +802,20 @@ for (const op of [
   $t = Try-Denied 'P4-DURING'
   if ($t.bad.Count -eq 0) { Ok 'P4: deny targets in PA (one real-user-owned, one sandbox-owned) hold during a session; the owner cannot take the deny off' }
   else { Fail "P4: during the session: $($t.bad -join '; '). raw: $($t.raw)" }
-  # Between sessions: the next start writes nothing and the ACEs still hold.
+  # Same root and account, different holder. The first session's DENY
+  # must not match a command holding the root independently.
+  $denyAce = '\(D;[^)]*;;;S-1-0-' + ([uint32]0x74646e79) + '-'
+  if ((Sddl $denyF) -notmatch $denyAce) { Fail 'P4: session denial missing' }
+  $r = SbRoots @($pa) @($cmd,'/c',"echo SECOND>> $denyF")
+  if ((Get-Content -Raw $denyF) -notmatch 'SECOND') { Fail "P4: unrelated holder blocked $($r.raw)" }
   End-Session
-  $denyAce = '\(D;[^)]*;;;' + [regex]::Escape($script:grpSid) + '\)'
-  foreach ($f in @($denyF, $sbOwned)) {
-    if ((Sddl $f) -notmatch $denyAce) { Fail "P4: $f lost its sandbox-group deny ACE after the session ended: $(Sddl $f)" }
+  foreach ($f in @($denyF,$sbOwned)) {
+    if ((Sddl $f) -match $denyAce) { Fail "P4: session deny still on $f" }
   }
   $g = Grant-P @($pa)
-  if ($g.exit -ne 0 -or $g.writes -ne 0) { Fail "P4: the next session start: exit=$($g.exit), DACL writes=$($g.writes) (want 0)" }
-  $t = Try-Denied 'P4-AFTER'
-  if ($t.bad.Count -eq 0) { Ok 'P4: the deny targets still hold in the next session, with zero DACL writes at its start' }
-  else { Fail "P4: in the next session: $($t.bad -join '; '). raw: $($t.raw)" }
+  $r = SbRoots @($pa) @($cmd,'/c',"echo NEXT>> $denyF")
+  if ((Get-Content -Raw $denyF) -notmatch 'NEXT') { Fail 'P4: next holder blocked' }
+  else { Ok 'P4: denyWrite belongs only to its holder' }
 
   # ── P5: the real user and their own file ─────────────────────────
   $pc = Join-Path $root 'pc'

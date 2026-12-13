@@ -224,9 +224,11 @@ pub fn make_sandbox_token(
     }
     if let Some(bad) = capability_sids
         .iter()
-        .find(|s| !crate::persist::is_capability_sid(s))
+        .find(|s| !crate::persist::is_capability_sid(s) && !crate::persist::is_session_deny_sid(s))
     {
-        return Err(anyhow!("'{bad}' is not a capability SID"));
+        return Err(anyhow!(
+            "'{bad}' is not a capability SID or a session deny SID"
+        ));
     }
     // SIDs to disable: `BUILTIN\Administrators` + every
     // `SE_GROUP_LOGON_ID` group in `base` (see module doc — the

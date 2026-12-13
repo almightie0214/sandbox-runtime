@@ -121,7 +121,7 @@ $ErrorActionPreference = 'Stop'
 
 # Fixed test-only sublayer; referenced by cleanup.ps1.
 $Sublayer  = '9061553b-de99-4395-acff-8d013e35e847'
-$PortRange = '60180-60189'
+$PortRange = '60180-60435'
 $CapPrefix = 'S-1-0-{0}-' -f 0x74736278 # tsbx
 
 if (-not $HooksExe) {

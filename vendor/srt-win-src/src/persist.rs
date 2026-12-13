@@ -22,6 +22,11 @@ use crate::state_db::Locked;
 
 /// First sub-authority of every capability SID: ASCII `"tsbx"`.
 const CAPABILITY_TAG: u32 = 0x7473_6278;
+// A denial is never a capability. In particular persistent-grant
+// convergence must not mistake a live holder's DENY for its own.
+const SESSION_DENY_TAG: u32 = u32::from_be_bytes(*b"tdny");
+static DENY_PREFIX: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("S-1-0-{SESSION_DENY_TAG}-"));
 
 /// What every capability SID starts with — see the module doc.
 pub static CAPABILITY_SID_PREFIX: std::sync::LazyLock<String> =
@@ -29,7 +34,11 @@ pub static CAPABILITY_SID_PREFIX: std::sync::LazyLock<String> =
 
 /// The capability SID made of `random` (four little-endian `u32`s).
 pub fn capability_sid_from(random: [u8; 16]) -> String {
-    let mut s = format!("S-1-0-{CAPABILITY_TAG}");
+    tagged_sid(CAPABILITY_TAG, random)
+}
+
+fn tagged_sid(tag: u32, random: [u8; 16]) -> String {
+    let mut s = format!("S-1-0-{tag}");
     for c in random.as_chunks::<4>().0 {
         s.push_str(&format!("-{}", u32::from_le_bytes(*c)));
     }
@@ -39,17 +48,33 @@ pub fn capability_sid_from(random: [u8; 16]) -> String {
 /// A fresh capability SID from the system CSPRNG. An RNG failure is
 /// an error, never a predictable SID.
 pub fn new_capability_sid() -> Result<String> {
+    random_sid(CAPABILITY_TAG)
+}
+
+pub fn new_session_deny_sid() -> Result<String> {
+    random_sid(SESSION_DENY_TAG)
+}
+
+fn random_sid(tag: u32) -> Result<String> {
     let mut r = [0u8; 16];
     unsafe { BCryptGenRandom(None, &mut r, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
         .ok()
         .context("BCryptGenRandom (capability SID)")?;
-    Ok(capability_sid_from(r))
+    Ok(tagged_sid(tag, r))
 }
 
 /// Whether `sid` is a capability SID in its canonical spelling: the
 /// prefix and exactly four decimal `u32` sub-authorities.
 pub fn is_capability_sid(sid: &str) -> bool {
-    let Some(rest) = sid.strip_prefix(CAPABILITY_SID_PREFIX.as_str()) else {
+    tagged(sid, &CAPABILITY_SID_PREFIX)
+}
+
+pub fn is_session_deny_sid(sid: &str) -> bool {
+    tagged(sid, &DENY_PREFIX)
+}
+
+fn tagged(sid: &str, prefix: &str) -> bool {
+    let Some(rest) = sid.strip_prefix(prefix) else {
         return false;
     };
     let mut n = 0;
@@ -376,17 +401,110 @@ fn block_reason_from(
     }
 }
 
+fn missing_local_object(path: &str, expected: Option<FileId>) -> bool {
+    if on_network(path) {
+        return false;
+    }
+    match path_id::capture_file_id(path) {
+        Ok(found) => expected.is_some_and(|id| id != found),
+        Err(e) => path_id::is_not_found(&e),
+    }
+}
+
+/// The old path alone says nothing about a rename or disconnected
+/// drive. Only a positive Gone lookup on a local volume permits deletion.
+fn prune_gone(conn: &Connection) -> Result<()> {
+    let mut marker = read_marker()?;
+    let mut candidates = all_root_paths(conn)?;
+    candidates.extend(
+        marker
+            .roots
+            .iter()
+            .filter(|r| !r.create)
+            .map(|r| r.path.clone()),
+    );
+    candidates.sort();
+    candidates.dedup();
+    let mut changed = false;
+    for p in candidates {
+        let mut objects = marker
+            .roots
+            .iter()
+            .filter(|r| r.path == p)
+            .map(|r| r.file_id)
+            .collect::<Vec<_>>();
+        if let Some((id, _)) = root_row(conn, &p)? {
+            objects.push(id);
+        }
+        if !missing_local_object(&p, objects.first().copied()) {
+            continue;
+        }
+        objects.dedup();
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT file_id FROM persistent_denies WHERE root=?")?;
+        for row in stmt.query_map([&p], |r| r.get::<_, Vec<u8>>(0))? {
+            objects.push(FileId::from_bytes(&row?)?);
+        }
+        if objects.is_empty()
+            || !objects
+                .iter()
+                .all(|id| matches!(path_id::locate_by_file_id_local(id), Located::Gone))
+        {
+            continue;
+        }
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM persistent_writes WHERE canonical_path=? OR (canonical_path,file_id) IN (SELECT canonical_path,file_id FROM persistent_denies WHERE root=?)",params![p,p])?;
+        tx.execute("DELETE FROM persistent_denies WHERE root=?", [&p])?;
+        tx.execute("DELETE FROM persistent_roots WHERE canonical_path=?", [&p])?;
+        tx.commit()?;
+        marker.roots.retain(|r| r.path != p);
+        changed = true;
+    }
+    if changed {
+        write_marker_roots(&marker.roots)?;
+        marker_clear_ever_if_unused(conn)?;
+    }
+    Ok(())
+}
+
 /// `{state, roots, reason?}` for `srt-win user status`: `none` when
 /// the ordinary token may be used, `present` when the marker lists
 /// roots, `unknown` otherwise.
 pub fn status_json() -> serde_json::Value {
-    let m = read_marker().unwrap_or_default();
+    let mut m = read_marker().unwrap_or_default();
+    let mut db = db_roots_ro();
+    let marked: std::collections::HashSet<_> = m.roots.iter().map(|r| &r.path).collect();
+    if m.roots
+        .iter()
+        .any(|r| !r.create && missing_local_object(&r.path, Some(r.file_id)))
+        || db
+            .iter()
+            .flatten()
+            .any(|p| !marked.contains(p) && missing_local_object(p, None))
+    {
+        let result = crate::state_db::with_init_lock_unrecovered(
+            crate::state_db::HolderPid(std::process::id()),
+            |locked| prune_gone(locked.conn()),
+        );
+        if let Err(e) = result {
+            eprintln!("srt-win: cannot prune missing roots: {e:#}");
+        }
+        m = read_marker().unwrap_or_default();
+        db = db_roots_ro();
+    }
     let create_pending = crate::create::pending(&m);
-    let roots: Vec<String> = m.roots.into_iter().map(|r| r.path).collect();
+    let mut roots: Vec<String> = m.roots.into_iter().map(|r| r.path).collect();
+    for p in db.into_iter().flatten() {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
     // Grants waiting for an absent volume: listed, and no reason to
     // refuse the ordinary token until the volume is back.
     let pending: Vec<String> = m.pending.into_iter().map(|p| p.path).collect();
-    match write_grant_block_reason() {
+    match write_grant_block_reason().or_else(|| {
+        (!roots.is_empty()).then(|| "write roots recorded in session database".to_owned())
+    }) {
         None => {
             serde_json::json!({ "state": "none", "roots": roots, "pending": pending, "create_pending": create_pending })
         }
@@ -1092,6 +1210,58 @@ fn discard_unwritten(
     Ok(())
 }
 
+/// Upgrade old group write-denies only when no session is relying
+/// on them. Keeping the old spec until convergence identifies our DENY,
+/// while an unrelated administrator-written deny is not in the spec.
+fn retire_group_writes(conn: &Connection, ids: &Ids) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT canonical_path,root FROM persistent_denies WHERE kind='deny' AND mask='denyWrite'",
+    )?;
+    let old: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if old.is_empty()
+        || conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ace_holders WHERE kind IN ('profile','kept_root'))",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(());
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    let tx = conn.unchecked_transaction()?;
+    for (path, root) in old {
+        tx.execute("DELETE FROM persistent_denies WHERE canonical_path=? AND kind='deny' AND mask='denyWrite'",[&path])?;
+        if let Some(parent) = path_id::canonical_parent_of(&path) {
+            let mut remaining=tx.prepare("SELECT canonical_path FROM persistent_denies WHERE root=? AND kind IN ('deny','deny_delete')")?;
+            let protected = remaining
+                .query_map([&root], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !protected.iter().any(|p|path_id::canonical_parent_of(p).as_ref()==Some(&parent))
+                && tx.execute("DELETE FROM persistent_denies WHERE canonical_path=? AND root=? AND kind='deny_fdc'",params![parent,root])?>0 {
+                paths.insert(parent);
+            }
+        }
+        paths.insert(path);
+    }
+    for path in &paths {
+        tx.execute(
+            "UPDATE persistent_writes SET done=0 WHERE canonical_path=?",
+            [path],
+        )?;
+    }
+    tx.commit()?;
+    for path in paths {
+        if let Err(e) = converge(conn, ids, &path)
+            && !path_id::is_not_found(&e)
+        {
+            return Err(e.context(format!("retiring old denyWrite on '{path}'")));
+        }
+    }
+    Ok(())
+}
+
 /// Session start with the write-restricted token: record `roots` and
 /// the deny targets under them, then converge every path, roots
 /// first. Deny targets under no root are returned for per-session use.
@@ -1101,7 +1271,14 @@ pub fn apply(
     roots: &[String],
     denies: &[(String, SbAce)],
 ) -> Result<(Applied, Vec<(String, SbAce)>)> {
-    apply_roots(db.conn(), ids, roots, denies)
+    let persistent: Vec<_> = denies
+        .iter()
+        .filter(|(_, a)| *a != SbAce::Deny(acl::DenyMask::WriteDeny))
+        .cloned()
+        .collect();
+    let result = apply_roots(db.conn(), ids, roots, &persistent)?;
+    db.session_writes(denies)?;
+    Ok(result)
 }
 
 fn apply_roots(
@@ -1120,6 +1297,7 @@ fn apply_roots(
     // A kept grant whose volume was absent when it was forgotten: if
     // the volume is back, its ACEs come off now.
     retry_pending(conn, ids, false)?;
+    retire_group_writes(conn, ids)?;
     apply_checked(conn, ids, roots, denies)
 }
 
@@ -1445,6 +1623,14 @@ fn forget_one_with(
     let mut stripped_here: Vec<&str> = Vec::new();
     for (path, id) in &recorded {
         let at = at_path(path, id)?;
+        let action = disposition(at, || locate(id), on_network(path));
+        if action == Disposition::Drop {
+            tx.execute(
+                "DELETE FROM persistent_writes WHERE canonical_path=? AND file_id=?",
+                params![path, id.as_bytes().as_slice()],
+            )?;
+            continue;
+        }
         if matches!(at, AtPath::Recorded | AtPath::Another)
             && !stripped_here.contains(&path.as_str())
         {
@@ -1455,7 +1641,7 @@ fn forget_one_with(
             };
             stripped_here.push(path);
         }
-        match disposition(at, || locate(id), on_network(path)) {
+        match action {
             Disposition::StripHere | Disposition::Drop => {}
             Disposition::StripAt(now) => removed |= converge(&tx, ids, &now)?,
             Disposition::Pending => pending.push(PendingStrip {
@@ -1644,6 +1830,24 @@ pub fn drop_pending(conn: &Connection, ids: &Ids, paths: &[String]) -> Result<Ve
     Ok(dropped)
 }
 
+/// Even when the object has disappeared, match the extended path
+/// stored by GetFinalPathNameByHandleW against the user's original name.
+fn recorded_spelling(target: &str, recorded: &[String]) -> String {
+    let absolute = std::path::absolute(target).unwrap_or_else(|_| target.into());
+    let key = |s: &str| {
+        path_id::strip_extended_prefix(s)
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    let want = key(&absolute.to_string_lossy());
+    recorded
+        .iter()
+        .find(|p| key(p) == want)
+        .cloned()
+        .unwrap_or_else(|| target.to_owned())
+}
+
 /// `acl forget`: remove the persistent grants of `roots`, or with
 /// `all` of every root the marker or the database lists. `all` also
 /// clears the marker's `EverEnabled` once no root is left listed.
@@ -1658,7 +1862,15 @@ pub fn forget(
     // First the grants forgotten earlier whose volume was absent.
     // An explicit request: one on a share is tried at its path too.
     let still_pending = retry_pending(conn, ids, true)?;
-    let mut targets: Vec<String> = roots.to_vec();
+    let mut targets = if roots.is_empty() {
+        Vec::new()
+    } else {
+        let recorded = kept_roots(conn)?;
+        roots
+            .iter()
+            .map(|p| recorded_spelling(p, &recorded))
+            .collect()
+    };
     if all {
         targets.extend(read_marker()?.roots.into_iter().map(|r| r.path));
         targets.extend(all_root_paths(conn)?);
@@ -1922,6 +2134,82 @@ mod tests {
         let mut t = Scratch::new();
         t.ids.sandbox_user_sid = Some("S-1-5-21-1-2-3-1003".to_owned());
         t
+    }
+
+    #[test]
+    fn fork_old_group_denies_retire_without_removing_the_root() {
+        let t = Scratch::new();
+        let path = format!(r"{}\file", t.root);
+        std::fs::write(&path, b"old").unwrap();
+        apply_checked(
+            &t.conn,
+            &t.ids,
+            std::slice::from_ref(&t.root),
+            &[(path.clone(), SbAce::Deny(acl::DenyMask::WriteDeny))],
+        )
+        .unwrap();
+        let denied = || {
+            acl::read_aces(&path)
+                .unwrap()
+                .iter()
+                .any(|a| a.deny && Some(&a.sid) == t.ids.group_sid.as_ref())
+        };
+        assert!(denied());
+        retire_group_writes(&t.conn, &t.ids).unwrap();
+        assert!(!denied());
+        assert!(root_row(&t.conn, &t.root).unwrap().is_some());
+        assert_eq!(
+            recorded_spelling(
+                path_id::strip_extended_prefix(&t.root),
+                std::slice::from_ref(&t.root)
+            ),
+            t.root
+        );
+        forget_one(&t.conn, &t.ids, &t.root, false).unwrap();
+    }
+
+    #[test]
+    fn fork_deleted_creation_grant_is_not_pending_forever() {
+        let t = creation_scratch();
+        let child = format!(r"{}\gone", t.root);
+        std::fs::create_dir(&child).unwrap();
+        crate::create::grant_one(&t.conn, &t.ids, &child).unwrap();
+        std::fs::remove_dir(&child).unwrap();
+        assert_eq!(
+            crate::create::forget(&t.conn, &child).unwrap(),
+            Forgot::Absent
+        );
+        t.assert_empty();
+    }
+
+    #[test]
+    fn fork_deleted_roots_and_missing_write_records() {
+        let t = Scratch::new();
+        let path = format!(r"{}\tree", t.root);
+        std::fs::create_dir(&path).unwrap();
+        record_root(&t.conn, &t.ids, &path).unwrap();
+        let id = path_id::capture_file_id(&path).unwrap();
+        mark_write_unfinished(&t.conn, &path, id).unwrap();
+        let moved = format!(r"{}\renamed", t.root);
+        std::fs::rename(&path, &moved).unwrap();
+        prune_gone(&t.conn).unwrap();
+        assert!(root_row(&t.conn, &path).unwrap().is_some());
+        std::fs::remove_dir(&moved).unwrap();
+        assert_eq!(path_id::locate_by_file_id_local(&id), Located::Gone);
+        std::fs::create_dir(&path).unwrap();
+        let replacement = acl::read_aces(&path).unwrap();
+        prune_gone(&t.conn).unwrap();
+        assert_eq!(acl::read_aces(&path).unwrap(), replacement);
+        t.assert_empty();
+        record_root(&t.conn, &t.ids, &path).unwrap();
+        mark_write_unfinished(&t.conn, &path, path_id::capture_file_id(&path).unwrap()).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(
+            forget_one(&t.conn, &t.ids, &path, false).unwrap(),
+            Forgot::Absent
+        );
+        marker_clear_ever_if_unused(&t.conn).unwrap();
+        t.assert_empty();
     }
 
     #[test]

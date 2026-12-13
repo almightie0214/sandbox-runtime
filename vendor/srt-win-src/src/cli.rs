@@ -140,7 +140,7 @@ enum Cmd {
         /// Sublayer GUID (default: compile-time constant).
         #[arg(long)]
         sublayer_guid: Option<String>,
-        /// Loopback port range (`LOW-HIGH`, default 60180-60189).
+        /// Loopback port range (`LOW-HIGH`, default 60180-60435).
         #[arg(long, value_name = "LOW-HIGH")]
         proxy_port_range: Option<String>,
         /// Open loopback: the sandbox account may connect to
@@ -637,9 +637,9 @@ enum AclCmd {
         /// when the session ends — `acl revoke` does not touch them,
         /// `acl forget` removes them. A root already granted costs
         /// one DACL read. stdin may also carry `denyRead` /
-        /// `denyWrite`: targets under a persistent root are stamped
-        /// for the sandbox group and kept with it; the others, and
-        /// the `read` paths, are per-session as without this flag.
+        /// `denyWrite`. Only read denies under a kept root persist.
+        /// Write denies require existing paths and match this holder's
+        /// restricted token. Use `exec --held-by <PID>` for that session.
         /// Pass each root to `exec` as `--write-root`.
         ///
         /// The optional create list grants creation at directory roots only, until the last holder releases them.
@@ -870,13 +870,18 @@ fn canonicalize_ace_targets(
         .iter()
         .flat_map(|(list, ace)| list.iter().map(move |p| (p, *ace)))
         .collect();
-    flat.sort_by_cached_key(|(p, _)| {
-        std::cmp::Reverse(
-            strip_extended_prefix(p)
-                .trim_end_matches(['\\', '/'])
-                .bytes()
-                .filter(|b| *b == b'\\' || *b == b'/')
-                .count(),
+    // Resolve write denials before any missing read target can
+    // materialize the same name. Preserve deepest-first order per class.
+    flat.sort_by_cached_key(|(p, a)| {
+        (
+            *a != SbAce::Deny(srt_win::acl::DenyMask::WriteDeny),
+            std::cmp::Reverse(
+                strip_extended_prefix(p)
+                    .trim_end_matches(['\\', '/'])
+                    .bytes()
+                    .filter(|b| *b == b'\\' || *b == b'/')
+                    .count(),
+            ),
         )
     });
     for (p, ace) in flat {
@@ -886,6 +891,13 @@ fn canonicalize_ace_targets(
                 return Err(anyhow!(
                     "Windows fs {label} requires explicit file \
                      or directory paths; got glob '{p}'."
+                ));
+            }
+            Err(CanonError::NotFound(_))
+                if ace == SbAce::Deny(srt_win::acl::DenyMask::WriteDeny) =>
+            {
+                return Err(anyhow!(
+                    "denyWrite '{p}': target does not exist. Windows directory permissions cannot block one missing name. No placeholder was created."
                 ));
             }
             Err(CanonError::NotFound(_)) if matches!(ace, SbAce::Deny(_)) => {
@@ -940,6 +952,9 @@ fn canonicalize_ace_targets(
                 continue;
             }
         };
+        if ace == SbAce::Grant(srt_win::acl::GrantMask::ReadOnly) {
+            db.check_read_spelling(p, &canon)?;
+        }
         targets.push((canon.clone(), ace));
         // A read deny holds against the profile read grant only if it is
         // also on each recorded path beneath it that carries its own allow.
@@ -1486,6 +1501,10 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                                 "srt-win: warning: re-asserting logon denials: {e:#} — completing full install",
                             );
                         } else {
+                            user::ensure_profile(
+                                name,
+                                us.sid.as_deref().context("sandbox user SID")?,
+                            )?;
                             eprintln!(
                                 "srt-win: already installed (sublayer={sl:?}, \
                          port_range={}-{}, sandbox_user='{name}', \
@@ -1546,6 +1565,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     .context("provision machine state store")?;
                 install::write_setup(&pu)
                     .context("write sandbox credential + setup marker to state DB")?;
+                user::ensure_profile(name, &pu.sid)?;
                 Ok(pu)
             })() {
                 Ok(pu) => pu,
@@ -1897,6 +1917,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     argv.push("--allow-loopback".to_owned());
                 }
                 runner::RunnerCmd::Exec(runner::RunnerSpec {
+                    broker_sid: Some(srt_win::sid::current_user_sid()?),
                     argv,
                     env_overlay: Vec::new(),
                     write_restricted_token: true,
@@ -2154,6 +2175,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                         for (p, e) in &at.bad_inputs {
                             eprintln!("srt-win: skipped: '{p}': {e}");
                         }
+                        db.grant_ancestors(&grants, &sandbox_user_sid)?;
                         let (w, f) = db.apply_aces(&sandbox_user_sid, &at.targets)?;
                         // A session exists from here: recorded, so that the profile
                         // grant is not made or removed beside it.
@@ -2196,6 +2218,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     }
                     let (kept, per_session_denies) =
                         persist::apply(db, &ids, &roots, &denies.targets)?;
+                    db.grant_ancestors(&grants, &sandbox_user_sid)?;
                     // The session row is taken whether or not a profile
                     // grant is recorded: none is made or changed beside it.
                     srt_win::create::grant(db, &ids, &create)?;
@@ -2865,7 +2888,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
 
             // Without the flag nothing may run while a persistent grant
             // exists: its sandbox-group ACE is all the ordinary token needs.
-            let capability_sids = if write_restricted_token {
+            let mut capability_sids = if write_restricted_token {
                 srt_win::persist::capability_sids_for(&write_root).context("exec --write-root")?
             } else if let Some(why) = srt_win::persist::unrestricted_block_reason() {
                 eprintln!(
@@ -2921,6 +2944,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 Some(pid) => srt_win::state_db::watch_session(pid)?,
                 None => None,
             };
+            if write_restricted_token && let Some((_, Some(sid))) = &session {
+                capability_sids.push(sid.clone());
+            }
             let self_hold: Option<Vec<String>> = session.is_none().then(|| {
                 write_root
                     .iter()
@@ -2966,7 +2992,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     if let Some((p, e)) = at.bad_inputs.first() {
                         return Err(anyhow!("per-exec --deny-*: '{p}': {e}"));
                     }
-                    let (w, f) = db.apply_aces_and(&sb_sid, &at.targets, &at.also_read_deny)?;
+                    let mut rest = at.targets.clone();
+                    if write_restricted_token && let Some(guard) = db.session_writes(&at.targets)? {
+                        capability_sids.push(guard);
+                        rest.retain(|(_, a)| *a != acl::SbAce::Deny(acl::DenyMask::WriteDeny));
+                    }
+                    let (w, f) = db.apply_aces_and(&sb_sid, &rest, &at.also_read_deny)?;
                     Ok((at, w, f))
                 })
                 .context("per-exec deny-ace")?;
@@ -3037,13 +3068,14 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 &sb_sid,
                 cwd.as_deref(),
                 &runner::RunnerCmd::Exec(runner::RunnerSpec {
+                    broker_sid: Some(real_user),
                     argv: target,
                     env_overlay,
                     write_restricted_token,
                     capability_sids,
                 }),
                 quiet,
-                session.as_ref().map(|h| h.raw()),
+                session.as_ref().map(|(h, _)| h.raw()),
             ) {
                 Ok(c) => c,
                 // The session ended first: the tree is gone. What this

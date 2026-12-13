@@ -110,6 +110,20 @@ const MITIGATION_IMAGE_LOAD_NO_REMOTE: u64 = 1u64 << 52;
 /// is Low IL.
 const MITIGATION_IMAGE_LOAD_NO_LOW_LABEL: u64 = 1u64 << 56;
 
+fn child_security(broker_sid: Option<&str>) -> Result<Option<crate::acl::OwnedSa>> {
+    use crate::acl::{Allow, Mask, NO_INHERIT, SID_SYSTEM, build_allow_dacl};
+    broker_sid
+        .map(|s| {
+            build_allow_dacl(&[
+                Allow(SID_SYSTEM, Mask::GENERIC_ALL, NO_INHERIT),
+                Allow(s, Mask::PROCESS_TERMINATE, NO_INHERIT),
+                Allow::OWNER_RIGHTS,
+            ])?
+            .into_security_attributes()
+        })
+        .transpose()
+}
+
 /// Run `target_exe target_args…` under the lockdown stack and
 /// return its exit code.
 ///
@@ -135,7 +149,13 @@ pub fn run_lockdown(
     env_overlay: &[(String, String)],
     write_restricted: bool,
     capability_sids: &[String],
+    broker_sid: Option<&str>,
 ) -> Result<u32> {
+    if let Some(sid) = broker_sid
+        && sid == crate::sid::current_user_sid()?
+    {
+        anyhow::bail!("broker and sandbox account must differ");
+    }
     // 1) Self-protect: rewrite this process's DACL so the child can't
     //    `OpenProcess` us. The child shares the runner's user SID, so
     //    without this it could open the runner with
@@ -148,7 +168,7 @@ pub fn run_lockdown(
     //    since a runner without self-protect is still strictly safer
     //    than no sandbox. With `write_restricted` it is required
     //    instead (see the fn doc).
-    if let Err(e) = self_protect::install_broker_dacl(None) {
+    if let Err(e) = self_protect::install_runner_dacl(broker_sid) {
         if write_restricted {
             return Err(e.context("runner self-protect (required with --write-restricted-token)"));
         }
@@ -166,7 +186,7 @@ pub fn run_lockdown(
 
     // 3) Job. `breakaway_ok = false` — this is the load-bearing
     //    containment Job; the child must NOT be able to break away.
-    let job = Job::new(false).context("Job::new")?;
+    let job = Job::new_for(false, broker_sid).context("Job::new")?;
 
     // `on_default` gates the fail-closed assertion; the breakaway
     // flag is gated separately on `IsProcessInJob(self)`. Computed
@@ -262,13 +282,14 @@ pub fn run_lockdown(
 
     // 9) Spawn suspended. `breakaway` was derived above (gated on
     //    `IsProcessInJob(self)`).
+    let child_sa = child_security(broker_sid)?;
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
     unsafe {
         CreateProcessAsUserW(
             Some(primary.raw()),
             pcwstr(&app_w),
             Some(PWSTR(cmdline_w.as_mut_ptr())),
-            None,
+            child_sa.as_ref().map(|a| a.as_ptr()),
             None,
             // Must be TRUE for `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
             // to take effect (documented Vista-era quirk: with
@@ -982,5 +1003,46 @@ mod tests {
         let block = encode_env_block(os(&[("A", "1"), ("b", "x=y")]));
         let expected: Vec<u16> = "A=1\0b=x=y\0\0".encode_utf16().collect();
         assert_eq!(block, expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fork_broker_can_terminate_a_real_suspended_child_in_its_job() {
+    use windows::Win32::System::Threading::{CreateProcessW, OpenProcess, PROCESS_TERMINATE};
+    let me = crate::sid::current_user_sid().unwrap();
+    let sa = child_security(Some(&me)).unwrap().unwrap();
+    let job = Job::new_for(false, Some(&me)).unwrap();
+    let mut pi = PROCESS_INFORMATION::default();
+    let si = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let app = crate::util::wstr(std::env::current_exe().unwrap().to_str().unwrap());
+    unsafe {
+        CreateProcessW(
+            pcwstr(&app),
+            None,
+            Some(sa.as_ptr()),
+            None,
+            false,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            None,
+            None,
+            &si,
+            &mut pi,
+        )
+        .unwrap();
+        let child = OwnedHandle(pi.hProcess);
+        let _thread = OwnedHandle(pi.hThread);
+        let assigned = job.assign(child.raw());
+        let reopened = OpenProcess(PROCESS_TERMINATE, false, pi.dwProcessId);
+        if assigned.is_err() || reopened.is_err() {
+            let _ = TerminateProcess(child.raw(), 1);
+        }
+        assigned.unwrap();
+        let terminate = OwnedHandle(reopened.unwrap());
+        TerminateProcess(terminate.raw(), 7).unwrap();
+        assert_eq!(WaitForSingleObject(child.raw(), INFINITE), WAIT_OBJECT_0);
     }
 }
