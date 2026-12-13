@@ -2951,6 +2951,34 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     expect(asynFail).toEqual(syncFail)
   })
 
+  it.each([
+    [false, false, /sandbox user is not provisioned/i],
+    [true, false, /sandbox user is not provisioned/i],
+    [true, true, /WFP filters not installed/i],
+  ] as const)(
+    'absent WFP with user=%s and credential=%s gives the relevant install error',
+    async (exists, cred, expected) => {
+      const srtWin = resolveSrtWin({ path: process.execPath })
+      const raw = JSON.parse(RAW_USER)
+      const user = JSON.stringify({
+        ...raw,
+        user: { ...raw.user, exists },
+        cred_present: cred,
+      })
+      stubSpawn(argv => ({
+        status: 0,
+        stdout: argv.includes('user')
+          ? user
+          : JSON.stringify({ state: 'absent', filters: 0 }),
+      }))
+      const result = checkWindowsDependencies({ srtWin })
+      expect(await checkWindowsDependenciesAsync({ srtWin })).toEqual(result)
+      expect(result.errors).toHaveLength(1)
+      expect(result.errors[0]).toMatch(expected)
+      expect(result.errors[0]).toContain('windows-install')
+    },
+  )
+
   it('checkWindowsDependencies{,Async}: seclogon state → error / silent', async () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const withSeclogon = (seclogon: string | undefined) =>
@@ -4691,54 +4719,66 @@ describe.if(isWindows)('Windows sandbox: srt-win helpers', () => {
     )
   }, 30_000)
 
-  // The non-elevated readiness check that initialize() runs.
-  // Hermetic sublayer + full-uninstall in finally so the
-  // round-trips test below starts from an unprovisioned state.
+  // A fresh install creates the Windows profile before returning. Like
+  // the fence test, allow 60 s for provisioning and the follow-up checks.
+  // Register the sublayer before the first spawn, including partial installs.
+  // A finally block inside a timed-out test loses its cleanup process too.
+  let pendingRemoval: string | undefined
+  function removeTestInstall(): void {
+    if (pendingRemoval === undefined) return
+    const opts = { sublayerGuid: pendingRemoval, srtWin: TEST_SRT_WIN }
+    const result = uninstallWindowsSandbox({ ...opts, timeoutMs: 55_000 })
+    expect(result.cancelled).toBeUndefined()
+    const status = checkWindowsSandboxStatus(opts)
+    expect(status.wfp.state).toBe('absent')
+    expect(status.user.provisioned).toBe(false)
+    expect(status.user.credPresent).toBe(false)
+    expect(status.user.markerVersion).toBeUndefined()
+    pendingRemoval = undefined
+  }
+  // Separate budget for profile/account removal and the status readback.
+  // If cleanup itself was interrupted, retry it before the next test.
+  afterEach(removeTestInstall, 60_000)
+  beforeEach(removeTestInstall, 60_000)
+
   it('verifyWindowsWfpEgress: blocked after install; throws after uninstall --keep-user', async () => {
     const sl = 'c649868c-ff48-4c4a-b312-b9a015540c63'
+    pendingRemoval = sl
     installWindowsSandbox({
       ...SUITE_INSTALL,
       sublayerGuid: sl,
       proxyPortRange: PORT_RANGE,
       srtWin: TEST_SRT_WIN,
     })
-    try {
-      // Fence active: WFP block-user filter fires at
-      // ALE_AUTH_CONNECT before any packet leaves → WSAEACCES. The
-      // probe binds a local out-of-range loopback listener; no
-      // external host involved.
-      const v = await verifyWindowsWfpEgress({
+    // Fence active: WFP block-user filter fires at
+    // ALE_AUTH_CONNECT before any packet leaves → WSAEACCES. The
+    // probe binds a local out-of-range loopback listener; no
+    // external host involved.
+    const v = await verifyWindowsWfpEgress({
+      proxyPortRange: PORT_RANGE,
+      srtWin: TEST_SRT_WIN,
+    })
+    expect(v.target).toMatch(/^127\.0\.0\.1:\d+$/)
+    // Filters removed, sandbox user kept → fence inactive →
+    // throws. This is the throw initialize() relays when a stale
+    // install (user provisioned, filters since removed) would
+    // otherwise run every exec with full egress. The regex
+    // matches both the exit-3 (`is not active`) and exit-2
+    // (`could not be verified`) messages — either is correct
+    // fail-closed behaviour.
+    uninstallWindowsSandbox({
+      ...SUITE_INSTALL,
+      sublayerGuid: sl,
+      keepUser: true,
+      srtWin: TEST_SRT_WIN,
+    })
+    // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
+    await expect(
+      verifyWindowsWfpEgress({
         proxyPortRange: PORT_RANGE,
         srtWin: TEST_SRT_WIN,
-      })
-      expect(v.target).toMatch(/^127\.0\.0\.1:\d+$/)
-      // Filters removed, sandbox user kept → fence inactive →
-      // throws. This is the throw initialize() relays when a stale
-      // install (user provisioned, filters since removed) would
-      // otherwise run every exec with full egress. The regex
-      // matches both the exit-3 (`is not active`) and exit-2
-      // (`could not be verified`) messages — either is correct
-      // fail-closed behaviour.
-      uninstallWindowsSandbox({
-        ...SUITE_INSTALL,
-        sublayerGuid: sl,
-        keepUser: true,
-        srtWin: TEST_SRT_WIN,
-      })
-      // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
-      await expect(
-        verifyWindowsWfpEgress({
-          proxyPortRange: PORT_RANGE,
-          srtWin: TEST_SRT_WIN,
-        }),
-      ).rejects.toThrow(/WFP egress fence/i)
-    } finally {
-      uninstallWindowsSandbox({
-        ...SUITE_INSTALL,
-        sublayerGuid: sl,
-        srtWin: TEST_SRT_WIN,
-      })
-    }
+      }),
+    ).rejects.toThrow(/WFP egress fence/i)
   }, 60_000)
 
   it('installWindowsSandbox round-trips user + wfp under a fresh sublayer', () => {
@@ -4746,116 +4786,105 @@ describe.if(isWindows)('Windows sandbox: srt-win helpers', () => {
     // so srt-win install runs without a UAC prompt and `cancelled`
     // is never set.
     const sl = '81c63d6e-2398-4c1e-9655-98037c20bd58'
-    try {
-      const r = installWindowsSandbox({
-        ...SUITE_INSTALL,
-        sublayerGuid: sl,
-        proxyPortRange: PORT_RANGE,
-        srtWin: TEST_SRT_WIN,
-      })
-      expect(r.cancelled).toBeUndefined()
-      expect(r.wfp.state).toBe('installed')
-      expect(r.wfp.filters).toBeGreaterThanOrEqual(4)
-      expect(r.wfp.portRange).toEqual([PORT_RANGE[0], PORT_RANGE[1]])
-      // Sandbox user provisioned alongside the WFP.
-      expect(r.user.provisioned).toBe(true)
-      expect(r.user.sid).toMatch(/^S-1-5-21-/)
-      expect(r.user.groupExists).toBe(true)
-      expect(r.user.inBuiltinUsers).toBe(true)
-      expect(r.user.inSandboxGroup).toBe(true)
-      expect(r.user.credPresent).toBe(true)
-      // Keep in sync with SETUP_VERSION (vendor/srt-win-src/src/install.rs).
-      expect(r.user.markerVersion).toBe(3)
-      expect(r.user.setupVersion).toBe(3)
-      expect(r.wfp.userSid).toBe(r.user.sid)
-      // Combined `srt-win status` returns the same objects the two
-      // per-noun calls do (one spawn instead of two).
-      const c = checkWindowsSandboxStatus({
-        sublayerGuid: sl,
-        srtWin: TEST_SRT_WIN,
-      })
-      expect(c.wfp).toEqual(
-        getWindowsWfpStatus({ sublayerGuid: sl, srtWin: TEST_SRT_WIN }),
-      )
-      expect(c.user).toEqual(
-        getWindowsSandboxUserStatus({ srtWin: TEST_SRT_WIN }),
-      )
-      // Idempotent re-run with the SAME config also succeeds.
-      const r2 = installWindowsSandbox({
-        ...SUITE_INSTALL,
-        sublayerGuid: sl,
-        proxyPortRange: PORT_RANGE,
-        srtWin: TEST_SRT_WIN,
-      })
-      expect(r2.cancelled).toBeUndefined()
-      expect(r2.wfp.state).toBe('installed')
-    } finally {
-      uninstallWindowsSandbox({
-        ...SUITE_INSTALL,
-        sublayerGuid: sl,
-        srtWin: TEST_SRT_WIN,
-      })
-    }
-    expect(
-      getWindowsWfpStatus({ sublayerGuid: sl, srtWin: TEST_SRT_WIN }).state,
-    ).toBe('absent')
-    const u = getWindowsSandboxUserStatus({ srtWin: TEST_SRT_WIN })
-    expect(u.provisioned).toBe(false)
-    expect(u.credPresent).toBe(false)
-    expect(u.markerVersion).toBeUndefined()
-  })
+    pendingRemoval = sl
+    const r = installWindowsSandbox({
+      ...SUITE_INSTALL,
+      sublayerGuid: sl,
+      proxyPortRange: PORT_RANGE,
+      srtWin: TEST_SRT_WIN,
+    })
+    expect(r.cancelled).toBeUndefined()
+    expect(r.wfp.state).toBe('installed')
+    expect(r.wfp.filters).toBeGreaterThanOrEqual(4)
+    expect(r.wfp.portRange).toEqual([PORT_RANGE[0], PORT_RANGE[1]])
+    // Sandbox user provisioned alongside the WFP.
+    expect(r.user.provisioned).toBe(true)
+    expect(r.user.sid).toMatch(/^S-1-5-21-/)
+    expect(r.user.groupExists).toBe(true)
+    expect(r.user.inBuiltinUsers).toBe(true)
+    expect(r.user.inSandboxGroup).toBe(true)
+    expect(r.user.credPresent).toBe(true)
+    // Keep in sync with SETUP_VERSION (vendor/srt-win-src/src/install.rs).
+    expect(r.user.markerVersion).toBe(3)
+    expect(r.user.setupVersion).toBe(3)
+    expect(r.wfp.userSid).toBe(r.user.sid)
+    // Combined `srt-win status` returns the same objects the two
+    // per-noun calls do (one spawn instead of two).
+    const c = checkWindowsSandboxStatus({
+      sublayerGuid: sl,
+      srtWin: TEST_SRT_WIN,
+    })
+    expect(c.wfp).toEqual(
+      getWindowsWfpStatus({ sublayerGuid: sl, srtWin: TEST_SRT_WIN }),
+    )
+    expect(c.user).toEqual(
+      getWindowsSandboxUserStatus({ srtWin: TEST_SRT_WIN }),
+    )
+    // Idempotent re-run with the SAME config also succeeds.
+    const r2 = installWindowsSandbox({
+      ...SUITE_INSTALL,
+      sublayerGuid: sl,
+      proxyPortRange: PORT_RANGE,
+      srtWin: TEST_SRT_WIN,
+    })
+    expect(r2.cancelled).toBeUndefined()
+    expect(r2.wfp.state).toBe('installed')
+  }, 60_000)
 
   it('installWindowsSandbox refuses different-config without force (exit 13)', () => {
     const sl = '5cfde6ec-bf86-4440-9dc1-98f57489970d'
+    pendingRemoval = sl
+    installWindowsSandbox({
+      ...SUITE_INSTALL,
+      sublayerGuid: sl,
+      proxyPortRange: PORT_RANGE,
+      srtWin: TEST_SRT_WIN,
+    })
+    // Re-install with a DIFFERENT port range under the same
+    // sublayer without force → exit 13 → throw with a stable
+    // .code (message text is diagnostic and may change).
+    let err: unknown
     try {
       installWindowsSandbox({
         ...SUITE_INSTALL,
         sublayerGuid: sl,
-        proxyPortRange: PORT_RANGE,
-        srtWin: TEST_SRT_WIN,
-      })
-      // Re-install with a DIFFERENT port range under the same
-      // sublayer without force → exit 13 → throw with a stable
-      // .code (message text is diagnostic and may change).
-      let err: unknown
-      try {
-        installWindowsSandbox({
-          ...SUITE_INSTALL,
-          sublayerGuid: sl,
-          proxyPortRange: [PORT_RANGE[0], PORT_RANGE[0] + 1],
-          srtWin: TEST_SRT_WIN,
-        })
-      } catch (e) {
-        err = e
-      }
-      expect(err).toBeInstanceOf(WindowsSandboxError)
-      expect((err as WindowsSandboxError).code).toBe('install_config_conflict')
-      // With force → succeeds and replaces.
-      const r = installWindowsSandbox({
-        ...SUITE_INSTALL,
-        sublayerGuid: sl,
         proxyPortRange: [PORT_RANGE[0], PORT_RANGE[0] + 1],
-        force: true,
         srtWin: TEST_SRT_WIN,
       })
-      expect(r.wfp.portRange).toEqual([PORT_RANGE[0], PORT_RANGE[0] + 1])
-    } finally {
-      uninstallWindowsSandbox({
-        ...SUITE_INSTALL,
-        sublayerGuid: sl,
-        srtWin: TEST_SRT_WIN,
-      })
+    } catch (e) {
+      err = e
     }
-  })
+    expect(err).toBeInstanceOf(WindowsSandboxError)
+    expect((err as WindowsSandboxError).code).toBe('install_config_conflict')
+    // With force → succeeds and replaces.
+    const r = installWindowsSandbox({
+      ...SUITE_INSTALL,
+      sublayerGuid: sl,
+      proxyPortRange: [PORT_RANGE[0], PORT_RANGE[0] + 1],
+      force: true,
+      srtWin: TEST_SRT_WIN,
+    })
+    expect(r.wfp.portRange).toEqual([PORT_RANGE[0], PORT_RANGE[0] + 1])
+  }, 60_000)
 
   it('initialize() throws when sandbox user is not provisioned', async () => {
-    // After the previous uninstall, the user is absent.
-    // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
-    await expect(SandboxManager.initialize(createTestConfig())).rejects.toThrow(
-      /sandbox user is not provisioned.*windows-install/is,
-    )
-    await SandboxManager.reset()
-  })
+    // Establish both preconditions independently of test ordering.
+    const status = checkWindowsSandboxStatus({
+      srtWin: TEST_SRT_WIN,
+      sublayerGuid: TEST_SUBLAYER,
+    })
+    expect(status.user.provisioned).toBe(false)
+    expect(status.user.credPresent).toBe(false)
+    expect(status.wfp.state).toBe('absent')
+    try {
+      // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
+      await expect(
+        SandboxManager.initialize(createTestConfig()),
+      ).rejects.toThrow(/sandbox user is not provisioned.*windows-install/is)
+    } finally {
+      await SandboxManager.reset()
+    }
+  }, 30_000)
 
   it('initialize() with filesystem.denyRead applies the DENY ACE', async () => {
     // Re-provision so the not-provisioned gate doesn't fire first.
@@ -4880,9 +4909,7 @@ describe.if(isWindows)('Windows sandbox: srt-win helpers', () => {
       rmSync(scratch, { recursive: true, force: true })
       // Leave the install in place for the network describe below.
     }
-    // 60s: install + initialize() runs verifyWindowsWfpEgress(); first
-    // call after a fresh user-provision creates the seclogon profile
-    // (~8s on the CI runner), same budget as the verify test above.
+    // Install creates the profile, then initialize() runs the fence probe.
   }, 60_000)
 
   it('initialize() verifies the fence under the write-restricted token and exec carries the flag', async () => {

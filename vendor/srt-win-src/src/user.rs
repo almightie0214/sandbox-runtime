@@ -142,7 +142,15 @@ pub fn ensure_profile(name: &str, sid: &str) -> Result<()> {
     use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
     use windows::Win32::UI::Shell::CreateProfile;
     let mut path = [0u16; 260];
-    match unsafe { CreateProfile(pcwstr(&wstr(sid)), pcwstr(&wstr(name)), &mut path) } {
+    let start = std::time::Instant::now();
+    let result = unsafe { CreateProfile(pcwstr(&wstr(sid)), pcwstr(&wstr(name)), &mut path) };
+    if std::env::var_os("SANDBOX_RUNTIME_WIN_DEBUG").is_some() {
+        eprintln!(
+            "srt-win: CreateProfile took {} ms ({result:?})",
+            start.elapsed().as_millis()
+        );
+    }
+    match result {
         Err(e) if e.code() == ERROR_ALREADY_EXISTS.into() => Ok(()),
         result => result.context("create sandbox user profile"),
     }
@@ -165,11 +173,15 @@ pub fn deprovision(name: &str) -> Result<()> {
     // already gone) is fine — no profile to delete.
     if let Ok(s) = sid::lookup_account_sid(name) {
         let sid_w = wstr(&s);
-        // Best-effort: profile may never have been created (no
-        // `LOGON_WITH_PROFILE` yet), or may be locked by a stuck
-        // child. Either way the account delete below still works.
-        unsafe {
-            let _ = DeleteProfileW(pcwstr(&sid_w), PCWSTR::null(), PCWSTR::null());
+        // Best effort: provisioning may have failed or a child may
+        // still have the profile open. Always attempt account removal.
+        let start = std::time::Instant::now();
+        let result = unsafe { DeleteProfileW(pcwstr(&sid_w), PCWSTR::null(), PCWSTR::null()) };
+        if std::env::var_os("SANDBOX_RUNTIME_WIN_DEBUG").is_some() {
+            eprintln!(
+                "srt-win: DeleteProfileW took {} ms ({result:?})",
+                start.elapsed().as_millis()
+            );
         }
     }
     let user_w = wstr(name);
