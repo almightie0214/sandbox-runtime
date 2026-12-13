@@ -77,8 +77,8 @@ pub(crate) struct Pending {
 }
 
 /// Report dead holders even before another command reaps their rows.
-/// Status must not perform cleanup or require a schema upgrade.
-pub(crate) fn pending(marker: &persist::Marker) -> Vec<Pending> {
+/// Status reads the current schema without performing cleanup.
+pub(crate) fn pending(marker: &persist::Marker) -> Result<Vec<Pending>> {
     let roots: Vec<_> = marker
         .roots
         .iter()
@@ -86,21 +86,10 @@ pub(crate) fn pending(marker: &persist::Marker) -> Vec<Pending> {
         .map(|r| &r.path)
         .collect();
     if roots.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let read = || -> Result<Vec<Pending>> {
-        let conn = state_db::open_db_ro()?.context("missing session database")?;
-        pending_in(&conn, &roots, state_db::alive_by_one_snapshot()?)
-    };
-    read().unwrap_or_else(|e| {
-        roots
-            .into_iter()
-            .map(|path| Pending {
-                path: path.clone(),
-                reason: format!("cannot check allowCreate cleanup: {e:#}"),
-            })
-            .collect()
-    })
+    let conn = state_db::open_db_ro()?.context("missing session database")?;
+    pending_in(&conn, &roots, state_db::alive_by_one_snapshot()?)
 }
 
 pub(crate) fn pending_in(
@@ -117,11 +106,9 @@ pub(crate) fn pending_in(
             live.insert(r.get(0)?);
         }
     }
-    let has_errors: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='create_cleanup_errors')",
-        [],
-        |r| r.get(0),
-    )?;
+    let mut failure = conn
+        .prepare("SELECT reason FROM create_cleanup_errors WHERE root=?")
+        .context("invalid session database schema for create_cleanup_errors")?;
     let mut out = Vec::new();
     for &path in roots {
         if live.contains(path) {
@@ -129,16 +116,11 @@ pub(crate) fn pending_in(
         }
         let reason = if !recorded(conn, path)? {
             "missing allowCreate snapshot; will not walk existing children".to_owned()
-        } else if has_errors {
-            conn.query_row(
-                "SELECT reason FROM create_cleanup_errors WHERE root=?",
-                [path],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| "no live holder; cleanup has not completed".to_owned())
         } else {
-            "no live holder; no cleanup failure recorded by the previous version".to_owned()
+            failure
+                .query_row([path], |r| r.get(0))
+                .optional()?
+                .unwrap_or_else(|| "no live holder; cleanup has not completed".to_owned())
         };
         out.push(Pending {
             path: path.clone(),

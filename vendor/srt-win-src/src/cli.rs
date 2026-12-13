@@ -1052,7 +1052,7 @@ fn user_status_json() -> anyhow::Result<serde_json::Value> {
         "ca_cert_thumb": ca.map(|c| c.thumb()).transpose()?,
         "ca_cert_pem": ca.map(|c| c.to_pem()).transpose()?,
         // `none` unless persistent write grants exist or cannot be ruled out.
-        "persistent_grants": srt_win::persist::status_json(),
+        "persistent_grants": srt_win::persist::status_json()?,
         // Whether a profile read grant is recorded (`none`, `present`
         // or `unknown`); `profile status` says whether it is current.
         "profile_grant": srt_win::profile::brief_status_json(),

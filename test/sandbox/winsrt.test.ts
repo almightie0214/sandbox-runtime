@@ -2605,11 +2605,25 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     }
     // An srt-win without the feature, and one with nothing kept.
     expect(statusWith(undefined)).toBeUndefined()
-    expect(statusWith({ state: 'none', roots: [] })).toBeUndefined()
     expect(
-      statusWith({ state: 'present', roots: ['C:\\a'], reason: 'r' }),
+      statusWith({ state: 'none', roots: [], create_pending: [] }),
+    ).toBeUndefined()
+    expect(
+      statusWith({
+        state: 'present',
+        roots: ['C:\\a'],
+        reason: 'r',
+        create_pending: [],
+      }),
     ).toEqual({ state: 'present', roots: ['C:\\a'], reason: 'r' })
-    expect(statusWith({ state: 'unknown', roots: [], reason: 'r' })).toEqual({
+    expect(
+      statusWith({
+        state: 'unknown',
+        roots: [],
+        reason: 'r',
+        create_pending: [],
+      }),
+    ).toEqual({
       state: 'unknown',
       roots: [],
       reason: 'r',
@@ -2624,20 +2638,75 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     ).toEqual({
       state: 'present',
       roots,
-      createPending: roots,
-      createPendingDetails: pending,
+      createPending: pending,
     })
-    expect(
-      statusWith({ state: 'present', roots, create_pending: roots }),
-    ).toEqual({
-      state: 'present',
-      roots,
-      createPending: roots,
+    expect(statusWith({ state: 'someLaterState', create_pending: [] })).toEqual(
+      {
+        state: 'unknown',
+        roots: [],
+      },
+    )
+  })
+
+  it('rejects invalid create_pending entries in user and combined status', async () => {
+    const srtWin = resolveSrtWin({ path: process.execPath })
+    const path = 'C:\\work'
+    const entry = { path, reason: 'access denied' }
+    let pending: unknown = [path]
+    stubSpawn(argv => {
+      const user = {
+        ...JSON.parse(RAW_USER),
+        persistent_grants: {
+          state: 'present',
+          roots: [path],
+          create_pending: pending,
+        },
+      }
+      return {
+        status: 0,
+        stdout: JSON.stringify(
+          argv.includes('user') ? user : { user, wfp: JSON.parse(RAW_WFP) },
+        ),
+      }
     })
-    expect(statusWith({ state: 'someLaterState' })).toEqual({
-      state: 'unknown',
-      roots: [],
-    })
+    for (const [query, subcommand] of [
+      [getWindowsSandboxUserStatus, 'user'],
+      [getWindowsSandboxUserStatusAsync, 'user'],
+      [checkWindowsSandboxStatus, 'status'],
+      [checkWindowsSandboxStatusAsync, 'status'],
+    ] as const) {
+      let error: unknown
+      try {
+        await query({ srtWin })
+      } catch (e) {
+        error = e
+      }
+      expect(error).toBeInstanceOf(WindowsSandboxError)
+      expect(error).toMatchObject({ code: 'srt_win_bad_json', subcommand })
+      expect((error as Error).message).toContain(
+        'persistent_grants.create_pending[0]',
+      )
+      expect((error as Error).message).toContain('path and reason')
+      expect((error as Error).message).toContain('received string')
+    }
+    for (const bad of [path, null, undefined, entry]) {
+      pending = bad
+      expect(() => getWindowsSandboxUserStatus({ srtWin })).toThrow(
+        'create_pending must be an array',
+      )
+    }
+    for (const bad of [
+      path,
+      null,
+      { path },
+      { path: 42, reason: 'denied' },
+      { path, reason: false },
+    ]) {
+      pending = [entry, bad]
+      expect(() => getWindowsSandboxUserStatus({ srtWin })).toThrow(
+        'create_pending[1]',
+      )
+    }
   })
 
   it('verifyWindowsWfpEgress rejects every outcome but blocked', async () => {
@@ -4381,7 +4450,7 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
     })
 
     it('with kept grants reported: nothing is forgotten', async () => {
-      persistentGrants = { state: 'present', roots: [dir] }
+      persistentGrants = { state: 'present', roots: [dir], create_pending: [] }
       await SandboxManager.initialize(config())
       expect(subs()).toEqual(['grant'])
     })
@@ -4400,7 +4469,11 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
   describe('setup version', () => {
     it('an install of another setup version → initialize() asks for a re-install and makes no acl call', async () => {
       setupVersions = { marker_version: 2, setup_version: 3 }
-      persistentGrants = { state: 'present', roots: ['C:\\kept'] }
+      persistentGrants = {
+        state: 'present',
+        roots: ['C:\\kept'],
+        create_pending: [],
+      }
       const stale = (e: Error) => {
         expect(e.message).toMatch(/setup version 2; this release needs 3/)
         expect(e.message).toMatch(/Re-run the install/)

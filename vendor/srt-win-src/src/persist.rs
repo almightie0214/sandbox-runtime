@@ -470,7 +470,7 @@ fn prune_gone(conn: &Connection) -> Result<()> {
 /// `{state, roots, reason?}` for `srt-win user status`: `none` when
 /// the ordinary token may be used, `present` when the marker lists
 /// roots, `unknown` otherwise.
-pub fn status_json() -> serde_json::Value {
+pub fn status_json() -> Result<serde_json::Value> {
     let mut m = read_marker().unwrap_or_default();
     let mut db = db_roots_ro();
     let marked: std::collections::HashSet<_> = m.roots.iter().map(|r| &r.path).collect();
@@ -492,7 +492,8 @@ pub fn status_json() -> serde_json::Value {
         m = read_marker().unwrap_or_default();
         db = db_roots_ro();
     }
-    let create_pending = crate::create::pending(&m);
+    let create_pending =
+        crate::create::pending(&m).context("cannot read persistent_grants.create_pending")?;
     let mut roots: Vec<String> = m.roots.into_iter().map(|r| r.path).collect();
     for p in db.into_iter().flatten() {
         if !roots.contains(&p) {
@@ -502,20 +503,22 @@ pub fn status_json() -> serde_json::Value {
     // Grants waiting for an absent volume: listed, and no reason to
     // refuse the ordinary token until the volume is back.
     let pending: Vec<String> = m.pending.into_iter().map(|p| p.path).collect();
-    match write_grant_block_reason().or_else(|| {
-        (!roots.is_empty()).then(|| "write roots recorded in session database".to_owned())
-    }) {
-        None => {
-            serde_json::json!({ "state": "none", "roots": roots, "pending": pending, "create_pending": create_pending })
-        }
-        Some(reason) => serde_json::json!({
-            "state": if roots.is_empty() { "unknown" } else { "present" },
-            "roots": roots,
-            "pending": pending,
-            "create_pending": create_pending,
-            "reason": reason,
-        }),
-    }
+    Ok(
+        match write_grant_block_reason().or_else(|| {
+            (!roots.is_empty()).then(|| "write roots recorded in session database".to_owned())
+        }) {
+            None => {
+                serde_json::json!({ "state": "none", "roots": roots, "pending": pending, "create_pending": create_pending })
+            }
+            Some(reason) => serde_json::json!({
+                "state": if roots.is_empty() { "unknown" } else { "present" },
+                "roots": roots,
+                "pending": pending,
+                "create_pending": create_pending,
+                "reason": reason,
+            }),
+        },
+    )
 }
 
 // ─── Identities ─────────────────────────────────────────────────────
@@ -2315,6 +2318,19 @@ mod tests {
         assert_eq!(stored_security(&root), before);
         assert_eq!(counts.0, acl::write_counts().0);
         t.assert_empty();
+    }
+
+    #[test]
+    fn creation_status_rejects_a_missing_cleanup_errors_table() {
+        let conn = crate::state_db::open_memory_db_for_tests();
+        conn.execute("DROP TABLE create_cleanup_errors", [])
+            .unwrap();
+        let path = String::from(r"\\?\C:\work");
+        let err = crate::create::pending_in(&conn, &[&path], |_, _| false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid session database schema for create_cleanup_errors")
+        );
     }
 
     #[test]

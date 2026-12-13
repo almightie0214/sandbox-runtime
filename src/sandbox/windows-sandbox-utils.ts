@@ -390,10 +390,8 @@ export interface WindowsSandboxUserStatus {
    */
   persistentGrants?: {
     state: 'present' | 'unknown'
-    /** Paths awaiting cleanup, also available with older helpers. */
-    createPending?: string[]
     /** Last cleanup failure or current pending state for each root. */
-    createPendingDetails?: { path: string; reason: string }[]
+    createPending?: { path: string; reason: string }[]
     roots: string[]
     reason?: string
   }
@@ -1150,7 +1148,7 @@ type RawUserStatus = {
   seclogon?: string
   /** Absent from an `srt-win` that keeps no grants between sessions. */
   persistent_grants?: {
-    create_pending?: (string | { path: string; reason: string })[]
+    create_pending: { path: string; reason: string }[]
     state: string
     roots?: string[]
     reason?: string
@@ -1245,9 +1243,34 @@ const SECLOGON_STATES: readonly string[] = [
   'cannot-read',
 ] satisfies WindowsSeclogonState[]
 
-function mapUserStatus(raw: RawUserStatus): WindowsSandboxUserStatus {
+function mapUserStatus(
+  raw: RawUserStatus,
+  subcommand: 'user' | 'status' = 'user',
+): WindowsSandboxUserStatus {
   const pending = raw.persistent_grants?.create_pending
-  const details = pending?.filter(item => typeof item !== 'string')
+  if (raw.persistent_grants) {
+    const command = subcommand === 'user' ? 'user status' : 'status'
+    const field = 'persistent_grants.create_pending'
+    if (!Array.isArray(pending)) {
+      throw new WindowsSandboxError(
+        'srt_win_bad_json',
+        `srt-win ${command}: ${field} must be an array of {path, reason} objects`,
+        subcommand,
+      )
+    }
+    for (const [i, entry] of pending.entries()) {
+      if (
+        typeof entry?.path !== 'string' ||
+        typeof entry?.reason !== 'string'
+      ) {
+        throw new WindowsSandboxError(
+          'srt_win_bad_json',
+          `srt-win ${command}: ${field}[${i}] must be an object with string fields path and reason (received ${entry === null ? 'null' : typeof entry})`,
+          subcommand,
+        )
+      }
+    }
+  }
   return {
     provisioned: raw.user.exists,
     ...(raw.user.sid && { sid: raw.user.sid }),
@@ -1278,12 +1301,7 @@ function mapUserStatus(raw: RawUserStatus): WindowsSandboxUserStatus {
           state:
             raw.persistent_grants.state === 'present' ? 'present' : 'unknown',
           roots: raw.persistent_grants.roots ?? [],
-          ...(pending?.length && {
-            createPending: pending.map(item =>
-              typeof item === 'string' ? item : item.path,
-            ),
-          }),
-          ...(details?.length && { createPendingDetails: details }),
+          ...(pending?.length && { createPending: pending }),
           ...(raw.persistent_grants.reason && {
             reason: raw.persistent_grants.reason,
           }),
@@ -1358,7 +1376,7 @@ export function checkWindowsSandboxStatus(
   const raw = runSrtWinJson<{ user: RawUserStatus; wfp: RawWfpStatus }>(args, {
     srtWin: opts.srtWin,
   })
-  return { user: mapUserStatus(raw.user), wfp: mapWfpStatus(raw.wfp) }
+  return { user: mapUserStatus(raw.user, 'status'), wfp: mapWfpStatus(raw.wfp) }
 }
 
 /** Async twin of {@link checkWindowsSandboxStatus}. */
@@ -1371,7 +1389,7 @@ export async function checkWindowsSandboxStatusAsync(
     user: RawUserStatus
     wfp: RawWfpStatus
   }>(args, { srtWin: opts.srtWin })
-  return { user: mapUserStatus(raw.user), wfp: mapWfpStatus(raw.wfp) }
+  return { user: mapUserStatus(raw.user, 'status'), wfp: mapWfpStatus(raw.wfp) }
 }
 
 /**
