@@ -1412,6 +1412,21 @@ impl Locked {
         })
     }
 
+    /// The caller sends the final path for the grant. Also check the name
+    /// it resolved, both for changes since then and against live grants.
+    pub(crate) fn check_read_alias(&self, name: &str, target: &str) -> Result<()> {
+        let resolve = |p: &str| {
+            path_id::canonicalize_path(p)
+                .map(|(path, _)| path)
+                .map_err(|e| anyhow!("cannot resolve read path '{p}': {e}"))
+        };
+        let canonical = resolve(name)?;
+        if canonical != resolve(target)? {
+            bail!("read path '{name}' no longer resolves to '{target}'");
+        }
+        self.check_read_spelling(name, &canonical)
+    }
+
     /// Canonicalization would otherwise follow a newly substituted
     /// junction and miss the old grant under the original spelling.
     pub fn check_read_spelling(&self, raw: &str, canonical: &str) -> Result<()> {
@@ -2631,6 +2646,7 @@ mod tests {
                 .ensure_ace(&canon, SbAce::Grant(acl::GrantMask::ReadOnly), sid)
                 .unwrap();
             db.check_read_spelling(&short, &canon).unwrap();
+            db.check_read_alias(&short, &canon).unwrap();
             std::fs::rename(&tool, root.join("old")).unwrap();
             let result = std::process::Command::new("cmd.exe")
                 .args(["/d", "/c", "mklink", "/J"])
@@ -2641,6 +2657,22 @@ mod tests {
             assert!(result.status.success());
             let (redirected, _) = path_id::canonicalize_path(raw.to_str().unwrap()).unwrap();
             assert_ne!(canon, redirected);
+            // The alias changed after expansion, or was already pointing
+            // at the replacement when the caller expanded it.
+            let target = other.join("worker.exe");
+            let moved = root.join("old").join("worker.exe");
+            assert!(
+                db.check_read_alias(&short, moved.to_str().unwrap())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no longer resolves")
+            );
+            assert!(
+                db.check_read_alias(&short, target.to_str().unwrap())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("redirected path")
+            );
             for spelling in [raw.to_str().unwrap(), short.as_str(), canon.as_str()] {
                 let err = db.check_read_spelling(spelling, &redirected).unwrap_err();
                 assert!(err.to_string().contains(spelling), "{err:#}");

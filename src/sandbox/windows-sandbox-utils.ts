@@ -2661,7 +2661,8 @@ export function uninstallWindowsSandbox(
  * {@link normalizePathForSandbox} chokepoint (Linux/macOS parity:
  * point-in-time expansion at session initialize, not per-exec).
  * Glob patterns are expanded; non-glob paths are normalized and
- * returned 1:1. Directory targets are accepted — the additive
+ * returned by their final local names (long names, junctions resolved).
+ * Directory targets are accepted — the additive
  * sandbox-user ACE carries `(OI)(CI)` so it covers the subtree.
  *
  * Missing literal paths are dropped for `mode: 'grant'` (a grant on
@@ -2697,6 +2698,14 @@ export function expandWindowsFsPaths(
   patterns: readonly FilesystemPathEntry[],
   opts?: { mode?: 'grant' | 'deny' },
 ): string[] {
+  return expandWindowsPaths(patterns, opts?.mode ?? 'grant')
+}
+
+function expandWindowsPaths(
+  patterns: readonly FilesystemPathEntry[],
+  mode: 'grant' | 'deny',
+  spellings?: Map<string, string>,
+): string[] {
   const out = new Set<string>()
   for (const entry of patterns) {
     const marked = typeof entry !== 'string'
@@ -2722,7 +2731,7 @@ export function expandWindowsFsPaths(
     const candidates = isGlob
       ? [
           ...expandGlobPattern(norm, { caseInsensitive: true }),
-          ...literalReadings(raw, opts?.mode === 'deny' ? 'deny' : 'allow', {
+          ...literalReadings(raw, mode === 'deny' ? 'deny' : 'allow', {
             isPattern: containsGlobCharsWin,
           }).flatMap(reading =>
             reading.glob
@@ -2740,12 +2749,17 @@ export function expandWindowsFsPaths(
         // normalizePathForSandbox (path.resolve) strips the
         // trailing separator (the dir-leaf signal — see doc);
         // re-apply it from the raw input.
-        if (opts?.mode === 'deny' && !isGlob) {
-          out.add(/[\\/]$/.test(raw) && !/[\\/]$/.test(c) ? c + '\\' : c)
+        if (mode === 'deny' && !isGlob) {
+          const dest = windowsDenyName(c)
+          out.add(
+            /[\\/]$/.test(raw) && !/[\\/]$/.test(dest) ? dest + '\\' : dest,
+          )
         }
         continue
       }
-      out.add(c)
+      const target = windowsTarget(c)
+      if (target !== c) spellings?.set(c, target)
+      out.add(target)
     }
   }
   return [...out]
@@ -2796,6 +2810,39 @@ function resolveWindowsPath(p: string): ResolvedWindowsPath {
   }
 }
 
+// Send the final DOS path with its on-disk case. Only comparison keys
+// are case-folded. An existing local target must resolve, or we cannot
+// know that the path we checked is the one we are asking Rust to grant.
+function windowsTarget(p: string): string {
+  const target = resolveWindowsPath(p)
+  if (target.state === 'unprobed') return p
+  if (target.state !== 'resolved') {
+    throw new Error(
+      `Cannot resolve Windows path '${p}': ${target.state === 'error' ? target.code : 'not found'}`,
+    )
+  }
+  return stripExtendedPathPrefix(target.path)
+}
+
+// A missing deny has no final name yet. Resolve the existing parent
+// before appending its missing components. Never probe a share here.
+function windowsDenyName(p: string): string {
+  if (process.platform !== 'win32' || isUnprobedWindowsPath(p)) return p
+  const tail: string[] = []
+  let dir = p
+  while (true) {
+    const parent = path.dirname(dir)
+    if (parent === dir) return p
+    tail.unshift(path.basename(dir))
+    const resolved = resolveWindowsPath(parent)
+    if (resolved.state === 'resolved')
+      return path.join(stripExtendedPathPrefix(resolved.path), ...tail)
+    if (resolved.state !== 'absent')
+      throw new Error(`Cannot resolve Windows deny parent '${parent}'`)
+    dir = parent
+  }
+}
+
 /**
  * `p` for comparison with another path: links, junctions, 8.3 names and
  * the case on disk are resolved, as `srt-win` resolves a path it is given.
@@ -2806,13 +2853,14 @@ function windowsPathKey(p: string): string {
 
 /** {@link windowsPathKey} from a look at the path already taken. */
 function windowsPathKeyOf(p: string, resolved: ResolvedWindowsPath): string {
+  return windowsNameKey(resolved.state === 'resolved' ? resolved.path : p)
+}
+
+// Compare the already selected target without resolving an alias again.
+function windowsNameKey(p: string): string {
   return normalizeCaseForComparison(
     path.win32
-      .normalize(
-        stripExtendedPathPrefix(
-          resolved.state === 'resolved' ? resolved.path : p,
-        ),
-      )
+      .normalize(stripExtendedPathPrefix(p))
       .replace(/\\/g, '/')
       .replace(/\/+$/, ''),
   )
@@ -2824,10 +2872,13 @@ export function expandWindowsWriteGrants(
   write: readonly FilesystemPathEntry[],
   create: readonly string[] = [],
 ) {
-  const allowWrite = expandWindowsFsPaths(write, { mode: 'grant' })
-  if (!create.length) return { allowWrite }
+  // A write beneath a write deny becomes a read grant. Keep its input
+  // name for the same redirection check as an explicit read grant.
+  const spellings = new Map<string, string>()
+  const allowWrite = expandWindowsPaths(write, 'grant', spellings)
+  if (!create.length) return { allowWrite, spellings }
 
-  const writes = new Set(allowWrite.map(windowsPathKey))
+  const writes = new Set(allowWrite.map(windowsNameKey))
   const dirs = new Map<string, string>()
   for (const root of create) {
     // A missing allowWrite can be dropped. Silently losing a requested
@@ -2839,13 +2890,20 @@ export function expandWindowsWriteGrants(
     if (!dir || (!isUncPath(dir) && !fs.statSync(dir).isDirectory())) {
       throw new Error('allowCreate requires an existing directory: ' + root)
     }
-    const key = windowsPathKey(dir)
+    const key = windowsNameKey(dir)
     if (writes.has(key)) {
       throw new Error('allowCreate and allowWrite cannot share a path: ' + root)
     }
     dirs.set(key, dir)
   }
-  return { allowWrite, allowCreate: [...dirs.values()] }
+  return { allowWrite, allowCreate: [...dirs.values()], spellings }
+}
+
+export function expandWindowsReadGrants(
+  read: readonly FilesystemPathEntry[],
+  spellings: Map<string, string>,
+): string[] {
+  return expandWindowsPaths(read, 'grant', spellings)
 }
 
 /** The one of `dirs` that a path is, or lies beneath. */
@@ -2889,6 +2947,8 @@ export function windowsGrantsBeneathDenies(
 
 /** What `srt-win` is handed: see {@link rankWindowsFsAccess}. */
 export interface WindowsFsAccessSet {
+  /** Original name and checked target, for Rust's live read-grant guard. */
+  readSpellings?: [string, string][]
   grantCreate?: string[]
   grantRead: string[]
   grantWrite: string[]
@@ -3326,6 +3386,7 @@ export function grantWindowsAcl(opts: WindowsAclGrantOptions): void {
  */
 export async function grantWindowsAclPersistent(
   opts: WindowsAclGrantOptions & {
+    readSpellings?: readonly [string, string][]
     create?: readonly string[]
     denyRead: readonly string[]
     denyWrite: readonly string[]
@@ -3336,6 +3397,7 @@ export async function grantWindowsAclPersistent(
     read: opts.read,
     write: opts.write,
     ...(opts.create?.length && { create: opts.create }),
+    ...(opts.readSpellings?.length && { readSpellings: opts.readSpellings }),
     denyRead: opts.denyRead,
     denyWrite: opts.denyWrite,
   })

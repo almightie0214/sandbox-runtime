@@ -81,6 +81,7 @@ import {
   parseWindowsBinShell,
   expandWindowsFsPaths,
   expandWindowsWriteGrants,
+  expandWindowsReadGrants,
   rankWindowsFsAccess,
   restoreWindowsAcl,
   grantWindowsAclPersistent,
@@ -1762,6 +1763,7 @@ async function initializeSteps(
       await grantWindowsAclPersistent({
         sandboxUserSid: sb,
         read: grantRead,
+        readSpellings: acc.readSpellings,
         write: acc.grantWrite,
         create: acc.grantCreate,
         denyRead: acc.denyRead,
@@ -2466,11 +2468,13 @@ function computeWindowsFsAccessSet(
   // creates a placeholder chain and stamps it (deny lands on the
   // exact target path). `mode: 'grant'` drops them (a grant on
   // nothing is meaningless).
-  return rankWindowsFsAccess({
-    allowRead: expand(fs?.allowRead ?? [], { mode: 'grant' }),
-    // Reuse exactly the grants checked for collisions before initialization.
-    ...(checkedGrants ??
-      expandWindowsWriteGrants(fs.allowWrite, fs.allowCreate)),
+  // Reuse exactly the write grants checked before initialization.
+  const { allowWrite, allowCreate, spellings } =
+    checkedGrants ?? expandWindowsWriteGrants(fs.allowWrite, fs.allowCreate)
+  const access = rankWindowsFsAccess({
+    allowRead: expandWindowsReadGrants(fs.allowRead ?? [], spellings),
+    allowWrite,
+    allowCreate,
     denyRead: expand(fs?.denyRead ?? [], { mode: 'deny' }),
     denyWrite: expand(fs?.denyWrite ?? [], { mode: 'deny' }),
     credentialDeny: [
@@ -2478,6 +2482,13 @@ function computeWindowsFsAccessSet(
       ...maskedFiles,
     ],
   })
+  if (spellings.size) {
+    const reads = new Set(access.grantRead)
+    access.readSpellings = [...spellings].filter(([, target]) =>
+      reads.has(target),
+    )
+  }
+  return access
 }
 
 /**

@@ -14,6 +14,7 @@ import * as fc from 'fast-check'
 // `import * as fs from 'fs'`), so a spy on it is seen by the code under test.
 import * as fs from 'fs'
 import * as path from 'path'
+import * as realPaths from '../../src/utils/real-path.js'
 import {
   chmodSync,
   mkdirSync,
@@ -627,16 +628,13 @@ describe.if(!isWindows)('walkGlobPattern', () => {
       // on Windows and 'C:/' resolving to itself. The listing is the walk's.
       const root = realPath(mkdtempSync(join(tmpdir(), 'glob-walk-drive-')))
       const cwd = process.cwd()
-      const realpathSync = fs.realpathSync
+      const lookup = realPaths.realPathOf
       const spies = [
         spyOn(path, 'dirname').mockImplementation(win32.dirname),
         spyOn(path, 'isAbsolute').mockImplementation(win32.isAbsolute),
-        spyOn(fs, 'realpathSync').mockImplementation(((
-          ...args: Parameters<typeof fs.realpathSync>
-        ) =>
-          args[0] === 'C:/'
-            ? 'C:/'
-            : realpathSync(...args)) as typeof fs.realpathSync),
+        spyOn(realPaths, 'realPathOf').mockImplementation(p =>
+          p === 'C:/' ? p : lookup(p),
+        ),
       ]
       try {
         mkdirSync(join(root, 'C:', 'Users1', 'deep'), { recursive: true })
@@ -660,7 +658,7 @@ describe.if(!isWindows)('walkGlobPattern', () => {
         expect(middle.baseLocation).toBe('C:/')
         // What the ACL stamp is handed, which is nothing when the walk is.
         expect(expandWindowsFsPaths(['C:/Users*/id.pem'])).toEqual([
-          'C:/Users1/id.pem',
+          join(root, 'C:', 'Users1', 'id.pem'),
         ])
       } finally {
         process.chdir(cwd)
@@ -1998,7 +1996,7 @@ describe('expandWindowsFsPaths beneath a directory named [WIP] project', () => {
   let envFiles: string[]
 
   beforeAll(() => {
-    root = realPath(mkdtempSync(join(tmpdir(), 'win-literal-')))
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'win-literal-')))
     project = join(root, '[WIP] project')
     mkdirSync(join(project, 'keep'), { recursive: true })
     mkdirSync(join(project, 'sub', 'deep'), { recursive: true })
@@ -2132,7 +2130,7 @@ describe('expandWindowsFsPaths beneath a directory named [WIP] project', () => {
       const pattern = `${work}/[ab]/pub/*`
       expect(expandWindowsFsPaths([pattern], { mode: 'grant' })).toEqual([])
       expect(expandWindowsFsPaths([pattern], { mode: 'deny' })).toEqual([
-        join(work, '[ab]', 'pub', 'key'),
+        join(root, 'vault', 'pub', 'key'),
       ])
     },
   )
@@ -2148,7 +2146,7 @@ describe('expandWindowsFsPaths beneath a directory named [WIP] project', () => {
       const pattern = `${work}/[ab]/mid/*/pub`
       expect(expandWindowsFsPaths([pattern], { mode: 'grant' })).toEqual([])
       expect(expandWindowsFsPaths([pattern], { mode: 'deny' })).toEqual([
-        join(work, '[ab]', 'mid', 'deep', 'pub'),
+        join(vault, 'deep', 'pub'),
       ])
     },
   )

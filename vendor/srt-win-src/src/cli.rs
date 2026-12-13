@@ -775,6 +775,10 @@ struct AclStampInput {
 struct AclGrantInput {
     #[serde(default)]
     read: Vec<String>,
+    /// (requested name, final read target). Only for detecting redirection;
+    /// a spelling never grants anything.
+    #[serde(default)]
+    read_spellings: Vec<(String, String)>,
     #[serde(default)]
     write: Vec<String>,
     #[serde(default)]
@@ -2174,6 +2178,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                         ],
                         &[],
                     )?;
+                    for (name, target) in &input.read_spellings {
+                        if !input.read.contains(target) {
+                            return Err(anyhow!("unlisted read target '{target}' for '{name}'"));
+                        }
+                        db.check_read_alias(name, target)?;
+                    }
                     // At every session start, for every path, kept roots included:
                     // no grant may reach what the profile read grant excludes.
                     let mut grants: Vec<(String, bool)> = at
@@ -3924,9 +3934,10 @@ mod tests {
 
         // The deny lists ride in the same stdin document.
         let input: AclGrantInput = serde_json::from_str(
-            r#"{"read":["r"],"write":["w"],"denyRead":["dr"],"denyWrite":["dw"]}"#,
+            r#"{"read":["r"],"readSpellings":[["alias","r"]],"write":["w"],"denyRead":["dr"],"denyWrite":["dw"]}"#,
         )
         .unwrap();
+        assert_eq!(input.read_spellings, [("alias".to_owned(), "r".to_owned())]);
         assert_eq!(
             (input.read, input.write, input.deny_read, input.deny_write),
             (
