@@ -2284,6 +2284,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             } = at;
             let fresh = witnesses.iter().filter(|w| !w.already).count();
             if let Some(k) = kept {
+                if !k.warnings.is_empty() {
+                    println!("{}", serde_json::json!({"warnings":k.warnings}));
+                }
                 // `DACL write(s)` counts tree walks: 0 once every root is
                 // granted. Object-only writes are counted apart.
                 eprintln!(

@@ -3404,7 +3404,7 @@ export async function grantWindowsAclPersistent(
     denyRead: readonly string[]
     denyWrite: readonly string[]
   },
-): Promise<void> {
+): Promise<string[]> {
   const holder = opts.holderPid ?? process.pid
   const stdin = JSON.stringify({
     read: opts.read,
@@ -3476,6 +3476,19 @@ export async function grantWindowsAclPersistent(
       problems,
     )
   }
+  if (!r.stdout) return []
+  const { warnings } = parseSrtWinJson<{ warnings: unknown }>(
+    ['acl', 'grant'],
+    r,
+  )
+  if (!Array.isArray(warnings) || warnings.some(w => typeof w !== 'string')) {
+    throw new WindowsSandboxError(
+      'srt_win_bad_json',
+      'srt-win acl grant: invalid warnings',
+      'acl grant',
+    )
+  }
+  return warnings
 }
 
 export interface WindowsAclRevokeResult {

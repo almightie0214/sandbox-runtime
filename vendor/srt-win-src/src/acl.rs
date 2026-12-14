@@ -721,6 +721,19 @@ pub(crate) fn commit_dacl(
     new: &BuiltAcl,
     how: Commit,
 ) -> Result<Written> {
+    commit_checked(target, sd, old, new, how, || Ok(()))
+}
+
+// Only the propagating write needs to inspect the children. A local
+// write might fall back to propagation, so decide here, not in the caller.
+fn commit_checked(
+    target: DaclTarget<'_>,
+    sd: &OwnedSd,
+    old: *const ACL,
+    new: &BuiltAcl,
+    how: Commit,
+    before_walk: impl FnOnce() -> Result<()>,
+) -> Result<Written> {
     let protected = sd_dacl_protected(sd)?;
     let before = explicit_raw(old)?;
     let after = explicit_raw(new.as_ptr())?;
@@ -755,6 +768,7 @@ pub(crate) fn commit_dacl(
     } else {
         Protection::Unprotected
     };
+    before_walk()?;
     target.write(new.as_ptr(), prot)?;
     WRITES.with(|w| w.set((w.get().0 + 1, w.get().1)));
     Ok(Written::Tree)
@@ -1835,6 +1849,16 @@ pub fn write_persistent_aces_at(
     want: &[AceView],
     finish_walk: bool,
 ) -> Result<Written> {
+    write_persistent_checked(target, t, want, finish_walk, || Ok(()))
+}
+
+pub(crate) fn write_persistent_checked(
+    target: DaclTarget<'_>,
+    t: &PersistentTrustees<'_>,
+    want: &[AceView],
+    finish_walk: bool,
+    before_walk: impl FnOnce() -> Result<()>,
+) -> Result<Written> {
     let label = target.label();
     let (sd, old) = target
         .read()
@@ -1874,7 +1898,8 @@ pub fn write_persistent_aces_at(
     } else {
         Commit::Write
     };
-    commit_dacl(target, &sd, old, &new, how).with_context(|| format!("persistent ACEs '{label}'"))
+    commit_checked(target, &sd, old, &new, how, before_walk)
+        .with_context(|| format!("persistent ACEs '{label}'"))
 }
 
 /// Whether no explicit allow precedes one of our denies and no explicit

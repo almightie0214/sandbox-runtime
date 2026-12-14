@@ -288,6 +288,8 @@ function assertWindowsSrtWinCapable(srtWin: SrtWinSpawn): void {
 // Windows: whether this session's commands read the user's profile
 // through the profile read grant.
 let windowsProfileRead: 'granted' | 'absent' | undefined
+// Children skipped when propagating this session's write grants.
+let windowsWriteWarnings: string[] = []
 // Windows: what the session has to tell its user about the profile
 // read grant it runs on (getWindowsProfileReadWarnings).
 let windowsProfileReadWarnings: WindowsProfileReadWarning[] = []
@@ -1760,7 +1762,7 @@ async function initializeSteps(
       windowsFsSbUserSid = sb
       // One call, always made: it also records this process as a
       // session. Write roots are kept at reset(); a failure throws.
-      await grantWindowsAclPersistent({
+      const warnings = await grantWindowsAclPersistent({
         sandboxUserSid: sb,
         read: grantRead,
         readSpellings: acc.readSpellings,
@@ -1807,6 +1809,7 @@ async function initializeSteps(
         windowsWfpVerifiedFor = verificationKey
         windowsWfpVerifiedLoopback = allowLoopback
       }
+      windowsWriteWarnings = warnings
       windowsFsRawInputs = rawWindowsFsInputs(runtimeConfig)
     } catch (e) {
       // Best-effort release of whatever WAS applied before the
@@ -3799,6 +3802,7 @@ async function reset(): Promise<void> {
   windowsFsRawInputs = undefined
   srtWinSpawn = undefined
   windowsProfileRead = undefined
+  windowsWriteWarnings = []
   windowsProfileReadWarnings = []
   windowsProfileReadRefresh = undefined
   windowsCapableSrtWin.clear()
@@ -4153,6 +4157,7 @@ export interface ISandboxManager {
    * entries that could not be removed. None of them is a rejection.
    */
   getWindowsProfileReadWarnings(): WindowsProfileReadWarning[]
+  getWindowsWriteWarnings(): string[]
   /** What this `initialize()` found if it refreshed the profile read grant. */
   getWindowsProfileReadRefresh(): WindowsProfileGrantResult | undefined
   getSentinelRegistry(): SentinelRegistry
@@ -4204,6 +4209,7 @@ export const SandboxManager: ISandboxManager = {
   getMitmCA: () => mitmCA,
   getWindowsProfileRead: () => windowsProfileRead,
   getWindowsProfileReadWarnings: () => [...windowsProfileReadWarnings],
+  getWindowsWriteWarnings: () => [...windowsWriteWarnings],
   getWindowsProfileReadRefresh: () => windowsProfileReadRefresh,
   getSentinelRegistry: () => sentinelRegistry,
   getAwsPairRegistry: () => awsPairRegistry,

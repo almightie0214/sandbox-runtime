@@ -1585,6 +1585,7 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
           if (o.denyRead.length > 0 || o.denyWrite.length > 0) {
             stamped = { denyRead: o.denyRead, denyWrite: o.denyWrite }
           }
+          return []
         },
       ),
       spyOn(winUtils, 'revokeWindowsAclChecked').mockReturnValue({
@@ -4219,7 +4220,7 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
           argv: argv.slice(at + 1),
           stdin: opts.input === undefined ? undefined : JSON.parse(opts.input),
         })
-        return aclResult[argv[at]] ?? exit(0, '[]')
+        return aclResult[argv[at]] ?? exit(0, argv[at] === 'grant' ? '' : '[]')
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
       }) as any),
     ]
@@ -4527,6 +4528,15 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       expect(argv[argv.indexOf('--held-by') + 1]).toBe(`${process.pid}`)
       await SandboxManager.reset()
       expect(subs()).toEqual(['grant', 'revoke', 'restore'])
+    })
+
+    it('reports child warnings without rejecting the session or retaining them on reset', async () => {
+      const warnings = [join(dir, 'protected') + ' does not inherit']
+      aclResult.grant = exit(0, JSON.stringify({ warnings }))
+      await SandboxManager.initialize(config())
+      expect(SandboxManager.getWindowsWriteWarnings()).toEqual(warnings)
+      await SandboxManager.reset()
+      expect(SandboxManager.getWindowsWriteWarnings()).toEqual([])
     })
 
     it('keeps all denied paths independently of the diagnostic text', async () => {
@@ -4843,7 +4853,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
         if (!argv.includes('acl')) return exit(0, stdoutFor(argv))
         const sub = argv[argv.indexOf('acl') + 1]
         aclCalls.push(sub)
-        return aclResult[sub] ?? exit(0, '[]')
+        return aclResult[sub] ?? exit(0, sub === 'grant' ? '' : '[]')
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
       }) as any),
     ]
@@ -7634,6 +7644,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
           return exit(0, JSON.stringify(profileStatus))
         }
         if (key === 'profile grant') return exit(0, grantJson())
+        if (key === 'acl grant') return exit(0, '')
         return exit(0, cmd === 'acl' ? '[]' : '{}')
       }) as never),
     ]
