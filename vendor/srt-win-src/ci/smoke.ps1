@@ -95,7 +95,7 @@ if (-not $us.user.in_sandbox_group)  { throw "install: sandbox user not in theor
 if (-not $us.user.hidden_from_logon) { throw "install: sandbox user not hidden from Winlogon" }
 if (-not $us.cred_present)           { throw "install: credential not present (HKLM Cred\Blob)" }
 # Keep in sync with SETUP_VERSION (vendor/srt-win-src/src/install.rs).
-$SetupVersion = 3
+$SetupVersion = 4
 if ($us.marker_version -ne $SetupVersion) { throw "install: setup marker version expected $SetupVersion, got $($us.marker_version)" }
 if ($us.setup_version -ne $SetupVersion)  { throw "install: user status setup_version expected $SetupVersion, got $($us.setup_version)" }
 if ($us.marker_user_sid -ne $us.user.sid) {

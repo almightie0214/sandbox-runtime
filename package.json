@@ -1,6 +1,6 @@
 {
   "name": "@almightie0214/sandbox-runtime",
-  "version": "0.0.83-theora.6",
+  "version": "0.0.83-theora.7",
   "description": "Theora Sandbox Runtime - A general-purpose tool for wrapping security boundaries around arbitrary processes",
   "type": "module",
   "main": "./dist/index.js",

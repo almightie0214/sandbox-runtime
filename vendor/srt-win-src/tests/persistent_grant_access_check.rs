@@ -346,7 +346,7 @@ fn writer_deny_only_matches_the_holder_token() {
             deny: true,
             inherited: false,
             flags: 3,
-            mask: 0x10116,
+            mask: 0x10156,
             sid: deny.clone(),
         },
     );

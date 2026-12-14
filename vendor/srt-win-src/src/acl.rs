@@ -9,10 +9,9 @@
 //!   sandbox user (which has no inherent rights on real-user-owned
 //!   files) can reach the working tree;
 //! - `stamp` ⇒ `(D;OICI;mask;;;<sb-SID>)` on the target plus
-//!   `(D;OICI;FILE_DELETE_CHILD;;;<sb-SID>)` on the parent;
-//! - install-time ambient write-denies (`ambient.rs`) reuse the
-//!   `stamp` deny shape, recorded in `ambient_denies` with no holder
-//!   so they persist across sessions until `uninstall`.
+//!   `(D;;FILE_DELETE_CHILD;;;<sb-SID>)` on the immediate parent only;
+//! - install-time ambient write-denies (`ambient.rs`) use only the
+//!   target deny and persist across sessions until `uninstall`.
 //!
 //! Restore = walk the path's explicit ACEs, drop any whose trustee
 //! is `<sb-SID>`, write back preserving the DACL's protection state
@@ -1298,7 +1297,7 @@ pub fn set_handle_dacl_from_sddl(
 // ALLOW ACE for the sandbox user's SID on a path (typically the
 // working-tree root) so the child can read/write there; `acl stamp
 // --sandbox-user-sid` adds an explicit DENY ACE on a path (and a
-// `(OI)(CI)` `FILE_DELETE_CHILD` DENY on its parent) so the child
+// `FILE_DELETE_CHILD` DENY on its immediate parent only) so the child
 // can NOT read/write/delete it even when an inherited
 // `BUILTIN\Users` ACE would otherwise allow. Both are ADDITIVE
 // (the path keeps its own explicit ACEs and inheritance);
@@ -1328,14 +1327,14 @@ pub enum DenyMask {
 /// One explicit ACE the sandbox user holds on a path. The
 /// separate-user FS model is entirely additive: `acl grant` adds
 /// ALLOW ACEs, `acl stamp --sandbox-user-sid` adds DENY ACEs (plus
-/// a `(OI)(CI)` `FILE_DELETE_CHILD` DENY on the parent). Restore
+/// a `FILE_DELETE_CHILD` DENY on the parent alone). Restore
 /// drops the SID's ACEs via walk-and-filter — no PROTECTED rewrite,
 /// no SD snapshot, no calibration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SbAce {
     Grant(GrantMask),
     Deny(DenyMask),
-    /// `(D;OICI;FILE_DELETE_CHILD;;;<sb>)` — applied to the parent
+    /// `(D;;FILE_DELETE_CHILD;;;<sb>)` — applied to the parent
     /// of every denied target so the sandbox user cannot `del`/`ren`
     /// it via parent-FDC even when the parent carries an inherited
     /// `BUILTIN\Users:(F)` (which the sandbox user, a Users member,
@@ -1372,6 +1371,9 @@ impl DenyMask {
             // belt-and-braces (it survives a constant change).
             DenyMask::WriteDeny => Mask::FILE_GENERIC_WRITE
                 .with(Mask::DELETE)
+                // Protect the contents of the denied directory, including
+                // against DELETE_CHILD inherited from a writable ancestor.
+                .with(Mask::FILE_DELETE_CHILD)
                 .with(Mask::FILE_WRITE_ATTRIBUTES)
                 .without(Mask::SYNCHRONIZE)
                 .without(Mask::READ_CONTROL)
@@ -1443,6 +1445,11 @@ pub struct SbAceSet {
     pub deny_delete: bool,
 }
 
+// Only the immediate parent can authorize deleting or renaming the target.
+// Inheriting this deny would also restrict siblings' children and make
+// Windows rewrite the whole subtree on both insertion and removal.
+const PARENT_DENY: (u32, ACE_FLAGS) = (Mask::FILE_DELETE_CHILD.bits(), NO_INHERIT);
+
 impl SbAceSet {
     /// The set's DENY entries as [`NewAce`]s for `sid`, deny →
     /// deny-delete → deny-fdc, and its ALLOW entry.
@@ -1455,7 +1462,8 @@ impl SbAceSet {
             v.push(NewAce::Deny(sid, Mask::DELETE.bits(), NO_INHERIT));
         }
         if self.deny_fdc {
-            v.push(NewAce::Deny(sid, Mask::FILE_DELETE_CHILD.bits(), OICI));
+            let (mask, flags) = PARENT_DENY;
+            v.push(NewAce::Deny(sid, mask, flags));
         }
         let allow = self
             .grant
@@ -1793,6 +1801,10 @@ pub enum ProfileAce {
     File,
 }
 
+pub(crate) fn inheritable_profile_read(group: &str) -> AceView {
+    AceView::explicit(false, group, Mask::FILE_READ_EXEC.bits(), OICI)
+}
+
 /// Whether `a` is an entry this product manages on a persistent path. A
 /// group or capability DENY the record does not list is FOREIGN: never
 /// counted, never removed (a deny only narrows the sandbox account).
@@ -1869,8 +1881,8 @@ pub fn persistent_aces(w: &PersistentWant<'_>) -> Vec<AceView> {
         v.push(AceView::explicit(true, g, Mask::DELETE.bits(), NO_INHERIT));
     }
     if w.deny_fdc {
-        let fdc = Mask::FILE_DELETE_CHILD.bits();
-        v.push(AceView::explicit(true, g, fdc, OICI));
+        let (mask, flags) = PARENT_DENY;
+        v.push(AceView::explicit(true, g, mask, flags));
     }
     if let Some(cap) = w.capability_sid {
         let modify = Mask::MODIFY_NO_FDC.bits();
@@ -1884,7 +1896,7 @@ pub fn persistent_aces(w: &PersistentWant<'_>) -> Vec<AceView> {
         let rx = Mask::FILE_READ_EXEC.bits();
         v.push(match p {
             ProfileAce::Container => AceView::explicit(false, g, Mask::DIR_LIST.bits(), NO_INHERIT),
-            ProfileAce::Granted => AceView::explicit(false, g, rx, OICI),
+            ProfileAce::Granted => inheritable_profile_read(g),
             ProfileAce::File => AceView::explicit(false, g, rx, NO_INHERIT),
         });
     }
@@ -2073,7 +2085,7 @@ pub(crate) fn clean_created(h: HANDLE, path: &str, sandbox: &str, real: &str) ->
 pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Result<()> {
     let (deny, mask, flags) = match kind {
         "traverse" => (false, Mask::TRAVERSE_ATTRIBUTES.bits(), NO_INHERIT),
-        "session_fdc" => (true, Mask::FILE_DELETE_CHILD.bits(), NO_INHERIT),
+        "session_fdc" => (true, PARENT_DENY.0, PARENT_DENY.1),
         "session_write" => (true, DenyMask::WriteDeny.bits(), OICI),
         _ => bail!("unknown access entry {kind}"),
     };
@@ -2101,8 +2113,15 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
                 && !ace_view(hdr, body).is_some_and(|a| {
                     a.sid == sid
                         && a.deny == deny
-                        && a.mask == mask
-                        && (kind == "session_write" || a.flags == 0)
+                        // Both the current write deny and the narrower one
+                        // left by earlier builds have DELETE. Match that bit
+                        // to remove either while keeping this SID's parent
+                        // guard, which denies only FILE_DELETE_CHILD.
+                        && if kind == "session_write" {
+                            a.mask & Mask::DELETE.bits() != 0
+                        } else {
+                            a.mask == mask && a.flags == 0
+                        }
                 })
         })?;
         rebuild_acl(kept.2, &head, &kept, &tail)
@@ -2390,7 +2409,7 @@ mod tests {
             [
                 format!("(D;OICI;{:#x};;;{GROUP})", DenyMask::WriteDeny.bits()),
                 format!("(D;;0x10000;;;{GROUP})"),
-                format!("(D;OICI;0x40;;;{GROUP})"),
+                format!("(D;;0x40;;;{GROUP})"),
             ]
         );
         let both = persistent_aces(&PersistentWant {
@@ -2583,10 +2602,11 @@ mod tests {
                 comparable(&want, true)
             );
         }
-        // A file two levels down carries each of them as inherited.
+        // Only the grants reach a file two levels down.
         let file = dir.join("sub").join("f.txt");
         let below = read_aces(file.to_str().unwrap()).unwrap();
-        for w in &want {
+        assert!(!below.iter().any(|a| a.deny && a.sid == GROUP));
+        for w in want.iter().filter(|w| !w.deny) {
             assert!(
                 below
                     .iter()

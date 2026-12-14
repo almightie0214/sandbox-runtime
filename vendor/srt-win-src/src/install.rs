@@ -22,8 +22,9 @@ use crate::{dpapi, logon, runner, user};
 
 /// Bumped when the `sandbox_user` row changes, when `install` gains a
 /// step (v2: ambient stamps), or when an older broker must stop
-/// launching here (v3: kept write grants). See [`check_marker`].
-pub const SETUP_VERSION: u32 = 3;
+/// launching here (v3: kept write grants, v4: ambient write denies
+/// include FILE_DELETE_CHILD). See [`check_marker`].
+pub const SETUP_VERSION: u32 = 4;
 
 /// `Err` unless `marker_version` is the one this build was made with.
 /// The message is what `read_cred` callers print; it names the repair.
