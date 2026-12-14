@@ -243,6 +243,7 @@ const SRT_WIN_CAPABILITIES = [
   'read-deny-except',
   'exec-holder',
   'profile-retry-stale',
+  'structured-write-dac',
 ]
 const CURRENT_PROFILE_GRANT = JSON.stringify({
   record_version: 1,
@@ -4535,25 +4536,40 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
           scope: 'allowCreate',
           ownerSid: 'S-1-5-18',
           ownerMapped: true,
+          targetId: '0000000000000001:00000000000000000000000000000001',
         },
         {
           path: dir,
           scope: 'allowWrite',
           ownerSid: 'S-1-5-21-1-2-3-4',
           ownerMapped: false,
+          targetId: '0000000000000001:00000000000000000000000000000002',
         },
       ]
       aclResult.grant = {
         ...exit(27),
         stderr:
           'permission failure\n' +
-          JSON.stringify({ code: 'acl_write_dac_denied', denials }),
+          JSON.stringify({
+            code: 'acl_write_dac_denied',
+            denials,
+            problems: ['missing folder'],
+          }),
       }
       const err = await rejection(config())
       expect(err.code).toBe('acl_write_dac_denied')
       expect(err.denials).toEqual(denials)
+      expect(err.problems).toEqual(['missing folder'])
       expect(err.message).toContain('permission failure')
       expect(err.message).not.toContain('ownerSid')
+    })
+
+    it('preserves the diagnostic if the denial JSON is truncated', async () => {
+      aclResult.grant = { ...exit(27), stderr: 'source diagnostic\n{"code":' }
+      const err = await rejection(config())
+      expect(err.code).toBe('acl_write_dac_denied')
+      expect(err.message).toContain(aclResult.grant.stderr)
+      expect(err.denials).toBeUndefined()
     })
 
     it('reports the pending creation root and failed path on cleanup access denial', async () => {

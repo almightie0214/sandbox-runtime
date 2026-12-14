@@ -1128,15 +1128,41 @@ pub struct DeniedPath {
     path: String,
     owner_sid: Option<String>,
     owner_mapped: Option<bool>,
+    target_id: String,
     scope: &'static str,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct WriteDacDenied(pub Vec<DeniedPath>);
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WriteDacDenied {
+    pub denials: Vec<DeniedPath>,
+    pub problems: Vec<String>,
+}
+
+impl WriteDacDenied {
+    pub fn collect(&mut self, error: anyhow::Error) {
+        match error.downcast::<Self>() {
+            Ok(other) => {
+                self.denials.extend(other.denials);
+                self.problems.extend(other.problems);
+            }
+            Err(e) => self.problems.push(format!("{e:#}")),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        if !self.denials.is_empty() {
+            return Err(self.into());
+        }
+        if !self.problems.is_empty() {
+            bail!("{}", self.problems.join("\n"));
+        }
+        Ok(())
+    }
+}
 
 impl std::fmt::Display for WriteDacDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (i, d) in self.0.iter().enumerate() {
+        for (i, d) in self.denials.iter().enumerate() {
             if i != 0 {
                 writeln!(f)?;
             }
@@ -1147,6 +1173,9 @@ impl std::fmt::Display for WriteDacDenied {
                 d.owner_sid.as_deref().unwrap_or("unknown")
             )?;
         }
+        for problem in &self.problems {
+            write!(f, "\n{problem}")?;
+        }
         Ok(())
     }
 }
@@ -1154,42 +1183,114 @@ impl std::fmt::Display for WriteDacDenied {
 impl std::error::Error for WriteDacDenied {}
 
 pub(crate) fn check_write_dac(path: &str, scope: &'static str) -> Result<()> {
+    open_for_grant(path, scope, false).map(drop)
+}
+
+fn open_for_grant(
+    path: &str,
+    scope: &'static str,
+    child: bool,
+) -> Result<(crate::util::OwnedHandle, bool)> {
     use crate::sid::{SidExistence, sid_account_exists};
-    match acl::open_to_write_dacl(path) {
-        Ok(_) => Ok(()),
+    let open = |mask| crate::profile::open_grant_object(path, mask, false);
+    match open(acl::Mask::OWNER_IMPLICIT.bits()) {
+        Ok((h, _, dir)) => Ok((h, dir)),
         Err(e) if crate::profile::is_access_denied(&e) => {
-            let owner_sid = acl::owner_sid(path).ok();
+            // Keep the metadata handle alive while confirming the refusal.
+            // A changed identity or a redirected ancestor yields no action.
+            let (target, id, _) = open(acl::Mask::READ_CONTROL.bits()).or_else(|_| open(0))?;
+            match open(acl::Mask::OWNER_IMPLICIT.bits()) {
+                Ok(_) => bail!("'{path}' changed during the permission check"),
+                Err(error) if !crate::profile::is_access_denied(&error) => return Err(error),
+                Err(_) => {}
+            }
+            if open(0)?.1 != id {
+                bail!("'{path}' changed during the permission check");
+            }
+            let target_id = format!(
+                "{:016x}:{:032x}",
+                id.volume_serial,
+                u128::from_be_bytes(id.id128)
+            );
+            let owner_sid = acl::handle_owner(target.raw()).ok();
             let owner_mapped = match owner_sid.as_deref().map(sid_account_exists) {
                 Some(Ok(SidExistence::Mapped)) => Some(true),
                 Some(Ok(SidExistence::Unmapped)) => Some(false),
                 _ => None,
             };
-            Err(WriteDacDenied(vec![DeniedPath {
-                path: path.to_owned(),
-                owner_sid,
-                owner_mapped,
-                scope,
-            }])
+            Err(WriteDacDenied {
+                denials: vec![DeniedPath {
+                    path: path.to_owned(),
+                    owner_sid,
+                    owner_mapped,
+                    target_id,
+                    scope,
+                }],
+                problems: if child && inheritance_blocked(target.raw(), path).unwrap_or(false) {
+                    vec![format!(
+                        "'{path}': 권한 변경 권리를 받아도 상위 폴더의 쓰기 권한을 상속받지 않음"
+                    )]
+                } else {
+                    Vec::new()
+                },
+            }
             .into())
         }
         Err(e) => Err(e),
     }
 }
 
-// Check both kinds before recording even the first root.
-pub(crate) fn check_roots(create: &[String], write: &[String]) -> Result<()> {
-    let mut denied = Vec::new();
-    for (paths, scope) in [(create, "allowCreate"), (write, "allowWrite")] {
-        for path in paths {
-            if let Err(e) = check_write_dac(path, scope) {
-                denied.extend(e.downcast::<WriteDacDenied>()?.0);
-            }
+fn inheritance_blocked(h: windows::Win32::Foundation::HANDLE, path: &str) -> Result<bool> {
+    let (sd, _) = acl::read_handle_dacl(h, path)?;
+    acl::sd_dacl_protected(&sd)
+}
+
+// Windows can report a successful tree write even if it skipped a child.
+// Check before recording the batch and never follow links or cross a deny.
+fn check_roots(create: &[String], write: &[String], denies: &[(String, SbAce)]) -> Result<()> {
+    let mut failures = WriteDacDenied::default();
+    for path in create {
+        if let Err(e) = check_write_dac(path, "allowCreate") {
+            failures.collect(e);
         }
     }
-    if !denied.is_empty() {
-        return Err(WriteDacDenied(denied).into());
+    let excluded: std::collections::HashSet<_> = denies
+        .iter()
+        .filter(|(_, a)| matches!(a, SbAce::Deny(_)))
+        .map(|(p, _)| p.as_str())
+        .collect();
+    // Each nested root starts its own walk. Keep no per-file history.
+    let roots: std::collections::HashSet<_> = write.iter().map(String::as_str).collect();
+    let mut pending: Vec<_> = write.iter().cloned().map(|p| (p, true)).collect();
+    while let Some((path, root)) = pending.pop() {
+        if !root && (excluded.contains(path.as_str()) || roots.contains(path.as_str())) {
+            continue;
+        }
+        let result = (|| -> Result<()> {
+            let (h, dir) = open_for_grant(&path, "allowWrite", !root)?;
+            if !root && inheritance_blocked(h.raw(), &path)? {
+                bail!("상위 폴더의 쓰기 권한을 상속받지 않음");
+            }
+            if dir {
+                if std::path::Path::new(&path).parent().is_none() {
+                    bail!("'{path}': 드라이브 전체에는 저장소 쓰기 권한을 부여할 수 없음");
+                }
+                pending.extend(
+                    crate::profile::write_children(&path)?
+                        .into_iter()
+                        .map(|p| (p, false)),
+                );
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            if !root && path_id::is_not_found(&e) {
+                continue;
+            }
+            failures.collect(e.context(format!("allowWrite '{path}'")));
+        }
     }
-    Ok(())
+    failures.finish()
 }
 
 /// Only newly recorded, still uncommitted roots are candidates. Never
@@ -1316,6 +1417,7 @@ pub fn apply(
     denies: &[(String, SbAce)],
 ) -> Result<(Applied, Vec<(String, SbAce)>)> {
     crate::create::preflight(db, create, roots)?;
+    check_roots(create, roots, denies)?;
     let persistent: Vec<_> = denies
         .iter()
         .filter(|(_, a)| *a != SbAce::Deny(acl::DenyMask::WriteDeny))
@@ -1448,7 +1550,7 @@ pub enum Forgot {
     /// the volume is back.
     Pending,
     /// Could not be completed; the root stays recorded.
-    Failed(Option<WriteDacDenied>),
+    Failed(String, Option<WriteDacDenied>),
     /// `--force` only: the object could not be located; its record is
     /// gone and its ACEs may still be on disk.
     Dropped,
@@ -1460,7 +1562,7 @@ impl Forgot {
             Forgot::Removed => "removed",
             Forgot::Absent => "absent",
             Forgot::Pending => "pending",
-            Forgot::Failed(_) => "failed",
+            Forgot::Failed(..) => "failed",
             Forgot::Dropped => "dropped",
         }
     }
@@ -1917,7 +2019,7 @@ pub fn forget(
             Ok(r) => r,
             Err(e) => {
                 eprintln!("srt-win: forget '{t}': {e:#}");
-                Forgot::Failed(e.downcast::<WriteDacDenied>().ok())
+                Forgot::Failed(format!("{e:#}"), e.downcast::<WriteDacDenied>().ok())
             }
         };
         out.push((t, r));
@@ -1999,7 +2101,7 @@ pub fn forget_everything_as(ids: Option<&Ids>) -> Result<Forgotten> {
         roots: out.len(),
         failed: out
             .iter()
-            .filter(|(_, r)| matches!(r, Forgot::Failed(_)))
+            .filter(|(_, r)| matches!(r, Forgot::Failed(..)))
             .count(),
         pending: out
             .into_iter()
@@ -2662,18 +2764,27 @@ mod tests {
             &db,
             &t.ids,
             std::slice::from_ref(&t.root),
-            &[first, second.clone()],
+            &[first, second.clone(), format!(r"{}\gone", t.root)],
             &[],
         )
         .unwrap_err();
         assert!(kept_roots(db.conn()).unwrap().is_empty());
-        let data = serde_json::to_value(e.downcast_ref::<WriteDacDenied>().unwrap()).unwrap();
+        let data =
+            serde_json::to_value(&e.downcast_ref::<WriteDacDenied>().unwrap().denials).unwrap();
         assert_eq!(data[0]["path"], second);
         assert_eq!(data[0]["scope"], "allowCreate");
         assert_eq!(data[1]["path"], t.root);
         assert_eq!(data[1]["scope"], "allowWrite");
         assert_eq!(data[1]["ownerSid"], acl::owner_sid(&t.root).unwrap());
         assert_eq!(data[1]["ownerMapped"], true);
+        assert_ne!(data[0]["targetId"], data[1]["targetId"]);
+        assert!(
+            e.downcast_ref::<WriteDacDenied>()
+                .unwrap()
+                .problems
+                .iter()
+                .any(|s| s.contains("gone"))
+        );
         assert!(e.is::<WriteDacDenied>());
         let text = e.to_string();
         assert!(

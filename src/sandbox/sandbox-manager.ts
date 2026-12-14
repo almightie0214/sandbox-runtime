@@ -4125,6 +4125,7 @@ export interface ISandboxManager {
    * is absent, deny with a plain `false`.
    */
   readonly askCallbackDenyReason: true
+  readonly structuredWriteDac: true
   // Optional so downstream ISandboxManager implementers/mocks written
   // against older versions keep typechecking.
   getWindowsBackend?(): WindowsBackendSelection | undefined
@@ -4195,6 +4196,7 @@ export const SandboxManager: ISandboxManager = {
   registerCommandNetworkLists,
   unregisterCommandNetworkLists,
   askCallbackDenyReason: true,
+  structuredWriteDac: true,
   getWindowsBackend,
   spawnSandboxed,
   cleanupAfterCommand,

@@ -186,7 +186,7 @@ pub fn preflight(db: &state_db::Locked, create: &[String], write: &[String]) -> 
             bail!("allowWrite is still recorded on '{p}': forget it before allowCreate");
         }
     }
-    persist::check_roots(create, write)
+    Ok(())
 }
 
 pub fn grant(db: &state_db::Locked, ids: &Ids, paths: &[String]) -> Result<()> {
@@ -383,23 +383,21 @@ pub(crate) fn retry_unheld(conn: &Connection) -> Result<()> {
 
 pub(crate) fn retry_roots(conn: &Connection, roots: Vec<String>) -> Result<()> {
     let mut failures = Vec::new();
-    let mut denials = Vec::new();
+    let mut report = persist::WriteDacDenied::default();
     let mut access_denied = false;
     for p in roots {
         if !held(conn, &p)?
             && let Err(e) = forget(conn, &p)
         {
             failures.push(format!("'{p}': {e:#}"));
-            if let Some(d) = e.downcast_ref::<persist::WriteDacDenied>() {
-                denials.extend_from_slice(&d.0);
-            }
             access_denied |= e.is::<CleanupAccessDenied>();
+            report.collect(e);
         }
     }
     if !failures.is_empty() {
         let error = anyhow!("allowCreate cleanup pending: {}", failures.join(", "));
-        if !denials.is_empty() {
-            return Err(error.context(persist::WriteDacDenied(denials)));
+        if !report.denials.is_empty() {
+            return Err(error.context(report));
         }
         if access_denied {
             return Err(error.context(CleanupAccessDenied));

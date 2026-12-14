@@ -606,6 +606,7 @@ fn sd_dacl_auto_inherited(sd: &OwnedSd) -> Result<bool> {
     Ok(control & SE_DACL_AUTO_INHERITED.0 != 0)
 }
 
+#[cfg(test)]
 pub(crate) fn owner_sid(path: &str) -> Result<String> {
     let w = wstr(path);
     let mut owner = PSID::default();
