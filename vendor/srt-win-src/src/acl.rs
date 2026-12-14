@@ -1857,12 +1857,18 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
         _ => bail!("unknown access entry {kind}"),
     };
     let trustee = LocalPsid::from_string(sid)?;
-    let h = open_to_write_dacl(path)?;
-    let (sd, old) = if kind == "session_write" {
-        read_handle_dacl(h.raw(), path)?
+    let (h, walk) = if kind == "session_write" {
+        let (id, links, dir) = crate::path_id::capture_id_and_links(path)?;
+        let (h, actual, _) =
+            crate::profile::open_grant_object(path, Mask::OWNER_IMPLICIT.bits(), dir)?;
+        if id != actual || (!dir && links != 1) {
+            bail!("denyWrite target changed: '{path}'")
+        }
+        (h, dir)
     } else {
-        handle_dacl(h.raw(), path, SE_KERNEL_OBJECT)?
+        (open_to_write_dacl(path)?, false)
     };
+    let (sd, old) = handle_dacl(h.raw(), path, SE_KERNEL_OBJECT)?;
     if old.is_null() {
         bail!("null DACL on '{path}'");
     }
@@ -1884,13 +1890,7 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
         tail.push(NewAce::Allow(trustee.as_psid(), mask, flags));
     }
     let new = rebuild_acl(kept.2, &head, &kept, &tail)?;
-    if kind == "session_write" {
-        write_tree(
-            DaclTarget::Handle(h.raw(), path),
-            &new,
-            sd_dacl_protected(&sd)?,
-        )?;
-    } else if explicit_raw(old)? != explicit_raw(new.as_ptr())? {
+    if walk || explicit_raw(old)? != explicit_raw(new.as_ptr())? {
         write_dacl_on_object(
             h.raw(),
             old,
@@ -1898,6 +1898,13 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
             sd_dacl_protected(&sd)?,
             sd_dacl_auto_inherited(&sd)?,
         )?;
+    }
+    if walk {
+        use crate::persist::{Propagation, Walk};
+        let mut report = Propagation::default();
+        report.walk(h.raw(), path, if add { Walk::Deny } else { Walk::Remove });
+        WRITES.with(|w| w.set((w.get().0 + 1, w.get().1)));
+        report.check_since(0)?;
     }
     Ok(())
 }

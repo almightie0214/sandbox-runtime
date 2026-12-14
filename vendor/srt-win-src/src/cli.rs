@@ -83,19 +83,28 @@ where
     if args.get(1).map(OsString::as_os_str) == Some(SRT_WIN_DISPATCH_ARG1.as_ref()) {
         args.remove(1);
     }
-    match run(Cli::parse_from(&args), &args) {
+    let cli = Cli::parse_from(&args);
+    let forget_json = matches!(
+        &cli.cmd,
+        Cmd::Acl {
+            sub: AclCmd::Forget { json: true, .. }
+        }
+    );
+    match run(cli, &args) {
         Ok(()) => 0,
         Err(e) if e.is::<srt_win::persist::WriteDacDenied>() => {
             eprintln!("srt-win: error: {e:#}");
             let report = e
                 .downcast_ref::<srt_win::persist::WriteDacDenied>()
                 .unwrap();
-            println!(
-                "{}",
-                serde_json::json!({
-                    "code":"acl_write_dac_denied", "denials":report.denials, "problems":report.problems,
-                })
-            );
+            if !forget_json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "code":"acl_write_dac_denied", "denials":report.denials, "problems":report.problems,
+                    })
+                );
+            }
             srt_win::persist::EXIT_WRITE_DAC_DENIED
         }
         // Kept out by a profile grant or forget in progress: its own
@@ -2458,11 +2467,6 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     }
                 }
                 if !report.denials.is_empty() {
-                    // --json already wrote one complete result array, including the denials.
-                    if json {
-                        eprintln!("srt-win: error: {report}");
-                        std::process::exit(persist::EXIT_WRITE_DAC_DENIED);
-                    }
                     return Err(anyhow::Error::new(report).context(format!(
                         "acl forget: {failed} persistent grant(s) could not be removed"
                     )));

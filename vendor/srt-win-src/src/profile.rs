@@ -401,8 +401,8 @@ fn list_dir(h: HANDLE) -> Result<Vec<Entry>> {
 }
 
 /// One entry of a directory listing, as the directory reports it.
-struct RawEntry {
-    long: String,
+pub(crate) struct RawEntry {
+    pub(crate) long: String,
     /// `long` is the name itself, not a lossy rendering of one that is
     /// not valid Unicode.
     valid_name: bool,
@@ -412,7 +412,7 @@ struct RawEntry {
     file_id: i64,
 }
 
-fn list_dir_raw(h: HANDLE) -> Result<Vec<RawEntry>> {
+pub(crate) fn list_dir_raw(h: HANDLE) -> Result<Vec<RawEntry>> {
     use windows::Win32::Foundation::ERROR_NO_MORE_FILES;
     use windows::Win32::Storage::FileSystem::{
         FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
@@ -481,23 +481,37 @@ pub(crate) fn create_listing(h: HANDLE) -> Result<Vec<(String, i64, bool)>> {
         .collect()
 }
 
-// Only pass names from the directory handle, never a reconstructed path.
-pub(crate) fn write_children(h: HANDLE) -> Result<Vec<(String, bool)>> {
-    Ok(list_dir(h)?
-        .into_iter()
-        .filter(|e| e.skip.is_none())
-        .map(|e| (e.name.long, e.is_dir))
-        .collect())
+pub(crate) enum WriteChild {
+    Skip(&'static str),
+    Open {
+        h: OwnedHandle,
+        dir: bool,
+        writable: bool,
+    },
 }
 
-pub(crate) fn open_write_child(
-    parent: HANDLE,
-    name: &str,
-    dir: bool,
-) -> Result<Option<(OwnedHandle, bool)>> {
+fn write_boundary(attrs: u32, dir: bool) -> Option<&'static str> {
+    if dir && attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0 {
+        Some("다운로드가 필요한 클라우드 폴더")
+    } else if attrs & ATTR_REPARSE_POINT != 0 {
+        Some("재해석 지점")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn open_write_child(parent: HANDLE, entry: &RawEntry) -> Result<WriteChild> {
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
+    if !entry.valid_name {
+        return Ok(WriteChild::Skip("유효하지 않은 유니코드 이름"));
+    }
+    let name = &entry.long;
+    let dir = entry.attrs & ATTR_DIRECTORY != 0;
+    if let Some(why) = write_boundary(entry.attrs, dir) {
+        return Ok(WriteChild::Skip(why));
+    }
     let access = ACCESS_STAMP | if dir { FILE_LIST_DIRECTORY } else { 0 };
     let open = |mask| open_nt(parent, name, mask);
     let (h, writable) = match open(access) {
@@ -519,16 +533,16 @@ pub(crate) fn open_write_child(
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(h.raw(), &mut info) }?;
     let is_dir = info.dwFileAttributes & ATTR_DIRECTORY != 0;
-    if skip_reason(info.dwFileAttributes, is_dir).is_some() {
-        return Ok(None);
+    if let Some(why) = write_boundary(info.dwFileAttributes, is_dir) {
+        return Ok(WriteChild::Skip(why));
     }
     if is_dir != dir {
         bail!("항목 종류가 바뀜");
     }
     if !dir && info.nNumberOfLinks != 1 {
-        bail!("이름이 여럿인 파일이라 권한을 바꾸지 않음");
+        return Ok(WriteChild::Skip("하드 링크 파일"));
     }
-    Ok(Some((h, writable)))
+    Ok(WriteChild::Open { h, dir, writable })
 }
 
 pub(crate) fn open_create_object(
@@ -1379,7 +1393,7 @@ pub const CAPABILITIES: &[&str] = &[
     "exec-holder",
     "profile-retry-stale",
     "allow-create",
-    "structured-write-dac",
+    "write-dac-warnings-json",
 ];
 
 /// The recorded paths that carry an allow of their own, for working

@@ -243,7 +243,7 @@ const SRT_WIN_CAPABILITIES = [
   'read-deny-except',
   'exec-holder',
   'profile-retry-stale',
-  'structured-write-dac',
+  'write-dac-warnings-json',
 ]
 const CURRENT_PROFILE_GRANT = JSON.stringify({
   record_version: 1,

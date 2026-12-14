@@ -1232,7 +1232,7 @@ export const WINDOWS_SRT_WIN_CAPABILITIES = {
    * whether it is this profile's.
    */
   profileRetryStale: 'profile-retry-stale',
-  structuredWriteDac: 'structured-write-dac',
+  writeDacWarningsJson: 'write-dac-warnings-json',
 } as const
 
 /**
