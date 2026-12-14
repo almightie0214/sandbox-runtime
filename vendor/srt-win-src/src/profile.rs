@@ -3987,8 +3987,12 @@ mod tests {
         }
     }
 
+    fn scratch_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("srtwin-profile-{tag}-{}", std::process::id()))
+    }
+
     fn scratch(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("srtwin-profile-{tag}-{}", std::process::id()));
+        let d = scratch_path(tag);
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -5651,6 +5655,18 @@ mod tests {
     #[test]
     fn a_revoke_an_earlier_run_could_not_finish_is_walked_again_and_cannot_write_the_entry_back() {
         const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestUnfinished";
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+                let key = wstr(KEY);
+                unsafe {
+                    let _ = RegDeleteTreeW(HKEY_CURRENT_USER, pcwstr(&key));
+                }
+                let _ = std::fs::remove_dir_all(scratch_path("unfinished"));
+            }
+        }
+        let _cleanup = Cleanup;
         let conn = crate::state_db::open_memory_db_for_tests();
         let (prof, layout) = granted_documents("unfinished", KEY, &conn);
         let store = Store {
@@ -5658,7 +5674,7 @@ mod tests {
             key: KEY,
         };
         let docs = canon(&prof.join("Documents"));
-        let id = path_id::capture_file_id(&docs).unwrap();
+        let file = prof.join(r"Documents\deep\er\x.txt");
         // As `strip` leaves it: no row, the walk owed, the revoke pending.
         let row = db_rows(&conn)
             .unwrap()
@@ -5687,21 +5703,17 @@ mod tests {
         )
         .unwrap();
         assert!(group_aces(&prof.join("Documents")).is_empty());
-        assert!(!copies_beneath(&docs, &ids()).is_empty());
-        unfinished_read_revoke(&conn, &ids(), &docs, id).unwrap();
-        let walks = acl::write_counts().0;
-        assert!(persist::converge_on(&conn, &ids(), &docs, None).unwrap());
-        assert_eq!(acl::write_counts().0, walks + 1);
-        assert!(copies_beneath(&docs, &ids()).is_empty());
-        assert_eq!(recorded_kind(&conn, &docs, id).unwrap(), None);
+        assert!(
+            group_aces(&file)
+                .iter()
+                .any(|(explicit, deny, _, _)| !explicit && !deny)
+        );
         let report = grant(&store, &ids(), &layout, dropping_inclusions(), false).unwrap();
+        assert!(report.removed >= 1, "{report:?}");
         assert!(report.stale_allow.is_empty(), "{report:?}");
         assert!(group_aces(&prof.join("Documents")).is_empty());
-        assert!(group_aces(&prof.join(r"Documents\deep\er\x.txt")).is_empty());
-        assert_eq!(recorded_kind(&conn, &docs, id).unwrap(), None);
-        assert!(revokes(&conn).unwrap().is_empty());
+        assert!(group_aces(&file).is_empty());
         forget(&store, &ids()).unwrap();
-        std::fs::remove_dir_all(prof.parent().unwrap()).ok();
     }
 
     #[test]

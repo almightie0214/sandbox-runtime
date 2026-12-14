@@ -3501,135 +3501,204 @@ mod tests {
     }
 
     #[test]
-    fn local_parent_replay_missing_record_and_already_removed_need_no_walk() {
+    fn reapplying_a_session_write_deny_replaces_the_old_mask_and_keeps_the_child_guard() {
         let t = Scratch::new();
-        let db = &t.conn;
-        let parent = &t.root;
-        let sub = format!(r"{parent}\sub");
-        std::fs::create_dir(&sub).unwrap();
-        let before = stored_security(&sub);
-        let walks = acl::write_counts().0;
-        record_deny(db, parent, SbAce::DenyFdc, &sub, None).unwrap();
-        converge(db, &t.ids, parent).unwrap();
-        let id = path_id::capture_file_id(parent).unwrap();
-        mark_write_unfinished(db, parent, id, []).unwrap();
-        converge(db, &t.ids, parent).unwrap();
-        assert_eq!(write_record(db, parent).unwrap().unwrap().2, 1);
-        assert_eq!(acl::write_counts().0, walks);
-        db.execute("DELETE FROM persistent_writes", []).unwrap();
-        converge(db, &t.ids, parent).unwrap();
-        assert_eq!(acl::write_counts().0, walks);
-        // A failed forget rolls the rows back, but not the local edit.
-        mark_strip_begun(db, &sub).unwrap();
-        let tx = db.unchecked_transaction().unwrap();
-        tx.execute("DELETE FROM persistent_denies", []).unwrap();
-        converge(&tx, &t.ids, parent).unwrap();
-        drop(tx);
-        converge(db, &t.ids, parent).unwrap();
-        assert_eq!(write_record(db, parent).unwrap().unwrap().2, 1);
-        assert_eq!(acl::write_counts().0, walks);
-        mark_strip_begun(db, &sub).unwrap();
-        db.execute("DELETE FROM persistent_denies", []).unwrap();
-        acl::write_persistent_aces(parent, &t.ids.trustees(), &[]).unwrap();
-        converge(db, &t.ids, parent).unwrap();
-        assert_eq!(acl::write_counts().0, walks);
-        assert_eq!(stored_security(&sub), before);
-        t.assert_empty();
+        let db = crate::state_db::locked_for_tests();
+        let dir = format!(r"{}\blocked", t.root);
+        let file = format!(r"{dir}\inner");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        let deny = SbAce::Deny(acl::DenyMask::WriteDeny);
+        let sid = db.session_writes(&[(file, deny)]).unwrap().unwrap();
+        // This directory also guards its child. Seed the two entries as
+        // an earlier helper would have left them for this same session.
+        let old = format!(
+            "D:P(D;;0x40;;;{sid})(D;OICI;0x10116;;;{sid})(A;OICI;FA;;;{})",
+            t.ids.real_user_sid
+        );
+        acl::set_path_dacl_from_sddl(&dir, &old, "earlier session").unwrap();
+        apply(&db, &t.ids, &[], &[], &[(dir.clone(), deny)]).unwrap();
+        let mut denies: Vec<_> = acl::read_aces(&dir)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.sid == sid && a.deny)
+            .map(|a| (a.mask, a.flags, a.inherited))
+            .collect();
+        denies.sort_unstable();
+        assert_eq!(denies, [(0x40, 0, false), (0x10156, 3, false)]);
     }
 
     #[test]
-    fn matching_inheritable_deny_without_a_write_record_needs_one_walk() {
+    fn local_guard_replay_after_interruption_missing_record_or_rolled_back_forget_skips_siblings() {
         let t = Scratch::new();
-        let db = &t.conn;
-        record_deny(
-            db,
-            &t.root,
-            SbAce::Deny(acl::DenyMask::ReadDeny),
-            &t.root,
-            None,
+        inheriting_parent(&t);
+        let db = crate::state_db::locked_for_tests();
+        let parent = &t.root;
+        let repo = format!(r"{parent}\repo");
+        let sibling = format!(r"{parent}\other");
+        let file = format!(r"{sibling}\file");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        let below = || (stored_security(&sibling), stored_security(&file));
+        let original = stored_security(parent);
+        let untouched = below();
+        let deny = [(repo.clone(), SbAce::Deny(acl::DenyMask::ReadDeny))];
+        let start = || apply(&db, &t.ids, std::slice::from_ref(&repo), &[], &deny).unwrap();
+        start();
+        let guarded = stored_security(parent);
+        assert_ne!(guarded, original);
+        let id = path_id::capture_file_id(parent).unwrap();
+        // Only the parent needs repair. Reapplying this root must never
+        // walk the parent's unrelated subtrees, including on a second run.
+        let replay = || {
+            let walks = acl::write_counts().0;
+            start();
+            assert_eq!(stored_security(parent), guarded);
+            assert_eq!(below(), untouched);
+            assert_eq!(acl::write_counts().0, walks);
+            start();
+            assert_eq!(acl::write_counts().0, walks);
+            assert_eq!(below(), untouched);
+        };
+        mark_write_unfinished(db.conn(), parent, id, []).unwrap();
+        replay();
+        db.conn()
+            .execute(
+                "DELETE FROM persistent_writes WHERE canonical_path=?1",
+                [parent],
+            )
+            .unwrap();
+        replay();
+        // Forget rolled back its rows, but the parent had already been edited.
+        acl::write_persistent_aces(parent, &t.ids.trustees(), &[]).unwrap();
+        mark_write_unfinished(db.conn(), parent, id, []).unwrap();
+        replay();
+
+        // The root is gone and the guard has already been taken off.
+        // There is no tree to visit, only the outstanding forget to finish.
+        std::fs::remove_dir(&repo).unwrap();
+        acl::write_persistent_aces(parent, &t.ids.trustees(), &[]).unwrap();
+        let walks = acl::write_counts().0;
+        forget_one(db.conn(), &t.ids, &repo, false).unwrap();
+        assert_eq!(acl::write_counts().0, walks);
+        assert_eq!(stored_security(parent), original);
+        assert_eq!(below(), untouched);
+    }
+
+    #[test]
+    fn reapplying_an_unrecorded_directory_deny_protects_a_child_missing_its_copy() {
+        let t = Scratch::new();
+        inheriting_parent(&t);
+        let db = crate::state_db::locked_for_tests();
+        let dir = format!(r"{}\blocked", t.root);
+        let file = format!(r"{dir}\file");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        let roots = std::slice::from_ref(&t.root);
+        apply(&db, &t.ids, roots, &[], &[]).unwrap();
+        let group = t.ids.group_sid.as_ref().unwrap();
+        let entry = AceView {
+            deny: true,
+            inherited: false,
+            flags: 3,
+            mask: acl::Mask::FILE_ALL.bits(),
+            sid: group.clone(),
+        };
+        // The directory already has the desired ACL, but no write record
+        // exists and the change never reached the file.
+        acl::write_persistent_checked(
+            DaclTarget::Path(&dir),
+            &t.ids.trustees(),
+            &[entry],
+            false,
+            acl::Propagate::Local,
         )
         .unwrap();
-        converge(db, &t.ids, &t.root).unwrap();
-        db.execute("DELETE FROM persistent_writes", []).unwrap();
+        let protected = || {
+            acl::read_aces(&file).unwrap().iter().any(|a| {
+                a.inherited && a.deny && a.sid == *group && a.mask == acl::Mask::FILE_ALL.bits()
+            })
+        };
+        assert!(!protected());
+        let deny = [(dir, SbAce::Deny(acl::DenyMask::ReadDeny))];
+        apply(&db, &t.ids, roots, &[], &deny).unwrap();
+        assert!(protected());
         let walks = acl::write_counts().0;
-        converge(db, &t.ids, &t.root).unwrap();
-        assert_eq!(acl::write_counts().0, walks + 1);
-        assert!(!converge(db, &t.ids, &t.root).unwrap());
-        db.execute("DELETE FROM persistent_denies", []).unwrap();
-        converge(db, &t.ids, &t.root).unwrap();
-        t.assert_empty();
+        apply(&db, &t.ids, roots, &[], &deny).unwrap();
+        assert_eq!(
+            acl::write_counts().0,
+            walks,
+            "a settled deny must not walk again"
+        );
+        forget_one(db.conn(), &t.ids, &t.root, false).unwrap();
+        assert!(!protected());
     }
 
     #[test]
-    fn inherited_parent_guard_is_removed_even_after_interrupted_replacement() {
+    fn reapplying_or_forgetting_a_root_removes_old_parent_guard_copies() {
         for action in ["reuse", "forget", "interrupted"] {
             let t = Scratch::new();
             inheriting_parent(&t);
-            let db = &t.conn;
+            let db = crate::state_db::locked_for_tests();
             let parent = &t.root;
-            let child = format!(r"{parent}\sub");
+            let repo = format!(r"{parent}\repo");
+            let child = format!(r"{parent}\sibling");
             let file = format!(r"{child}\file");
+            std::fs::create_dir(&repo).unwrap();
             std::fs::create_dir(&child).unwrap();
             std::fs::write(&file, b"x").unwrap();
-            record_deny(db, parent, SbAce::DenyFdc, &child, None).unwrap();
-            let id = path_id::capture_file_id(parent).unwrap();
-            let local = wanted(db, &t.ids, parent, id).unwrap();
-            let mut old = local.clone();
-            old[0].flags = acl::OICI.0 as u8;
-            let trustees = t.ids.trustees();
-            let has_guard = |p: &str| {
-                acl::read_aces(p)
-                    .unwrap()
-                    .iter()
-                    .any(|a| a.sid == old[0].sid && a.deny && a.mask == old[0].mask)
+            let original = stored_security(parent);
+            let below = || (stored_security(&child), stored_security(&file));
+            let untouched = below();
+            let deny = [(repo.clone(), SbAce::Deny(acl::DenyMask::ReadDeny))];
+            let start = || apply(&db, &t.ids, std::slice::from_ref(&repo), &[], &deny).unwrap();
+            start();
+            let guarded = stored_security(parent);
+            let group = t.ids.group_sid.as_ref().unwrap();
+            let guard = |flags| AceView {
+                deny: true,
+                inherited: false,
+                flags,
+                mask: acl::Mask::FILE_DELETE_CHILD.bits(),
+                sid: group.clone(),
             };
-            acl::write_persistent_aces(parent, &trustees, &old).unwrap();
-            db.execute(
-                "INSERT INTO persistent_writes VALUES (?1,?2,?3,1)",
-                params![parent, id.as_bytes().as_slice(), spec_of(&old)],
-            )
-            .unwrap();
-            assert!(has_guard(&child) && has_guard(&file));
-            let walks = acl::write_counts().0;
-            if action == "reuse" {
-                converge(db, &t.ids, parent).unwrap();
-                assert_eq!(acl::write_counts().0, walks + 1);
-                assert!(has_guard(parent) && !has_guard(&child) && !has_guard(&file));
-            } else if action == "interrupted" {
-                // Replace only the parent's entry. The children still have
-                // copies, and the next attempt fails before completion.
+            let old = guard(3);
+            let trustees = t.ids.trustees();
+            acl::write_persistent_aces(parent, &trustees, std::slice::from_ref(&old)).unwrap();
+            db.conn()
+                .execute(
+                    "UPDATE persistent_writes SET spec=?1 WHERE canonical_path=?2",
+                    params![old.sddl(), parent],
+                )
+                .unwrap();
+            if action == "interrupted" {
+                // Replacement stopped after the parent, before the children.
                 acl::write_persistent_checked(
                     DaclTarget::Path(parent),
                     &trustees,
-                    &local,
+                    &[guard(0)],
                     false,
                     acl::Propagate::Local,
                 )
                 .unwrap();
-                mark_strip_begun(db, &child).unwrap();
-                let (h, _, _) =
-                    crate::profile::open_grant_object(parent, acl::Mask::READ_CONTROL.bits(), true)
-                        .unwrap();
-                let on = OpenObject {
-                    handle: h.raw(),
-                    id,
-                    is_dir: true,
-                };
-                converge_on(db, &t.ids, parent, Some(&on)).unwrap_err();
-                let (_, intent, done) = write_record(db, parent).unwrap().unwrap();
-                assert_eq!(done, 0);
-                assert!(entries_of_spec(&intent).contains(&old[0]));
-                assert!(has_guard(&file));
+                let id = path_id::capture_file_id(parent).unwrap();
+                mark_write_unfinished(db.conn(), parent, id, [old]).unwrap();
             }
-            mark_strip_begun(db, &child).unwrap();
-            db.execute("DELETE FROM persistent_denies", []).unwrap();
-            converge(db, &t.ids, parent).unwrap();
-            assert_eq!(acl::write_counts().0, walks + 1, "{action}");
-            assert!(
-                !has_guard(parent) && !has_guard(&child) && !has_guard(&file),
-                "{action}"
-            );
-            t.assert_empty();
+            for path in [&child, &file] {
+                assert!(acl::read_aces(path).unwrap().iter().any(|a| a.inherited
+                    && a.sid == *group
+                    && a.deny
+                    && a.mask == acl::Mask::FILE_DELETE_CHILD.bits()));
+            }
+            if action == "reuse" {
+                start();
+                assert_eq!(stored_security(parent), guarded);
+                assert_eq!(below(), untouched);
+            }
+            forget_one(db.conn(), &t.ids, &repo, false).unwrap();
+            assert_eq!(stored_security(parent), original, "{action}");
+            assert_eq!(below(), untouched, "{action}");
         }
     }
 
