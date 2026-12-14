@@ -75,7 +75,7 @@ export type WindowsSandboxErrorCode =
   | 'srt_win_not_found'
   /** `spawnSync(srt-win)` itself failed (ENOENT, EACCES). */
   | 'spawn_failed'
-  /** `srt-win` was killed by the spawn timeout (generic; see `install_timeout`). */
+  /** Spawn deadline or a permission command without I/O progress. */
   | 'srt_win_timeout'
   /** The caller aborted a run of `srt-win` (see `signal`). */
   | 'srt_win_cancelled'
@@ -124,6 +124,8 @@ export type WindowsSandboxErrorCode =
   | 'acl_stamp_failed'
   /** `srt-win acl grant` exited non-zero. */
   | 'acl_grant_failed'
+  /** One or more session grants or denies could not be released. */
+  | 'acl_release_failed'
   /** Persistent grant exit 27 — cannot change a write root's access list. */
   | 'acl_write_dac_denied'
   /**
@@ -807,6 +809,7 @@ export const SRT_WIN_DISPATCH_ARG1 = '--srt-win'
 export type SrtWinSpawn = Readonly<{
   exe: string
   prependArgs: readonly string[]
+  permissionIdleTimeoutMs?: number
 }>
 
 /**
@@ -838,7 +841,11 @@ export function resolveSrtWin(cfg?: SrtWinConfig): SrtWinSpawn {
         `not exist`,
     )
   }
-  return { exe: cfg.path, prependArgs: [SRT_WIN_DISPATCH_ARG1] }
+  return {
+    exe: cfg.path,
+    prependArgs: [SRT_WIN_DISPATCH_ARG1],
+    permissionIdleTimeoutMs: cfg.permissionIdleTimeoutMs,
+  }
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -858,15 +865,62 @@ interface RunOpts {
   srtWin?: SrtWinSpawn
 }
 
+const SRT_WIN_EXIT_NO_PROGRESS = 28
+
+function permissionCommand(args: string[]): boolean {
+  return args[0] === 'acl' || (args[0] === 'profile' && args[1] !== 'status')
+}
+
+function commandName(args: string[]): string {
+  return permissionCommand(args) ? args.slice(0, 2).join(' ') : args[0]
+}
+
+// srt-win can observe a silent Windows inheritance walk even during
+// spawnSync (including the process exit handler). Never arm a second,
+// elapsed-time deadline around that work.
+function srtWinCommand(args: string[], opts: RunOpts) {
+  const { exe, prependArgs, permissionIdleTimeoutMs } =
+    opts.srtWin ?? resolveSrtWin()
+  const argv = [...prependArgs, ...args]
+  if (permissionCommand(args)) {
+    // Omit the option to use the helper's single default, including for
+    // lock holders started outside the library.
+    if (permissionIdleTimeoutMs !== undefined) {
+      if (
+        !Number.isSafeInteger(permissionIdleTimeoutMs) ||
+        permissionIdleTimeoutMs <= 0
+      )
+        throw new RangeError(
+          'permissionIdleTimeoutMs must be a positive integer',
+        )
+      argv.push('--idle-timeout-ms', String(permissionIdleTimeoutMs))
+    }
+    return { exe, argv, timeoutMs: 0 }
+  }
+  return { exe, argv, timeoutMs: opts.timeoutMs ?? 15_000 }
+}
+
+function checkSrtWinExit(args: string[], result: RunResult): RunResult {
+  if (permissionCommand(args) && result.status === SRT_WIN_EXIT_NO_PROGRESS) {
+    throw new WindowsSandboxError(
+      'srt_win_timeout',
+      `srt-win ${commandName(args)}: ${result.stderr}`,
+      args[0],
+    )
+  }
+  throwIfRefusedBesideOthers(args, result.status, result.stdout)
+  return result
+}
+
 function runSrtWin(args: string[], opts: RunOpts = {}): RunResult {
   // Callers must thread `srtWin` (SandboxManager resolves once at
   // `initialize()`); the argless `resolveSrtWin()` throws, telling a
   // direct helper caller to pass an explicit path.
-  const { exe, prependArgs } = opts.srtWin ?? resolveSrtWin()
-  const r = spawnSync(exe, [...prependArgs, ...args], {
+  const { exe, argv, timeoutMs } = srtWinCommand(args, opts)
+  const r = spawnSync(exe, argv, {
     encoding: 'utf8',
     windowsHide: true,
-    timeout: opts.timeoutMs ?? 15_000,
+    ...(timeoutMs > 0 && { timeout: timeoutMs }),
     ...(opts.stdin !== undefined ? { input: opts.stdin } : {}),
   })
   if (r.error) {
@@ -876,28 +930,30 @@ function runSrtWin(args: string[], opts: RunOpts = {}): RunResult {
     // more specific mapping (e.g. `install_timeout`) catch by code.
     // Any other `r.error` (ENOENT, EACCES, EINVAL) means the process
     // never started.
-    if ((r.error as NodeJS.ErrnoException).code === 'ETIMEDOUT') {
+    if (
+      timeoutMs > 0 &&
+      (r.error as NodeJS.ErrnoException).code === 'ETIMEDOUT'
+    ) {
       throw new WindowsSandboxError(
         'srt_win_timeout',
         `srt-win ${args.join(' ')} timed out after ` +
-          `${opts.timeoutMs ?? 15_000}ms` +
+          `${timeoutMs}ms` +
           (r.signal ? ` (killed by ${r.signal})` : ''),
         args[0],
       )
     }
     throw new WindowsSandboxError(
       'spawn_failed',
-      `srt-win ${args[0]}: spawn failed: ${r.error.message}`,
+      `srt-win ${commandName(args)}: spawn failed: ${r.error.message}`,
       args[0],
     )
   }
-  throwIfRefusedBesideOthers(args, r.status, r.stdout ?? '')
-  return {
+  return checkSrtWinExit(args, {
     status: r.status,
     signal: r.signal,
     stdout: (r.stdout ?? '').trim(),
     stderr: (r.stderr ?? '').trim(),
-  }
+  })
 }
 
 /**
@@ -1009,12 +1065,12 @@ function throwIfRefusedBesideOthers(
  */
 function runSrtWinAsync(
   args: string[],
-  opts: RunOpts = {},
+  opts: RunOpts &
+    Pick<WindowsProfileGrantOptions, 'signal' | 'onProgress'> = {},
 ): Promise<RunResult> {
-  const { exe, prependArgs } = opts.srtWin ?? resolveSrtWin()
-  const timeoutMs = opts.timeoutMs ?? 15_000
+  const { exe, argv, timeoutMs } = srtWinCommand(args, opts)
   return new Promise((resolve, reject) => {
-    const child = spawn(exe, [...prependArgs, ...args], {
+    const child = spawn(exe, argv, {
       windowsHide: true,
     })
     // Manual timer instead of spawn's `timeout` option so a timeout
@@ -1030,22 +1086,49 @@ function runSrtWinAsync(
         : undefined
     let stdout = ''
     let stderr = ''
+    let pending = ''
+    const abort = (): void => {
+      child.kill()
+    }
+    if (opts.signal?.aborted) abort()
+    opts.signal?.addEventListener('abort', abort, { once: true })
     child.stdout?.setEncoding('utf8').on('data', d => (stdout += d))
-    child.stderr?.setEncoding('utf8').on('data', d => (stderr += d))
+    child.stderr?.setEncoding('utf8').on('data', (d: string) => {
+      stderr += d
+      if (!opts.onProgress) return
+      const lines = (pending + d).split(/\r?\n/)
+      pending = lines.pop() ?? ''
+      for (const line of lines) {
+        if (line.trim()) opts.onProgress(line)
+      }
+    })
     // Swallow EPIPE if the child dies before the stdin write drains.
     child.stdin?.on('error', () => {}).end(opts.stdin)
     child.once('error', e => {
       clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', abort)
       reject(
         new WindowsSandboxError(
           'spawn_failed',
-          `srt-win ${args[0]}: spawn failed: ${e.message}`,
+          `srt-win ${commandName(args)}: spawn failed: ${e.message}`,
           args[0],
         ),
       )
     })
     child.once('close', (status, signal) => {
       clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', abort)
+      if (pending.trim()) opts.onProgress?.(pending)
+      if (opts.signal?.aborted) {
+        reject(
+          new WindowsSandboxError(
+            'srt_win_cancelled',
+            `srt-win ${commandName(args)} was cancelled. The profile read grant is recorded as incomplete. Run it again or remove it with forgetWindowsProfileRead().`,
+            args[0],
+          ),
+        )
+        return
+      }
       if (timedOut) {
         reject(
           new WindowsSandboxError(
@@ -1058,12 +1141,18 @@ function runSrtWinAsync(
         return
       }
       try {
-        throwIfRefusedBesideOthers(args, status, stdout)
+        resolve(
+          checkSrtWinExit(args, {
+            status,
+            signal,
+            stdout: stdout.trim(),
+            stderr: stderr.trim(),
+          }),
+        )
       } catch (e) {
         reject(e as Error)
         return
       }
-      resolve({ status, signal, stdout: stdout.trim(), stderr: stderr.trim() })
     })
   })
 }
@@ -1097,31 +1186,6 @@ async function runSrtWinJsonAsync<T>(
   opts?: RunOpts,
 ): Promise<T> {
   return parseSrtWinJson(args, await runSrtWinAsync(args, opts))
-}
-
-/**
- * As {@link runSrtWinJson} but parses stdout BEFORE checking the
- * exit code, so a non-zero exit with the per-path JSON intact
- * still surfaces every entry. For best-effort teardown helpers
- * (`acl restore`/`acl revoke`).
- */
-function runSrtWinJsonAllowFail<T>(
-  args: string[],
-  opts: RunOpts,
-): { ok: boolean; json: T; stderr: string } {
-  const r = runSrtWin(args, opts)
-  let json: T
-  try {
-    json = JSON.parse(r.stdout) as T
-  } catch (e) {
-    throw new WindowsSandboxError(
-      'srt_win_bad_json',
-      `srt-win ${args.join(' ')}: unparseable JSON output ` +
-        `${JSON.stringify(r.stdout)}: ${(e as Error).message}`,
-      args[0],
-    )
-  }
-  return { ok: r.status === 0, json, stderr: r.stderr }
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -1232,6 +1296,7 @@ export const WINDOWS_SRT_WIN_CAPABILITIES = {
    */
   profileRetryStale: 'profile-retry-stale',
   writeDacWarningsJson: 'write-dac-warnings-json',
+  permissionIdle: 'permission-idle',
 } as const
 
 /**
@@ -2272,11 +2337,6 @@ export interface WindowsInstallOptions {
    */
   profileInclude?: readonly string[]
   /**
-   * How long the profile read grant may take. Default 30 minutes; the
-   * first grant touches every file under the granted directories.
-   */
-  profileGrantTimeoutMs?: number
-  /**
    * Called with each progress line of the profile read grant (a count
    * of top-level items done). The synchronous install delivers the
    * lines only when the grant has finished.
@@ -2600,7 +2660,6 @@ function installProfileGrantOptions(
   return {
     exclude: opts.profileExclude,
     include: opts.profileInclude,
-    timeoutMs: opts.profileGrantTimeoutMs,
     onProgress: opts.onProfileGrantProgress,
     srtWin,
   }
@@ -2631,7 +2690,7 @@ function throwInstallProfileGrantFailure(e: unknown): never {
   throw new WindowsSandboxError(
     'profile_grant_failed',
     `The Windows sandbox is installed, but the read grant on your user ` +
-      `profile ${timedOut ? 'did not finish in time' : 'could not be applied'}` +
+      `profile ${timedOut ? 'stopped making progress' : 'could not be applied'}` +
       `: ${cause.message}\nNo session starts until it is complete. Run the ` +
       `install again, or grantWindowsProfileRead(), to finish it; ` +
       `forgetWindowsProfileRead() removes what was written.`,
@@ -2653,7 +2712,7 @@ export function uninstallWindowsSandbox(
     /**
      * How long to wait for the uninstall: the elevation prompt, and
      * then the removal of the grants kept for this user, which walks
-     * the profile. Defaults to the install's and the grant's together.
+     * the profile. Defaults to 32 minutes, or 2 with keepUser.
      */
     timeoutMs?: number
     srtWin?: SrtWinSpawn
@@ -2667,9 +2726,7 @@ export function uninstallWindowsSandbox(
   const r = runSrtWin(args, {
     timeoutMs:
       opts.timeoutMs ??
-      (opts.keepUser
-        ? INSTALL_TIMEOUT_MS
-        : INSTALL_TIMEOUT_MS + PROFILE_GRANT_TIMEOUT_MS),
+      (opts.keepUser ? INSTALL_TIMEOUT_MS : INSTALL_TIMEOUT_MS + 30 * 60_000),
     srtWin: opts.srtWin,
   })
   logForDebugging(
@@ -3234,7 +3291,7 @@ export function stampWindowsAcl(opts: WindowsAclStampOptions): void {
       '--sandbox-user-sid',
       opts.sandboxUserSid,
     ],
-    { timeoutMs: 60_000, stdin, srtWin: opts.srtWin },
+    { stdin, srtWin: opts.srtWin },
   )
   logForDebugging(
     `[Sandbox Windows] acl stamp exit=${r.status}: ${r.stderr || r.stdout}`,
@@ -3249,103 +3306,24 @@ export function stampWindowsAcl(opts: WindowsAclStampOptions): void {
   }
 }
 
-/**
- * Per-path outcome from `srt-win acl restore --json` /
- * `revoke --json`. The status set is intentionally loose: the
- * pre-/post- same-user-removal `srt-win` builds emit different
- * vocabularies for `restore` (`restored`/`leftChanged`/… vs
- * `revoked`/`stillHeld`/…). Callers (`reset()`) only log these,
- * so the union is whatever the binary on PATH says.
- */
+/** One path reported by acl restore or revoke. Only srt-win classifies pending holds. */
 export interface WindowsAclAceOutcome {
   path: string
   status: string
+  pending: boolean
 }
 
-/**
- * `acl revoke` statuses that show a grant released. An allow-list, so
- * a status this code does not know fails closed.
- */
-const WINDOWS_ACL_GRANT_RELEASED_STATUSES: ReadonlySet<string> = new Set([
-  'revoked',
-  'stillHeld',
-  'downgraded',
-  'relocated',
-  'noRow',
-  'gone',
-  'missing',
-])
-
-/**
- * Whether one `acl revoke` outcome shows its grant released. "missing"
- * comes only from an older srt-win, which also says it of a path it
- * could not open, so it counts only if the path is really gone.
- */
-function windowsAclGrantReleased(o: unknown): boolean {
-  if (typeof o !== 'object' || o === null) return false
-  const { path: p, status } = o as Partial<WindowsAclAceOutcome>
-  if (typeof p !== 'string' || typeof status !== 'string') return false
-  if (!WINDOWS_ACL_GRANT_RELEASED_STATUSES.has(status)) return false
-  if (status !== 'missing') return true
-  try {
-    fs.lstatSync(p)
-    return false
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'ENOENT'
-  }
-}
-
-/**
- * Release this holder's deny ACEs. Best-effort; `undefined` when
- * `srt-win` failed. srt-win refuses (status `grantPending`) while the
- * holder still has a grant recorded: revoke first.
- */
-export function restoreWindowsAcl(opts: {
+interface WindowsAclReleaseOptions {
   sandboxUserSid: string
   holderPid?: number
   srtWin?: SrtWinSpawn
-}): WindowsAclAceOutcome[] | undefined {
-  const holder = opts.holderPid ?? process.pid
-  // Don't let a teardown helper throw — the caller's reset() must
-  // complete. runSrtWinJsonAllowFail parses stdout before checking
-  // the exit code, so a non-zero exit with the per-path JSON intact
-  // still surfaces every entry to reset()'s loop. Only spawn-fail
-  // / unparseable output throws → log and return undefined.
-  try {
-    const r = runSrtWinJsonAllowFail<
-      | WindowsAclAceOutcome[]
-      | { paths?: WindowsAclAceOutcome[]; parents?: WindowsAclAceOutcome[] }
-    >(
-      [
-        'acl',
-        'restore',
-        '--holder-pid',
-        `${holder}`,
-        '--sandbox-user-sid',
-        opts.sandboxUserSid,
-        '--json',
-      ],
-      { timeoutMs: 60_000, srtWin: opts.srtWin },
-    )
-    if (!r.ok) {
-      logForDebugging(
-        `[Sandbox Windows] acl restore exited non-zero (per-path ` +
-          `outcomes preserved): ${r.stderr}`,
-        { level: 'error' },
-      )
-    }
-    // Pre- same-user-removal builds emit `{paths, parents}`; post-
-    // emit a flat array. Flatten either so reset()'s logging loop
-    // is shape-agnostic across the transition.
-    return Array.isArray(r.json)
-      ? r.json
-      : [...(r.json.paths ?? []), ...(r.json.parents ?? [])]
-  } catch (e) {
-    logForDebugging(`[Sandbox Windows] acl restore: ${(e as Error).message}`, {
-      level: 'error',
-    })
-    return undefined
-  }
+}
+
+/** Release denies only after all grants have been released. */
+export function restoreWindowsAcl(
+  opts: WindowsAclReleaseOptions,
+): WindowsAclAceOutcome[] {
+  return releaseWindowsAcl('restore', opts)
 }
 
 export interface WindowsAclGrantOptions {
@@ -3397,7 +3375,7 @@ export function grantWindowsAcl(opts: WindowsAclGrantOptions): void {
       opts.sandboxUserSid,
       ...allowProfileExclusionArgs(opts),
     ],
-    { timeoutMs: 60_000, stdin, srtWin: opts.srtWin },
+    { stdin, srtWin: opts.srtWin },
   )
   logForDebugging(
     `[Sandbox Windows] acl grant exit=${r.status}: ${r.stderr || r.stdout}`,
@@ -3443,8 +3421,7 @@ export async function grantWindowsAclPersistent(
       '--persistent',
       ...allowProfileExclusionArgs(opts),
     ],
-    // A root's first grant walks its whole tree.
-    { timeoutMs: 600_000, stdin, srtWin: opts.srtWin },
+    { stdin, srtWin: opts.srtWin },
   )
   logForDebugging(
     `[Sandbox Windows] acl grant --persistent exit=${r.status}: ` +
@@ -3503,93 +3480,94 @@ export async function grantWindowsAclPersistent(
   return warnings
 }
 
-export interface WindowsAclRevokeResult {
-  /**
-   * True only when `srt-win acl revoke` exited 0, its output parsed,
-   * and every per-path outcome shows the grant released.
-   */
+export interface WindowsAclReleaseResult {
+  /** True when revoke or restore succeeded with no pending holds. */
   complete: boolean
   outcomes: WindowsAclAceOutcome[] | undefined
-  /**
-   * Paths whose outcome does not show the grant released — the grant
-   * may still be on disk there. Empty when `complete`, and also when
-   * the revoke reported no outcomes at all.
-   */
-  pending: string[]
-  /** srt-win's stderr, or the error that stopped the revoke. */
+  /** Exit details, pending paths and diagnostics from the helper. */
   detail?: string
 }
 
-/**
- * {@link revokeWindowsAcl} that also reports whether the revoke
- * completed; gate {@link restoreWindowsAcl} on `complete`.
- */
-export function revokeWindowsAclChecked(opts: {
-  sandboxUserSid: string
-  holderPid?: number
-  srtWin?: SrtWinSpawn
-}): WindowsAclRevokeResult {
-  const holder = opts.holderPid ?? process.pid
-  let result: WindowsAclRevokeResult
+function readWindowsAclRelease(
+  command: 'revoke' | 'restore',
+  opts: WindowsAclReleaseOptions,
+): WindowsAclReleaseResult {
+  const r = runSrtWin(
+    [
+      'acl',
+      command,
+      '--holder-pid',
+      String(opts.holderPid ?? process.pid),
+      '--sandbox-user-sid',
+      opts.sandboxUserSid,
+      '--json',
+    ],
+    { srtWin: opts.srtWin },
+  )
+  // A nonzero exit may still carry useful per-path outcomes.
+  let rows: unknown
   try {
-    const r = runSrtWinJsonAllowFail<WindowsAclAceOutcome[]>(
-      [
-        'acl',
-        'revoke',
-        '--holder-pid',
-        `${holder}`,
-        '--sandbox-user-sid',
-        opts.sandboxUserSid,
-        '--json',
-      ],
-      { timeoutMs: 60_000, srtWin: opts.srtWin },
+    rows = JSON.parse(r.stdout)
+  } catch {
+    // Keep stderr and the exit reason even when there is no complete JSON.
+  }
+  const outcomes: WindowsAclAceOutcome[] | undefined =
+    Array.isArray(rows) &&
+    rows.every(
+      o =>
+        typeof o?.path === 'string' &&
+        typeof o.status === 'string' &&
+        typeof o.pending === 'boolean',
     )
-    if (!r.ok) {
-      logForDebugging(
-        `[Sandbox Windows] acl revoke exited non-zero: ${r.stderr}`,
-        { level: 'error' },
-      )
-    }
-    result = windowsAclRevokeResult(r.ok, r.json, r.stderr)
-  } catch (e) {
-    const detail = (e as Error).message
-    logForDebugging(`[Sandbox Windows] acl revoke: ${detail}`, {
-      level: 'error',
-    })
-    result = { complete: false, outcomes: undefined, pending: [], detail }
+      ? rows
+      : undefined
+  const failures = (outcomes ?? []).filter(o => o.pending)
+  const details = []
+  if (r.signal) details.push(`killed by ${r.signal}`)
+  else if (r.status !== 0) details.push(`exited ${r.status}`)
+  if (!outcomes) {
+    details.push('invalid or missing per-path JSON')
+    if (!r.stderr && r.stdout) details.push(r.stdout.slice(-2000))
   }
-  return result
-}
-
-/** Judge a revoke that ran to the end and printed JSON. */
-function windowsAclRevokeResult(
-  exitedZero: boolean,
-  json: unknown,
-  stderr: string,
-): WindowsAclRevokeResult {
-  const outcomes = Array.isArray(json)
-    ? (json as WindowsAclAceOutcome[])
-    : undefined
-  const unreleased = (outcomes ?? []).filter(o => !windowsAclGrantReleased(o))
+  for (const o of failures) {
+    details.push(`${o.path}: ${o.status}`)
+  }
   return {
-    complete: exitedZero && outcomes !== undefined && unreleased.length === 0,
+    complete: details.length === 0,
     outcomes,
-    pending: unreleased.map(o => String(o?.path)),
-    detail: stderr.trim() || undefined,
+    detail: [...details, r.stderr].filter(Boolean).join('; ') || undefined,
   }
 }
 
-/**
- * Release this holder's grants. Best-effort (does not throw). Do not
- * follow with {@link restoreWindowsAcl}: use
- * {@link revokeWindowsAclChecked}, which says whether it completed.
- */
-export function revokeWindowsAcl(opts: {
-  sandboxUserSid: string
-  holderPid?: number
-  srtWin?: SrtWinSpawn
-}): WindowsAclAceOutcome[] | undefined {
-  return revokeWindowsAclChecked(opts).outcomes
+function releaseWindowsAcl(
+  command: 'revoke' | 'restore',
+  opts: WindowsAclReleaseOptions,
+): WindowsAclAceOutcome[] {
+  try {
+    const result = readWindowsAclRelease(command, opts)
+    if (result.complete && result.outcomes) return result.outcomes
+    throw new WindowsSandboxError(
+      'acl_release_failed',
+      `srt-win acl ${command} failed: ${result.detail}`,
+      `acl ${command}`,
+    )
+  } catch (error) {
+    if (error instanceof Error) {
+      const remaining =
+        command === 'revoke'
+          ? 'Session grants may remain. Keep the denies until revoke succeeds.'
+          : 'Some session denies may remain.'
+      error.message += `\n${remaining} Retry revoke then restore for this holder. After the holder exits, the next ACL command or srt-win acl recover retries recorded holds.`
+    }
+    throw error
+  }
+}
+
+/** Release this holder's grants. On failure leave the denies in place. */
+export function revokeWindowsAcl(
+  opts: WindowsAclReleaseOptions,
+): WindowsAclAceOutcome[] {
+  return releaseWindowsAcl('revoke', opts)
 }
 
 /**
@@ -3943,11 +3921,6 @@ export interface WindowsProfileGrantOptions {
    * runs recorded. Without it a run only ever adds.
    */
   replaceInclusions?: boolean
-  /**
-   * Kill `srt-win` after this long. Default 30 minutes: the first run
-   * touches every file under the granted directories.
-   */
-  timeoutMs?: number
   /** Called with each progress line `srt-win` writes (a count of top-level items done). */
   onProgress?: (line: string) => void
   /** Resolved `srt-win` spawn descriptor — from {@link resolveSrtWin}. */
@@ -4038,11 +4011,8 @@ export interface WindowsProfileGrantResult {
   elapsedMs: number
 }
 
-const PROFILE_GRANT_TIMEOUT_MS = 30 * 60_000
 /** How long a retry of stale entries may start new work during a start. */
 const PROFILE_STALE_RETRY_BUDGET_MS = 3_000
-/** And when it is killed, in case a single tree walk outruns the budget. */
-const PROFILE_STALE_RETRY_TIMEOUT_MS = 10_000
 
 /** A `[{path, reason}]` list as `srt-win` reports it; anything else is none. */
 function grantItems(v: unknown): WindowsProfileGrantItem[] {
@@ -4090,86 +4060,8 @@ function grantItems(v: unknown): WindowsProfileGrantItem[] {
 export async function grantWindowsProfileRead(
   opts: WindowsProfileGrantOptions = {},
 ): Promise<WindowsProfileGrantResult> {
-  const { exe, prependArgs } = opts.srtWin ?? resolveSrtWin()
   const args = profileGrantArgs(opts)
-  const timeoutMs = opts.timeoutMs ?? PROFILE_GRANT_TIMEOUT_MS
-  const r = await new Promise<RunResult>((resolve, reject) => {
-    const child = spawn(exe, [...prependArgs, ...args], { windowsHide: true })
-    let timedOut = false
-    const timer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true
-            child.kill()
-          }, timeoutMs)
-        : undefined
-    const abort = (): void => {
-      child.kill()
-    }
-    if (opts.signal?.aborted) abort()
-    opts.signal?.addEventListener('abort', abort, { once: true })
-    let stdout = ''
-    let stderr = ''
-    let pending = ''
-    child.stdout?.setEncoding('utf8').on('data', d => (stdout += d))
-    child.stderr?.setEncoding('utf8').on('data', (d: string) => {
-      stderr += d
-      pending += d
-      const lines = pending.split(/\r?\n/)
-      pending = lines.pop() ?? ''
-      for (const line of lines) {
-        if (line.trim() !== '') opts.onProgress?.(line)
-      }
-    })
-    child.stdin?.on('error', () => {}).end()
-    child.once('error', e => {
-      clearTimeout(timer)
-      opts.signal?.removeEventListener('abort', abort)
-      reject(
-        new WindowsSandboxError(
-          'spawn_failed',
-          `srt-win profile: spawn failed: ${e.message}`,
-          'profile',
-        ),
-      )
-    })
-    child.once('close', (status, signal) => {
-      clearTimeout(timer)
-      opts.signal?.removeEventListener('abort', abort)
-      if (pending.trim() !== '') opts.onProgress?.(pending)
-      if (opts.signal?.aborted) {
-        reject(
-          new WindowsSandboxError(
-            'srt_win_cancelled',
-            `srt-win profile grant was cancelled; the grant is recorded ` +
-              `as incomplete — run it again, or remove it with ` +
-              `forgetWindowsProfileRead()`,
-            'profile',
-          ),
-        )
-        return
-      }
-      if (timedOut) {
-        reject(
-          new WindowsSandboxError(
-            'srt_win_timeout',
-            `srt-win profile grant timed out after ${timeoutMs}ms; the ` +
-              `grant is recorded as incomplete — run it again, or remove ` +
-              `it with forgetWindowsProfileRead()`,
-            'profile',
-          ),
-        )
-        return
-      }
-      try {
-        throwIfRefusedBesideOthers(args, status, stdout)
-      } catch (e) {
-        reject(e as Error)
-        return
-      }
-      resolve({ status, signal, stdout: stdout.trim(), stderr: stderr.trim() })
-    })
-  })
+  const r = await runSrtWinAsync(args, opts)
   return profileGrantResult(args, r)
 }
 
@@ -4243,10 +4135,8 @@ function profileGrantResult(
 
 /**
  * Try again to revoke what the last run of the grant could not, on the
- * paths it noted alone (`srt-win profile retry-stale`). Bounded, as a
- * session is starting: only if a retry is due, on local paths, and
- * keeping no starting session out. Returns how many cleared; what is
- * left stays recorded and reported by the status.
+ * paths it noted alone (`srt-win profile retry-stale`). After three seconds
+ * no new path starts. A walk already in progress can take longer.
  */
 export async function retryWindowsProfileStale(opts: {
   srtWin: SrtWinSpawn
@@ -4258,11 +4148,7 @@ export async function retryWindowsProfileStale(opts: {
     '--budget-ms',
     String(PROFILE_STALE_RETRY_BUDGET_MS),
   ]
-  const r = await runSrtWinAsync(args, {
-    timeoutMs: PROFILE_STALE_RETRY_TIMEOUT_MS,
-    srtWin: opts.srtWin,
-  })
-  throwIfRefusedBesideOthers(args, r.status, r.stdout)
+  const r = await runSrtWinAsync(args, opts)
   if (r.status !== 0) {
     throw new WindowsSandboxError(
       'profile_grant_failed',
@@ -4282,10 +4168,7 @@ function grantWindowsProfileReadSync(
   opts: WindowsProfileGrantOptions,
 ): WindowsProfileGrantResult {
   const args = profileGrantArgs(opts)
-  const r = runSrtWin(args, {
-    timeoutMs: opts.timeoutMs ?? PROFILE_GRANT_TIMEOUT_MS,
-    srtWin: opts.srtWin,
-  })
+  const r = runSrtWin(args, opts)
   for (const line of r.stderr.split(/\r?\n/)) {
     if (line.trim() !== '') opts.onProgress?.(line)
   }
@@ -4298,26 +4181,17 @@ function grantWindowsProfileReadSync(
  * {@link forgetWindowsProfileReadAsync}. Throws `profile_forget_failed`.
  */
 export function forgetWindowsProfileRead(
-  opts: { timeoutMs?: number; srtWin?: SrtWinSpawn } = {},
+  opts: { srtWin?: SrtWinSpawn } = {},
 ): WindowsProfileForgetResult {
-  const r = runSrtWin(['profile', 'forget', '--json'], {
-    timeoutMs: opts.timeoutMs ?? PROFILE_GRANT_TIMEOUT_MS,
-    srtWin: opts.srtWin,
-  })
+  const r = runSrtWin(['profile', 'forget', '--json'], opts)
   return profileForgetResult(r)
 }
 
 /** {@link forgetWindowsProfileRead} without blocking the event loop. */
 export async function forgetWindowsProfileReadAsync(
-  opts: {
-    timeoutMs?: number
-    srtWin?: SrtWinSpawn
-  } = {},
+  opts: { srtWin?: SrtWinSpawn } = {},
 ): Promise<WindowsProfileForgetResult> {
-  const r = await runSrtWinAsync(['profile', 'forget', '--json'], {
-    timeoutMs: opts.timeoutMs ?? PROFILE_GRANT_TIMEOUT_MS,
-    srtWin: opts.srtWin,
-  })
+  const r = await runSrtWinAsync(['profile', 'forget', '--json'], opts)
   return profileForgetResult(r)
 }
 

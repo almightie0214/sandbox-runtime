@@ -228,6 +228,7 @@ pub struct RecoveryReport {
 /// runs at every acquire regardless).
 struct InitMutex {
     file: std::fs::File,
+    _watch: Option<crate::permission_idle::Watch>,
 }
 impl Drop for InitMutex {
     fn drop(&mut self) {
@@ -364,18 +365,11 @@ impl std::error::Error for ProfileBusy {}
 /// grant or forget held it.
 pub const EXIT_PROFILE_BUSY: i32 = 25;
 
-/// How long a caller waits for the init lock before it asks whether the
-/// holder is a profile operation: longer than any session operation takes.
+/// How long a caller waits before asking whether a profile operation holds it.
 const PROFILE_BUSY_AFTER_MS: u64 = 3_000;
 
 impl InitMutex {
     fn acquire() -> Result<Self> {
-        // Bounded: recovery under this lock is sub-second, so a minute
-        // means a wedged holder.
-        Self::acquire_within(PROFILE_BUSY_AFTER_MS, 60_000)
-    }
-
-    fn acquire_within(ask_after_ms: u64, timeout_ms: u64) -> Result<Self> {
         use std::os::windows::fs::FileExt;
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Storage::FileSystem::{
@@ -397,39 +391,45 @@ impl InitMutex {
             .with_context(|| format!("open init-lock file {}", path.display()))?;
         const POLL_MS: u64 = 100;
         let started = std::time::Instant::now();
-        let waited = || started.elapsed().as_millis() as u64;
-        loop {
-            let mut ov = OVERLAPPED::default();
-            let r = unsafe {
-                LockFileEx(
-                    HANDLE(file.as_raw_handle()),
-                    LOCK_FILE_FLAGS(LOCKFILE_EXCLUSIVE_LOCK.0 | LOCKFILE_FAIL_IMMEDIATELY.0),
-                    None,
-                    1,
-                    0,
-                    &mut ov,
-                )
-            };
-            if r.is_ok() {
-                // Clear what a holder that was killed left behind.
-                file.seek_write(&[b'\n'; LOCK_WORD_LEN], LOCK_WORD_AT)
-                    .context("clear the init lock's word")?;
-                return Ok(Self { file });
+        // A full profile operation marks the file only after recovery and
+        // the session check. A blocking lock would miss that later marker.
+        crate::permission_idle::waiting(|| {
+            loop {
+                let mut ov = OVERLAPPED::default();
+                let r = unsafe {
+                    LockFileEx(
+                        HANDLE(file.as_raw_handle()),
+                        LOCK_FILE_FLAGS(LOCKFILE_EXCLUSIVE_LOCK.0 | LOCKFILE_FAIL_IMMEDIATELY.0),
+                        None,
+                        1,
+                        0,
+                        &mut ov,
+                    )
+                };
+                match r {
+                    Ok(()) => break Ok(()),
+                    Err(e)
+                        if e.code() == windows::Win32::Foundation::ERROR_LOCK_VIOLATION.into() => {}
+                    Err(e) => return Err(e).context("lock session state"),
+                }
+                // Held. After the short wait: if it is held for the walk
+                // of a profile, say so now.
+                if started.elapsed() >= std::time::Duration::from_millis(PROFILE_BUSY_AFTER_MS)
+                    && word_says_profile_operation(&file)
+                {
+                    return Err(anyhow::Error::new(ProfileBusy));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
             }
-            // Held. After the short wait: if it is held for the walk
-            // of a profile, say so now.
-            if waited() >= ask_after_ms && word_says_profile_operation(&file) {
-                return Err(anyhow::Error::new(ProfileBusy));
-            }
-            if waited() >= timeout_ms {
-                bail!(
-                    "init lock {} not acquired within {timeout_ms}ms — \
-                     another srt-win/broker is holding it (wedged?)",
-                    path.display(),
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
-        }
+        })?;
+        let watch = crate::permission_idle::watch(crate::permission_idle::DEFAULT_MS)?;
+        // Clear the profile marker a killed holder may have left behind.
+        file.seek_write(&[b'\n'; LOCK_WORD_LEN], LOCK_WORD_AT)
+            .context("clear the init lock's word")?;
+        Ok(Self {
+            file,
+            _watch: watch,
+        })
     }
 }
 
@@ -2849,32 +2849,73 @@ mod tests {
     fn a_profile_operation_going_ahead_is_named_to_those_it_keeps_out() {
         use std::os::windows::fs::FileExt;
         let busy = |r: Result<InitMutex>| r.err().is_some_and(|e| e.is::<ProfileBusy>());
-        let held = InitMutex::acquire_within(100, 400).unwrap();
-        let r = InitMutex::acquire_within(100, 400);
-        assert!(r.is_err() && !busy(r));
+        let held = InitMutex::acquire().unwrap();
         assert!(!profile_operation_running());
         mark_profile_operation().unwrap();
-        let started = std::time::Instant::now();
-        assert!(busy(InitMutex::acquire_within(200, 5_000)));
-        assert!(started.elapsed().as_millis() < 2_000, "told promptly");
         assert!(profile_operation_running());
+        let started = std::time::Instant::now();
+        assert!(busy(InitMutex::acquire()));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(PROFILE_BUSY_AFTER_MS));
         let file = &held.file;
         for stale in [&b"profile\n"[..], b"profile 2147483646", b"session\n"] {
             let mut word = [b'\n'; LOCK_WORD_LEN];
             word[..stale.len()].copy_from_slice(stale);
             file.seek_write(&word, LOCK_WORD_AT).unwrap();
-            let r = InitMutex::acquire_within(100, 400);
-            assert!(r.is_err() && !busy(r), "{stale:?}");
             assert!(!profile_operation_running());
         }
         mark_profile_operation().unwrap();
         drop(held);
         assert!(!profile_operation_running());
-        let next = InitMutex::acquire_within(100, 400).unwrap();
+        let next = InitMutex::acquire().unwrap();
         let mut word = [0u8; LOCK_WORD_LEN];
         next.file.seek_read(&mut word, LOCK_WORD_AT).unwrap();
         assert_eq!(profile_word_pid(&word), None);
         drop(next);
+    }
+
+    #[test]
+    fn waiting_for_a_stalled_holder_ends_when_its_watchdog_fires() {
+        // Run both roles in their own processes with a private lock file.
+        const ROLE: &str = "SRT_TEST_STALLED_LOCK";
+        let ready = || session_store_dir().unwrap().join("ready");
+        match std::env::var(ROLE).as_deref() {
+            Ok("holder") => {
+                let _watch = crate::permission_idle::watch(500).unwrap();
+                let _lock = InitMutex::acquire().unwrap();
+                std::fs::write(ready(), b"ready").unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                panic!("stalled holder survived");
+            }
+            Ok("waiter") => {
+                let _watch = crate::permission_idle::watch(100).unwrap();
+                let _lock = InitMutex::acquire().unwrap();
+                return;
+            }
+            _ => {}
+        }
+        let dir = std::env::temp_dir().join(crate::persist::new_capability_sid().unwrap());
+        let launch = |role: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "state_db::tests::waiting_for_a_stalled_holder_ends_when_its_watchdog_fires",
+                ])
+                .env("LOCALAPPDATA", &dir)
+                .env(ROLE, role)
+                .spawn()
+                .unwrap()
+        };
+        let mut holder = launch("holder");
+        while !dir.join("theora-sandbox").join("ready").is_file() {
+            assert!(holder.try_wait().unwrap().is_none());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut waiter = launch("waiter");
+        let status = holder.wait().unwrap();
+        let acquired = waiter.wait().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(status.code(), Some(28));
+        assert!(acquired.success());
     }
 
     /// A holder is alive if the process list has its pid with the recorded

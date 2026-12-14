@@ -1421,6 +1421,7 @@ pub const CAPABILITIES: &[&str] = &[
     "profile-retry-stale",
     "allow-create",
     "write-dac-warnings-json",
+    "permission-idle",
 ];
 
 /// The recorded paths that carry an allow of their own, for working
@@ -3174,7 +3175,8 @@ pub struct Retried {
 /// `budget`: run while a session starts. Only when one is due
 /// ([`plan::stale_retry_due`]), recorded before any work so that a run
 /// that is killed does not repeat at every start; no network path is
-/// looked at, and nothing new starts once the budget is spent.
+/// looked at. Finish a walk already started even if it takes longer
+/// than the budget, then start no further revoke in this pass.
 pub fn retry_stale(
     store: &Store<'_>,
     ids: &Ids,

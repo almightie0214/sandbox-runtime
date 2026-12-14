@@ -1070,6 +1070,15 @@ export const GitConfigSchema = z.object({
  * {@link SeccompConfigSchema} does on Linux.
  */
 export const SrtWinConfigSchema = z.object({
+  permissionIdleTimeoutMs: z
+    .number()
+    .int()
+    .positive()
+    .safe()
+    .optional()
+    .describe(
+      'Stop permission changes after this long without I/O progress. Defaults to 20 minutes.',
+    ),
   path: z
     .string()
     .min(1)

@@ -244,6 +244,7 @@ const SRT_WIN_CAPABILITIES = [
   'exec-holder',
   'profile-retry-stale',
   'write-dac-warnings-json',
+  'permission-idle',
 ]
 const CURRENT_PROFILE_GRANT = JSON.stringify({
   record_version: 1,
@@ -1588,11 +1589,7 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
           return []
         },
       ),
-      spyOn(winUtils, 'revokeWindowsAclChecked').mockReturnValue({
-        complete: true,
-        outcomes: [],
-        pending: [],
-      }),
+      spyOn(winUtils, 'revokeWindowsAcl').mockReturnValue([]),
       spyOn(winUtils, 'restoreWindowsAcl').mockReturnValue([]),
     )
   })
@@ -2374,7 +2371,10 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     })
     abort.abort()
     // eslint-disable-next-line @typescript-eslint/await-thenable
-    await expect(run).rejects.toMatchObject({ code: 'srt_win_cancelled' })
+    await expect(run).rejects.toMatchObject({
+      code: 'srt_win_cancelled',
+      message: expect.stringContaining('recorded as incomplete'),
+    })
   })
 
   const RAW_USER = JSON.stringify({
@@ -2555,6 +2555,59 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
   const answerAsyncBySync = () =>
     spawnSpy.mockImplementation(((exe: string, argv: readonly string[]) =>
       asyncChildAnsweredBySync(exe, argv)) as never)
+
+  it('rejects invalid permission idle limits before spawning', () => {
+    stubSpawn(() => ({ status: 0, stdout: '[]' }))
+    for (const ms of [0, -1, 0.5, NaN]) {
+      const srtWin = { path: process.execPath, permissionIdleTimeoutMs: ms }
+      expect(WindowsConfigSchema.safeParse({ srtWin }).success).toBe(false)
+      expect(() =>
+        winUtils.forgetWindowsProfileRead({ srtWin: resolveSrtWin(srtWin) }),
+      ).toThrow('positive integer')
+    }
+    expect(spawnSyncSpy.mock.calls).toHaveLength(0)
+  })
+
+  it('permission commands pass the idle limit to srt-win without a spawn deadline', async () => {
+    const srtWin = resolveSrtWin({
+      path: process.execPath,
+      permissionIdleTimeoutMs: 750,
+    })
+    const opts = {
+      srtWin,
+      sandboxUserSid: 'S-1-5-21-1',
+      read: [],
+      write: [],
+      denyRead: [],
+      denyWrite: [],
+    }
+    stubSpawn(() => ({
+      status: 28,
+      stdout: '',
+      stderr: 'srt-win: no permission I/O progress for 750ms',
+    }))
+    for (const run of [
+      () => winUtils.stampWindowsAcl(opts),
+      () => winUtils.grantWindowsAcl(opts),
+      () => winUtils.revokeWindowsAcl(opts),
+      () => winUtils.restoreWindowsAcl(opts),
+    ]) {
+      expect(run).toThrow('no permission I/O progress for 750ms')
+      expect(spawnSyncSpy.mock.calls.at(-1)?.[2].timeout).toBeUndefined()
+      expect(spawnSyncSpy.mock.calls.at(-1)?.[1].slice(-2)).toEqual([
+        '--idle-timeout-ms',
+        '750',
+      ])
+    }
+    const e = await winUtils.grantWindowsAclPersistent(opts).catch(e => e)
+    expect(e.code).toBe('srt_win_timeout')
+    expect(e.message).toContain('no permission I/O progress for 750ms')
+    expect(e.message).not.toContain('timed out after')
+    expect(spawnSpy.mock.calls[0][1].slice(-2)).toEqual([
+      '--idle-timeout-ms',
+      '750',
+    ])
+  })
 
   it('grantWindowsAclPersistent: one acl grant --persistent with grants and denies on stdin; any non-zero exit throws', async () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
@@ -4759,52 +4812,62 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
     stderr: '',
     error: null,
   })
-  // What spawnSync reports when it kills the child at `timeout`.
-  const TIMED_OUT: SyncResult = {
+  const KILLED: SyncResult = {
     status: null,
     signal: 'SIGTERM',
     stdout: '',
     stderr: '',
-    error: Object.assign(new Error('spawnSync ETIMEDOUT'), {
-      code: 'ETIMEDOUT',
-    }),
+    error: null,
   }
   type Revoke = [how: string, result: () => SyncResult]
-  const reports = (status: string, path = 'p'): SyncResult =>
+  const reports = (status: string, pending: boolean, path = 'p'): SyncResult =>
     exit(
       0,
       JSON.stringify([
-        { path: 'released', status: 'revoked' },
-        { path, status },
+        { path: 'released', status: 'revoked', pending: false },
+        { path, status, pending },
       ]),
     )
-  // Thunks: `dir` exists only inside a test.
   const INCOMPLETE_REVOKES: Revoke[] = [
-    ['exits non-zero', () => exit(1, '[{"path":"p","status":"revoked"}]')],
-    ['times out', () => TIMED_OUT],
+    [
+      'exits non-zero',
+      () => exit(1, '[{"path":"p","status":"revoked","pending":false}]'),
+    ],
+    ['is killed externally', () => KILLED],
+    [
+      'cannot spawn',
+      () => ({ ...KILLED, signal: undefined, error: new Error('ENOENT') }),
+    ],
+    [
+      'makes no progress',
+      () => ({
+        ...exit(28, ''),
+        stderr: 'srt-win: no permission I/O progress for 1200000ms',
+      }),
+    ],
     ['prints unparseable output', () => exit(0, 'not json')],
     ['prints JSON that is not a list', () => exit(0, '{}')],
     ['lists an outcome with no status', () => exit(0, '[{"path":"p"}]')],
     // The last status is one this code has never heard of.
-    ...['unreadable', 'failed', 'mismatch', 'someLaterStatus'].map(
-      (st): Revoke => [`reports "${st}" for a path`, () => reports(st)],
+    ...['unreadable', 'failed', 'grantPending', 'someLaterStatus'].map(
+      (st): Revoke => [`reports "${st}" for a path`, () => reports(st, true)],
     ),
     // What an older srt-win says about a path it could not open.
     [
-      'reports "missing" for a path that still exists',
-      () => reports('missing', dir),
+      'does not report whether the hold remains',
+      () => exit(0, '[{"path":"p","status":"revoked"}]'),
     ],
   ]
   const COMPLETE_REVOKES: Revoke[] = [
     ['releases nothing', () => exit(0, '[]')],
     ...['revoked', 'stillHeld', 'downgraded', 'relocated', 'noRow'].map(
-      (st): Revoke => [`reports "${st}" for a path`, () => reports(st)],
+      (st): Revoke => [`reports "${st}" for a path`, () => reports(st, false)],
     ),
+    ['reports a new completed status', () => reports('newStatus', false)],
     [
-      'reports "missing" for a path that is gone',
-      () => reports('missing', join(dir, 'gone')),
+      'reports "gone" for a path that exists again',
+      () => reports('gone', false, dir),
     ],
-    ['reports "gone" for a path that exists again', () => reports('gone', dir)],
   ]
 
   /** `acl` subcommands spawned, in order. */
@@ -4931,12 +4994,23 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
   const NO_RESTORE = [...START, 'revoke']
   const WITH_RESTORE = [...START, 'revoke', 'restore']
 
+  async function failedReset(): Promise<WindowsSandboxError> {
+    try {
+      await SandboxManager.reset()
+    } catch (e) {
+      expect(e).toBeInstanceOf(WindowsSandboxError)
+      return e as WindowsSandboxError
+    }
+    throw new Error('expected reset() to reject')
+  }
+
   for (const [how, result] of INCOMPLETE_REVOKES) {
     it(`reset(): revoke ${how} → restore is not spawned`, async () => {
       await SandboxManager.initialize(config())
       aclResult.revoke = result()
-      await SandboxManager.reset()
+      expect((await failedReset()).message).toContain('acl revoke')
       expect(aclCalls).toEqual(NO_RESTORE)
+      expect(SandboxManager.getProxyPort()).toBeUndefined()
     })
 
     it(`initialize() failure cleanup: revoke ${how} → restore is not spawned`, async () => {
@@ -4944,6 +5018,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
       const e = await failingInitialize()
       // Still rejects with the original failure.
       expect(e.code).toBe(START_FAILED)
+      expect(e.message).toContain('cleanup also failed')
       expect(aclCalls).toEqual(NO_RESTORE)
       expect(SandboxManager.getConfig()).toBeUndefined()
     })
@@ -4989,8 +5064,8 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
 
   it('reset(): a complete revoke after an incomplete one → restore runs', async () => {
     await SandboxManager.initialize(config())
-    aclResult.revoke = reports('unreadable')
-    await SandboxManager.reset()
+    aclResult.revoke = reports('unreadable', true)
+    expect((await failedReset()).message).toContain('p: unreadable')
     expect(aclCalls).toEqual(NO_RESTORE)
     aclCalls = []
     aclResult = {}
@@ -4999,28 +5074,108 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
     expect(aclCalls).toEqual(WITH_RESTORE)
   })
 
-  it('restoreWindowsAcl surfaces a refusal by srt-win', () => {
-    aclResult.restore = exit(1, '[{"path":"p","status":"grantPending"}]')
+  it('a replaced deny target remains visible in the result and reset succeeds', async () => {
+    await SandboxManager.initialize(config())
+    aclResult.restore = reports('mismatch', false)
     expect(
+      winUtils.restoreWindowsAcl({
+        sandboxUserSid: SID,
+        srtWin: STUB_SRT_WIN,
+      })[1],
+    ).toEqual({ path: 'p', status: 'mismatch', pending: false })
+    await SandboxManager.reset()
+  })
+
+  it('reports an idle restore synchronously from the exit listener', async () => {
+    await SandboxManager.initialize(config())
+    aclResult.restore = {
+      ...exit(28, ''),
+      stderr: 'srt-win: no permission I/O progress for 1200000ms',
+    }
+    const write = spyOn(fs, 'writeSync').mockReturnValue(1)
+    try {
+      exitListener()()
+      expect(write).toHaveBeenCalledWith(
+        2,
+        expect.stringMatching(
+          /acl restore.*no permission I\/O progress for 1200000ms[\s\S]*acl recover/,
+        ),
+      )
+    } finally {
+      write.mockRestore()
+    }
+  })
+
+  it('restoreWindowsAcl surfaces a refusal by srt-win', () => {
+    aclResult.restore = exit(
+      1,
+      '[{"path":"p","status":"grantPending","pending":true}]',
+    )
+    expect(() =>
       winUtils.restoreWindowsAcl({ sandboxUserSid: SID, srtWin: STUB_SRT_WIN }),
-    ).toEqual([{ path: 'p', status: 'grantPending' }])
+    ).toThrow('p: grantPending')
     expect(aclCalls).toEqual(['restore'])
   })
 
-  it('revokeWindowsAclChecked names the paths whose grant may be left', () => {
-    aclResult.revoke = reports('unreadable', 'C:\\tree')
-    const r = winUtils.revokeWindowsAclChecked({
-      sandboxUserSid: SID,
-      srtWin: STUB_SRT_WIN,
-    })
-    expect(r.complete).toBe(false)
-    expect(r.pending).toEqual(['C:\\tree'])
+  it('revokeWindowsAcl names the paths whose grant may be left', () => {
+    aclResult.revoke = reports('unreadable', true, 'C:\\tree')
+    expect(() =>
+      winUtils.revokeWindowsAcl({
+        sandboxUserSid: SID,
+        srtWin: STUB_SRT_WIN,
+      }),
+    ).toThrow('C:\\tree: unreadable')
   })
 
-  it('reset(): a restore that fails after a completed revoke stays best-effort', async () => {
+  it('reset(): restore failure preserves stderr and the exit status after cleanup', async () => {
+    const cfg = config()
+    delete cfg.network.httpProxyPort
+    delete cfg.network.socksProxyPort
+    await SandboxManager.initialize(cfg)
+    const port = SandboxManager.getProxyPort()!
+    expect(port).toBeGreaterThan(0)
+    aclResult.restore = { ...exit(1, ''), stderr: 'access denied' }
+    expect((await failedReset()).message).toMatch(
+      /restore.*exited 1.*access denied/,
+    )
+    expect(aclCalls).toEqual(WITH_RESTORE)
+    expect(SandboxManager.getProxyPort()).toBeUndefined()
+    expect(SandboxManager.getWindowsBackend?.()).toBeUndefined()
+    // The listener itself was closed before rejection.
+    await (await listenOn(port)).close()
+  })
+
+  it('reset(): only failed restore paths are reported even on exit zero', async () => {
     await SandboxManager.initialize(config())
-    aclResult.restore = exit(1, 'boom')
-    await SandboxManager.reset()
+    aclResult.restore = exit(
+      0,
+      JSON.stringify([
+        { path: 'ok-path', status: 'revoked', pending: false },
+        { path: 'bad-one', status: 'failed', pending: true },
+        { path: 'bad-two', status: 'unreadable', pending: true },
+      ]),
+    )
+    const e = await failedReset()
+    expect(e.code).toBe('acl_release_failed')
+    expect(e.message).toContain('bad-one: failed')
+    expect(e.message).toContain('bad-two: unreadable')
+    expect(e.message).not.toContain('ok-path')
+  })
+
+  it('reset(): an idle restore reports the configured limit', async () => {
+    const cfg = config()
+    cfg.windows = {
+      srtWin: { path: process.execPath, permissionIdleTimeoutMs: 321 },
+    }
+    await SandboxManager.initialize(cfg)
+    aclResult.restore = {
+      ...exit(28, ''),
+      stderr:
+        'file.txt: access denied\nsrt-win: no permission I/O progress for 321ms',
+    }
+    expect((await failedReset()).message).toContain(
+      'file.txt: access denied\nsrt-win: no permission I/O progress for 321ms',
+    )
     expect(aclCalls).toEqual(WITH_RESTORE)
   })
 })
@@ -7886,7 +8041,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
         })
       }
 
-      it('hands progress to the caller, under the default grant timeout', async () => {
+      it('hands progress to the caller with the default permission idle limit', async () => {
         profileStatus = until(refreshable())
         grantRun = { stderr: ['12 of 40 done'], stdout: grantJson(), code: 0 }
         const lines: string[] = []
@@ -7896,7 +8051,9 @@ describe('Windows profile read grant (pure, all platforms)', () => {
           onWindowsProfileGrantProgress: line => lines.push(line),
         })
         expect(lines).toEqual(['12 of 40 done'])
-        expect(grantSpy.mock.calls[0]?.[0]?.timeoutMs).toBeUndefined()
+        expect(
+          grantSpy.mock.calls[0]?.[0]?.srtWin?.permissionIdleTimeoutMs,
+        ).toBeUndefined()
       })
 
       it('a progress callback that throws does not disturb the refresh', async () => {
@@ -8098,7 +8255,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
           expect(SandboxManager.getWindowsProfileReadWarnings()).toEqual([])
         })
 
-        it('is bounded: a budget, and a short limit', async () => {
+        it('limits the time to start new retry work to three seconds', async () => {
           profileStatus = stale()
           syncResult['profile retry-stale'] = exit(0, '{"cleared":0}')
           await SandboxManager.initialize(config())
@@ -9013,6 +9170,11 @@ describe('Windows profile read grant (pure, all platforms)', () => {
       ]
       for (const [state, arrange] of states) {
         for (const [what, caps, missing] of [
+          [
+            'lacks permission monitoring',
+            SRT_WIN_CAPABILITIES.filter(c => c !== 'permission-idle'),
+            'permission-idle',
+          ],
           ['has no capabilities field', undefined, 'profile-deny-expansion'],
           [
             'reports something that is not a list',
@@ -9435,13 +9597,20 @@ describe('Windows profile read grant (pure, all platforms)', () => {
       )
     })
 
-    it('the grant has its own timeout', async () => {
-      grantRun = { stderr: [], stdout: '', code: null }
+    it('the profile grant uses the configured permission idle limit', async () => {
+      grantRun = {
+        stderr: ['srt-win: no permission I/O progress for 20ms'],
+        stdout: '',
+        code: 28,
+      }
       const e = (await winUtils
-        .installWindowsSandboxAsync({ srtWin, profileGrantTimeoutMs: 20 })
+        .installWindowsSandboxAsync({
+          srtWin: { ...srtWin, permissionIdleTimeoutMs: 20 },
+        })
         .catch(e => e)) as WindowsSandboxError
       expect(e.code).toBe('profile_grant_failed')
-      expect(e.message).toContain('did not finish in time')
+      expect(e.message).toContain('stopped making progress')
+      expect(asyncCalls.at(-1)?.slice(-2)).toEqual(['--idle-timeout-ms', '20'])
       expect(e.message).toContain('20ms')
     })
   })
@@ -9922,13 +10091,20 @@ describe('Windows profile read grant (pure, all platforms)', () => {
       expect(e.message).toContain('could not be denied')
     })
 
-    it('grantWindowsProfileRead: the timeout is the caller’s', async () => {
-      grantRun = { stderr: [], stdout: '', code: null }
+    it('grantWindowsProfileRead: the idle timeout is the caller’s', async () => {
+      grantRun = {
+        stderr: ['srt-win: no permission I/O progress for 20ms'],
+        stdout: '',
+        code: 28,
+      }
       const e = (await winUtils
-        .grantWindowsProfileRead({ srtWin, timeoutMs: 20 })
+        .grantWindowsProfileRead({
+          srtWin: { ...srtWin, permissionIdleTimeoutMs: 20 },
+        })
         .catch(e => e)) as WindowsSandboxError
       expect(e.code).toBe('srt_win_timeout')
-      expect(e.message).toContain('20ms')
+      expect(e.message).toContain('no permission I/O progress for 20ms')
+      expect(asyncCalls[0].slice(-2)).toEqual(['--idle-timeout-ms', '20'])
     })
 
     it('forgetWindowsProfileRead: argv; a failure is profile_forget_failed', () => {

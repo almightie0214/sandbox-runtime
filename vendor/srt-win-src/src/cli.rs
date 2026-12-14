@@ -430,6 +430,13 @@ enum ProbeCmd {
     ParentAccess,
 }
 
+#[derive(clap::Args)]
+struct PermissionOptions {
+    /// Stop after this many milliseconds without I/O progress (exit 28).
+    #[arg(long, default_value_t = srt_win::permission_idle::DEFAULT_MS, value_parser = clap::value_parser!(u64).range(1..))]
+    idle_timeout_ms: u64,
+}
+
 #[derive(Subcommand)]
 enum ProfileCmd {
     /// Write, or bring up to date, the read grant on the calling
@@ -472,6 +479,8 @@ enum ProfileCmd {
     /// another profile operation is. A path that cannot be written is
     /// reported by what that leaves and does not fail the run.
     Grant {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// A path inside the profile to exclude in addition to the
         /// built-in list (absolute, or relative to the profile).
         /// Repeatable. The exclusions added by earlier runs stay in
@@ -518,12 +527,14 @@ enum ProfileCmd {
     /// Try again to revoke what the last run could not, on the paths
     /// it noted alone. What still cannot be done stays noted.
     RetryStale {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// Print `{cleared, stale_allow}` on stdout.
         #[arg(long)]
         json: bool,
         /// Run while a session starts: only if a retry is due, on local
-        /// paths alone, starting nothing new after this many milliseconds,
-        /// and without keeping a starting session out.
+        /// paths alone. After this many milliseconds finish the current
+        /// walk but do not start another.
         #[arg(long)]
         budget_ms: Option<u64>,
     },
@@ -532,6 +543,8 @@ enum ProfileCmd {
     /// the empty directories the grant created, and the record. Exits
     /// non-zero if a path could not be completed; it stays recorded.
     Forget {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// Print `{removed, absent, placeholders_removed, failed}` on
         /// stdout, also when exiting non-zero.
         #[arg(long)]
@@ -616,6 +629,8 @@ enum AclCmd {
     /// targets get an `(OI)(CI)` inheriting ACE covering the
     /// subtree.
     Stamp {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// PID of the LONG-LIVED process that owns these ACEs —
         /// normally the Node host (sandbox-runtime), which calls
         /// `acl stamp` at initialize() and `acl restore` at reset()
@@ -641,6 +656,8 @@ enum AclCmd {
     /// Refused while a persistent grant exists (see `--persistent`);
     /// `acl forget --all` removes those.
     Grant {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// Holder PID (see `acl stamp`).
         #[arg(long)]
         holder_pid: u32,
@@ -687,11 +704,13 @@ enum AclCmd {
     /// rows are kept for a retry). A caller that goes on to
     /// `acl restore` must not do so in that case.
     Revoke {
+        #[command(flatten)]
+        idle: PermissionOptions,
         #[arg(long)]
         holder_pid: u32,
         #[arg(long)]
         sandbox_user_sid: String,
-        /// Emit a single JSON array of per-path `{path, status}`
+        /// Emit a single JSON array of per-path `{path, status, pending}`
         /// objects on stdout. The array is complete — it includes
         /// the paths that could not be released — and is written
         /// before a non-zero exit.
@@ -702,6 +721,8 @@ enum AclCmd {
     /// remove the sandbox-user ACE on any path whose refcount falls
     /// to zero.
     Restore {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// Holder PID whose stamps to release (see `acl stamp`).
         /// Must match the value passed at stamp time.
         #[arg(long)]
@@ -710,7 +731,7 @@ enum AclCmd {
         #[arg(long)]
         sandbox_user_sid: String,
         /// Emit a single JSON array of per-path
-        /// `{path, status}` objects on stdout (exit 0 always); the
+        /// `{path, status, pending}` objects on stdout even on failure; the
         /// host raises any error AFTER reading the array. Without
         /// this flag, the existing human-readable summary goes to
         /// stderr.
@@ -723,6 +744,8 @@ enum AclCmd {
     /// non-zero if any root could not be completed; that root stays
     /// recorded.
     Forget {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// Every root recorded for the calling user.
         #[arg(long, conflicts_with = "roots")]
         all: bool,
@@ -762,6 +785,8 @@ enum AclCmd {
     /// grants could not be released) and prune them. Exits non-zero
     /// when a grant is still pending.
     Recover {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// Drop the record of a dead holder's grant that can no longer
         /// be located (its path is gone and its file id cannot be
         /// looked up), then release that holder's deny ACEs. Each
@@ -810,6 +835,7 @@ struct AclGrantInput {
 #[derive(serde::Serialize)]
 struct AceReleaseEntry {
     path: String,
+    pending: bool,
     status: &'static str,
 }
 
@@ -2050,10 +2076,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         Cmd::Acl {
             sub:
                 AclCmd::Stamp {
+                    idle,
                     holder_pid,
                     sandbox_user_sid,
                 },
         } => {
+            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
             // Deny is an additive DENY ACE for the sandbox user
             // (plus parent-FDC DENY) — same lifecycle as
             // `acl grant`, no PROTECTED rewrite.
@@ -2129,12 +2157,14 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         Cmd::Acl {
             sub:
                 AclCmd::Grant {
+                    idle,
                     holder_pid,
                     sandbox_user_sid,
                     persistent,
                     allow_profile_exclusion,
                 },
         } => {
+            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
             use srt_win::{acl, persist, state_db};
             let holder = state_db::HolderPid(holder_pid);
             let mut buf = String::new();
@@ -2314,6 +2344,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         Cmd::Acl {
             sub:
                 AclCmd::Forget {
+                    idle,
                     all,
                     json,
                     unless_held_by_others,
@@ -2322,6 +2353,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     roots,
                 },
         } => {
+            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
             use srt_win::{path_id, persist, state_db};
             if !drop_pending.is_empty() {
                 let holder = state_db::HolderPid(std::process::id());
@@ -2344,12 +2376,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     );
                 }
                 if json {
-                    let entries: Vec<AceReleaseEntry> = dropped
+                    let entries: Vec<_> = dropped
                         .iter()
-                        .map(|p| AceReleaseEntry {
-                            path: p.path.clone(),
-                            status: "abandoned",
-                        })
+                        .map(|p| json!({"path": p.path, "status": "abandoned"}))
                         .collect();
                     serde_json::to_writer(std::io::stdout(), &entries)
                         .context("write --json forget result")?;
@@ -2454,11 +2483,13 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         Cmd::Acl {
             sub:
                 AclCmd::Revoke {
+                    idle,
                     holder_pid,
                     sandbox_user_sid,
                     json,
                 },
         } => {
+            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
             use srt_win::state_db;
             let holder = state_db::HolderPid(holder_pid);
             let ((entries, failed), report) = state_db::with_init_lock(holder, false, |db| {
@@ -2489,6 +2520,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 let out: Vec<AceReleaseEntry> = entries
                     .iter()
                     .map(|(p, r)| AceReleaseEntry {
+                        pending: r.is_pending(),
                         path: p.clone(),
                         status: r.as_str(),
                     })
@@ -2509,11 +2541,13 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         Cmd::Acl {
             sub:
                 AclCmd::Restore {
+                    idle,
                     holder_pid,
                     sandbox_user_sid,
                     json,
                 },
         } => {
+            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
             // Restore = release the holder's DENY ACEs (target +
             // parent-FDC) via walk-and-filter.
             use srt_win::state_db;
@@ -2541,6 +2575,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 let out: Vec<AceReleaseEntry> = entries
                     .iter()
                     .map(|(p, r)| AceReleaseEntry {
+                        pending: r.is_pending(),
                         path: p.clone(),
                         status: r.as_str(),
                     })
@@ -2563,8 +2598,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             }
         }
         Cmd::Acl {
-            sub: AclCmd::Recover { force, json },
+            sub: AclCmd::Recover { idle, force, json },
         } => {
+            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
             use srt_win::state_db;
             // recover only runs crash-recovery (holder-agnostic);
             // the holder PID is irrelevant, pass our own.
@@ -2614,6 +2650,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         Cmd::Profile {
             sub:
                 ProfileCmd::Grant {
+                    idle,
                     exclude,
                     replace_excludes,
                     include,
@@ -2624,6 +2661,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     test_profile,
                 },
         } => {
+            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
             use srt_win::{persist, profile, state_db};
             #[cfg(not(feature = "test-hooks"))]
             let test_profile: Option<String> = None;
@@ -2723,8 +2761,14 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             }
         }
         Cmd::Profile {
-            sub: ProfileCmd::RetryStale { json, budget_ms },
+            sub:
+                ProfileCmd::RetryStale {
+                    idle,
+                    json,
+                    budget_ms,
+                },
         } => {
+            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
             use srt_win::{persist, profile, state_db};
             if let Err(e) = srt_win::install::require_current_setup() {
                 eprintln!("srt-win: error: profile retry-stale: {e:#}");
@@ -2756,10 +2800,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         Cmd::Profile {
             sub:
                 ProfileCmd::Forget {
+                    idle,
                     json,
                     unless_held_by_others,
                 },
         } => {
+            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
             use srt_win::{persist, profile, state_db};
             let ids = persist::Ids::load()?;
             // As the grant, except that the session that asks is not counted.
@@ -4049,7 +4095,8 @@ mod tests {
             Ok(Cmd::Profile {
                 sub: ProfileCmd::RetryStale {
                     json: true,
-                    budget_ms: None
+                    budget_ms: None,
+                    ..
                 }
             })
         ));
@@ -4058,7 +4105,8 @@ mod tests {
             Ok(Cmd::Profile {
                 sub: ProfileCmd::RetryStale {
                     json: false,
-                    budget_ms: Some(3000)
+                    budget_ms: Some(3000),
+                    ..
                 }
             })
         ));
@@ -4091,6 +4139,7 @@ mod tests {
                 sub: ProfileCmd::Forget {
                     json: true,
                     unless_held_by_others: None,
+                    ..
                 }
             })
         ));

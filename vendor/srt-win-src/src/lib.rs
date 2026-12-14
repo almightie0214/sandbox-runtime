@@ -31,6 +31,7 @@ pub mod acl;
 pub mod ambient;
 pub mod create;
 pub mod path_id;
+mod permission_idle;
 pub mod persist;
 pub mod profile;
 pub mod profile_plan;

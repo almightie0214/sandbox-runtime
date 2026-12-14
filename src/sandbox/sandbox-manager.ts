@@ -99,8 +99,7 @@ import {
   retryWindowsProfileStale,
   windowsProfileGrantRefreshable,
   windowsProfileExclusionConflicts,
-  revokeWindowsAclChecked,
-  type WindowsAclRevokeResult,
+  revokeWindowsAcl,
   getWindowsSandboxUserStatusAsync,
   ensurePersistentWindowsCa,
   verifyWindowsWfpEgress,
@@ -266,9 +265,7 @@ function windowsSrtWinIdentity(srtWin: SrtWinSpawn): string {
 }
 
 const WINDOWS_CAPABILITIES_WHY =
-  `a session depends on (its read ` +
-  `denies are written on the profile read grant's paths by srt-win, ` +
-  `and kept grants are checked and removed there)`
+  'a session needs for permission changes, progress monitoring and cleanup'
 
 /**
  * Make sure the `srt-win` this command runs through has reported every
@@ -465,12 +462,15 @@ function registerCleanup(): void {
   if (cleanupRegistered) {
     return
   }
-  const cleanupHandler = () =>
-    reset().catch(e => {
-      logForDebugging(`Cleanup failed in registerCleanup ${e}`, {
-        level: 'error',
-      })
-    })
+  // No promise continuation is guaranteed on exit, even for stderr.
+  const report = (error: unknown) => {
+    try {
+      fs.writeSync(2, `Sandbox cleanup failed: ${error}\n`)
+    } catch {
+      // The host may already have closed its diagnostic stream.
+    }
+  }
+  const cleanupHandler = () => resetSession(report).catch(report)
   process.once('exit', () => {
     void cleanupHandler()
     // On 'exit' reset() gets as far as its first await, so what it takes out
@@ -496,63 +496,30 @@ function registerCleanup(): void {
   cleanupRegistered = true
 }
 
-// An older srt-win reports 'restored'/'alreadyOriginal' where a
-// current one reports 'revoked'/'stillHeld'.
-const WINDOWS_ACL_RELEASE_OK = new Set([
-  'revoked',
-  'stillHeld',
-  'restored',
-  'alreadyOriginal',
-])
-
-function logWindowsAclOutcomes(
-  kind: string,
-  outcomes: readonly { path: string; status: string }[] | undefined,
+function releaseWindowsSessionAcls(
+  sandboxUserSid: string,
+  srtWin: SrtWinSpawn | undefined,
 ): void {
-  for (const e of outcomes ?? []) {
-    if (!WINDOWS_ACL_RELEASE_OK.has(e.status)) {
+  const opts = { sandboxUserSid, srtWin }
+  // A grant may remain on disk after an incomplete revoke. The shared
+  // account must keep its denies until every grant is released.
+  revokeWindowsAcl(opts)
+  for (const outcome of restoreWindowsAcl(opts)) {
+    if (outcome.status === 'mismatch') {
       logForDebugging(
-        `[Sandbox Windows] ${kind}: '${e.path}' ${e.status} — ` +
-          `ACE may be left in place; resolve and run ` +
-          `\`srt-win acl recover\` to clear`,
-        { level: 'warn' },
+        `[Sandbox Windows] deny target replaced or gone: ${outcome.path}`,
       )
     }
   }
 }
 
-/**
- * Whether the deny restore may run: only after a revoke that
- * completed — otherwise a grant may still be on disk, and the sandbox
- * account is shared. srt-win enforces the same rule from its records.
- */
-function windowsAclRestoreAllowed(revoke: WindowsAclRevokeResult): boolean {
-  logWindowsAclOutcomes('grant revoke', revoke.outcomes)
-  if (revoke.complete) return true
-  const paths = revoke.pending
-  logForDebugging(
-    `[Sandbox Windows] grant revoke did not complete` +
-      ` — NOT running the deny restore; deny ACEs stay in place ` +
-      `while a grant may still be on disk. Grants possibly left in ` +
-      `place: ${paths.length > 0 ? paths.map(p => `'${p}'`).join(', ') : '(none reported)'}` +
-      (revoke.detail ? `. srt-win: ${revoke.detail}` : '') +
-      `. The next revoke retries them; after this process exits, ` +
-      `\`srt-win acl recover\` does, and removes its deny ACEs once ` +
-      `they are released (\`--force\` drops the record of a grant ` +
-      `that can no longer be located).`,
-    { level: 'error' },
-  )
-  return false
-}
-
-function releaseWindowsSessionAcls(
-  sandboxUserSid: string,
-  srtWin: SrtWinSpawn | undefined,
-): void {
-  const o = { sandboxUserSid, srtWin }
-  if (windowsAclRestoreAllowed(revokeWindowsAclChecked(o))) {
-    logWindowsAclOutcomes('deny restore', restoreWindowsAcl(o))
-  }
+// Preserve the initiating error (including its code and denial details)
+// while making the failure to roll back visible to initialize()'s caller.
+function withCleanupFailure(original: unknown, cleanup: unknown): Error {
+  const error =
+    original instanceof Error ? original : new Error(String(original))
+  error.message += `\nSandbox cleanup also failed: ${String(cleanup)}`
+  return error
 }
 
 /**
@@ -1590,10 +1557,11 @@ async function initializeSteps(
           (grant.staleAllow.length > 0 ||
             grant.unprotected.some(u => u.entry !== undefined))
         ) {
-          // Bounded, on the noted paths alone, and never a reason not to
-          // start.
+          // A walk already started can outlast the budget for new work.
           try {
-            const { cleared } = await retryWindowsProfileStale({ srtWin })
+            const { cleared } = await retryWindowsProfileStale({
+              srtWin,
+            })
             if (cleared > 0) {
               grant = await getWindowsProfileReadStatusAsync({ srtWin })
             }
@@ -1813,16 +1781,18 @@ async function initializeSteps(
       windowsWriteWarnings = warnings
       windowsFsRawInputs = rawWindowsFsInputs(runtimeConfig)
     } catch (e) {
-      // Best-effort release of whatever WAS applied before the
-      // failure (exit-2 partial stamps/grants the resolvable
-      // inputs; harmless if nothing was — no holds for this PID).
-      if (windowsFsSbUserSid) {
-        releaseWindowsSessionAcls(windowsFsSbUserSid, srtWin)
+      try {
+        if (windowsFsSbUserSid) {
+          releaseWindowsSessionAcls(windowsFsSbUserSid, srtWin)
+        }
+      } catch (cleanup) {
+        throw withCleanupFailure(e, cleanup)
+      } finally {
+        windowsFsSbUserSid = undefined
+        windowsFsStampedSet = undefined
+        windowsProfileRead = undefined
+        config = undefined
       }
-      windowsFsSbUserSid = undefined
-      windowsFsStampedSet = undefined
-      windowsProfileRead = undefined
-      config = undefined
       throw e
     }
   }
@@ -1913,11 +1883,11 @@ async function initializeSteps(
       managerContext = undefined
       // Awaited: an initialize() queued behind this one must not start
       // until this clean-up has finished clearing what it shares.
-      await reset().catch(e => {
-        logForDebugging(`Cleanup failed in initializationPromise ${e}`, {
-          level: 'error',
-        })
-      })
+      try {
+        await reset()
+      } catch (cleanup) {
+        throw withCleanupFailure(error, cleanup)
+      }
       throw error
     }
   })()
@@ -3783,11 +3753,15 @@ function forceCloseHttpServer(
   })
 }
 
-async function reset(): Promise<void> {
+function reset(): Promise<void> {
+  return resetSession()
+}
+
+async function resetSession(report?: (error: unknown) => void): Promise<void> {
   initializeGeneration++
   windowsProfileGrantAbort?.abort()
-  // Windows: release this session's sandbox-user ACEs. Best-effort:
-  // log anomalies rather than throw, so teardown always completes.
+  // Report release errors after the other resources have been disposed.
+  let releaseError: unknown
   // Persistent write roots and the denies under them are not released.
   if (windowsFsStampedSet && windowsFsSbUserSid) {
     const sb = windowsFsSbUserSid
@@ -3796,7 +3770,12 @@ async function reset(): Promise<void> {
     const srtWin = srtWinSpawn
     // The 'exit'/signal handler lands here too: this part of
     // reset() runs synchronously.
-    releaseWindowsSessionAcls(sb, srtWin)
+    try {
+      releaseWindowsSessionAcls(sb, srtWin)
+    } catch (error) {
+      if (report) report(error)
+      else releaseError = error
+    }
   }
   windowsFsStampedSet = undefined
   windowsFsSbUserSid = undefined
@@ -3914,6 +3893,7 @@ async function reset(): Promise<void> {
   commandTextsByKey.clear()
   commandNetworkListsByKey.clear()
   maskedFileStore.dispose()
+  if (releaseError) throw releaseError
 }
 
 /**
@@ -4165,6 +4145,7 @@ export interface ISandboxManager {
   getMaskedFileStore(): MaskedFileStore
   updateConfig(newConfig: SandboxRuntimeConfig): void
   cleanupAfterCommand(): void
+  /** Rejects after cleanup if Windows could not release session permissions. */
   reset(): Promise<void>
 }
 
