@@ -897,110 +897,6 @@ fn descriptor_acl(sd: PSECURITY_DESCRIPTOR) -> Result<*mut ACL> {
     Ok(acl)
 }
 
-// The sandbox user is a separate local account. Its restricted token
-// cannot use Administrators for an allow. Unknown trustees are not proof
-// of isolation: the account may belong to additional groups.
-pub(crate) struct SandboxAccess {
-    user: String,
-    subjects: Vec<String>,
-    local_groups: Option<Vec<String>>,
-}
-
-impl SandboxAccess {
-    pub(crate) fn load() -> Result<Self> {
-        let ids = crate::persist::Ids::load()?;
-        let local_groups = ids
-            .sandbox_user_sid
-            .as_deref()
-            .and_then(|sid| crate::sam::local_group_sids(sid).ok());
-        let mut subjects = Vec::new();
-        subjects.extend(ids.sandbox_user_sid);
-        subjects.extend(ids.group_sid);
-        subjects.extend(crate::profile_plan::SANDBOX_ALWAYS.map(String::from));
-        Ok(Self {
-            user: ids.real_user_sid,
-            subjects,
-            local_groups,
-        })
-    }
-
-    fn may_match(&self, sid: &str) -> bool {
-        if sid == SID_BUILTIN_ADMINS {
-            return false;
-        } // deny-only in the sandbox token
-        if self.subjects.iter().any(|s| s == sid)
-            || crate::profile_plan::SANDBOX_MAYBE.contains(&sid)
-        {
-            return true;
-        }
-        if sid == self.user || sid == SID_SYSTEM {
-            return false;
-        }
-        // Only account and alias SIDs can be ruled out by the local
-        // group lookup. Treat any other token-dependent SID as possible.
-        if let Some(groups) = &self.local_groups
-            && (sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-5-32-"))
-        {
-            return groups.iter().any(|group| group == sid);
-        }
-        true
-    }
-
-    // Evaluate in ACL order. A deny for a guaranteed token SID removes
-    // those rights from consideration. An allow to an unknown or possible
-    // group is conservatively treated as accessible. Ignore inherit-only
-    // entries here; descendants are visited separately.
-    fn may_access(
-        &self,
-        sd: PSECURITY_DESCRIPTOR,
-        rules: &[AceView],
-        protected: bool,
-    ) -> Result<bool> {
-        let mut remaining = if protected {
-            Mask::FILE_ALL.bits()
-        } else {
-            rules.iter().fold(0, |bits, r| bits | r.mask)
-        };
-        let mut open = false;
-        filter_aces(descriptor_acl(sd)?, |hdr, bytes| {
-            if remaining == 0
-                || open
-                || hdr.AceFlags & 0x08 != 0
-                || (!protected && hdr.AceFlags & INHERITED_ACE != 0)
-            {
-                return false;
-            }
-            if let Some(a) = ace_view(hdr, bytes) {
-                let mut mask = a.mask;
-                unsafe { windows::Win32::Security::MapGenericMask(&mut mask, &file_mapping()) };
-                if a.deny {
-                    if self.subjects.contains(&a.sid) {
-                        remaining &= !mask;
-                    }
-                } else if mask & remaining != 0
-                    && !(protected && a.sid == SID_OWNER_RIGHTS)
-                    && (self.may_match(&a.sid) || rules.iter().any(|r| r.sid == a.sid))
-                {
-                    open = true;
-                }
-            } else if !is_deny_type(hdr) {
-                open = true;
-            }
-            false
-        })?;
-        Ok(open)
-    }
-
-    pub(crate) fn private_directory(
-        &self,
-        h: HANDLE,
-        sd: &OwnedSd,
-        rules: &[AceView],
-    ) -> Result<bool> {
-        Ok(!self.may_match(&handle_owner(h)?) && !self.may_access(sd.ptr, rules, true)?)
-    }
-}
-
 fn file_mapping() -> windows::Win32::Security::GENERIC_MAPPING {
     use windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
     windows::Win32::Security::GENERIC_MAPPING {
@@ -1009,125 +905,6 @@ fn file_mapping() -> windows::Win32::Security::GENERIC_MAPPING {
         GenericExecute: FILE_GENERIC_EXECUTE.0,
         GenericAll: FILE_ALL_ACCESS.0,
     }
-}
-
-// Keep the explicit block before inherited denies. If an explicit allow
-// would win, only a per-session SID can safely identify an explicit deny
-// for later removal. Never replace an unrelated explicit group deny.
-pub(crate) fn deny_inherited(
-    h: HANDLE,
-    parent: &OwnedSd,
-    child: &OwnedSd,
-    dir: bool,
-    rules: &[AceView],
-    access: &SandboxAccess,
-) -> Result<()> {
-    // Only directories pass the deny on to new objects. A file may
-    // have another name elsewhere; never infer its ACL from this parent.
-    if dir {
-        return with_inheritance_marks(dir, parent, child, rules, |sd| {
-            insert_deny(h, sd, true, true, rules, access)
-        });
-    }
-    insert_deny(
-        h,
-        child.ptr,
-        false,
-        sd_dacl_auto_inherited(child)?,
-        rules,
-        access,
-    )
-}
-
-#[derive(Debug)]
-pub(crate) struct ExplicitAllow;
-impl std::fmt::Display for ExplicitAllow {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("명시적 허용이 상속 거부보다 우선함")
-    }
-}
-impl std::error::Error for ExplicitAllow {}
-
-fn insert_deny(
-    h: HANDLE,
-    sd: PSECURITY_DESCRIPTOR,
-    dir: bool,
-    auto: bool,
-    rules: &[AceView],
-    access: &SandboxAccess,
-) -> Result<()> {
-    let acl = descriptor_acl(sd)?;
-    let direct = access.may_access(sd, rules, false)?;
-    if direct
-        && !rules
-            .iter()
-            .all(|r| crate::persist::is_session_deny_sid(&r.sid))
-    {
-        bail!(ExplicitAllow);
-    }
-    let flags = (if direct { 0 } else { INHERITED_ACE }) | if dir { OICI.0 as u8 } else { 0 };
-    let mut first_inherited = None;
-    let mut index = 0;
-    let mut found = 0;
-    let mut correct = true;
-    let mut explicit_size = 0;
-    let mut explicit = Vec::new();
-    let kept = filter_aces(acl, |hdr, bytes| {
-        let pos = index;
-        index += 1;
-        if !direct && hdr.AceFlags & INHERITED_ACE == 0 {
-            // The conflicting allow may have disappeared since the
-            // previous walk. Replace our explicit session deny, not both.
-            if u32::from(hdr.AceType) == ACCESS_DENIED_ACE_TYPE
-                && let Some(a) = ace_view(hdr, bytes)
-                && crate::persist::is_session_deny_sid(&a.sid)
-                && rules.iter().any(|r| r.sid == a.sid && r.mask == a.mask)
-            {
-                correct = false;
-                return false;
-            }
-            if first_inherited.is_some() {
-                correct = false;
-            }
-            explicit.push((bytes.as_ptr().cast(), hdr.AceSize));
-            explicit_size += bytes.len();
-            return false;
-        }
-        let first = *first_inherited.get_or_insert(pos);
-        if u32::from(hdr.AceType) == ACCESS_DENIED_ACE_TYPE
-            && let Some(a) = ace_view(hdr, bytes)
-            && let Some(which) = rules
-                .iter()
-                .position(|r| r.sid == a.sid && r.mask == a.mask)
-        {
-            correct &= which == found && pos == first + found && hdr.AceFlags == flags;
-            found += 1;
-            return false;
-        }
-        true
-    })?;
-    if correct && found == rules.len() {
-        return Ok(());
-    }
-    let sids = rules
-        .iter()
-        .map(|r| LocalPsid::from_string(&r.sid))
-        .collect::<Result<Vec<_>>>()?;
-    let denies = rules
-        .iter()
-        .zip(&sids)
-        .map(|(r, s)| NewAce::Deny(s.as_psid(), r.mask, ACE_FLAGS(u32::from(flags))))
-        .collect::<Vec<_>>();
-    let own = (explicit, explicit_size, kept.2);
-    let new = rebuild_acl_seq(
-        kept.2,
-        &[
-            AclPart::Kept(&own),
-            AclPart::New(&denies),
-            AclPart::Kept(&kept),
-        ],
-    )?;
-    set_local_acl(h, &new, false, auto, None)
 }
 
 // Use the same Windows calculation as a grant on ordinary descendants.
@@ -1147,19 +924,15 @@ pub(crate) fn remove_inherited(
     let has_cap = entries
         .iter()
         .any(|a| crate::persist::is_capability_sid(&a.sid) && rules.iter().any(|r| r.sid == a.sid));
-    let matches = |a: &AceView, r: &AceView| {
-        let unique = crate::persist::is_capability_sid(&a.sid)
-            || crate::persist::is_session_deny_sid(&a.sid);
-        a.sid == r.sid
-            && a.deny == r.deny
-            && (unique || (a.inherited && (a.deny || has_cap) && r.mask == a.mask))
-    };
-    if !entries.iter().any(|a| rules.iter().any(|r| matches(a, r))) {
+    if !has_cap {
         return Ok(());
     }
-    // A deny is a local insertion, not an inherited grant. Undo just
-    // that insertion: a private parent may pass down no ACL at all.
-    if has_cap && !protected && !isolated {
+    let matches = |a: &AceView, r: &AceView| {
+        !a.deny
+            && a.sid == r.sid
+            && (crate::persist::is_capability_sid(&a.sid) || (a.inherited && r.mask == a.mask))
+    };
+    if !protected && !isolated {
         // A previously protected copy can be explicit even after
         // inheritance is re-enabled. Omit that unique SID in the input.
         return inherit_without(h, dir, parent, child.ptr, rules);
@@ -1168,7 +941,7 @@ pub(crate) fn remove_inherited(
     // A grant may have subsumed a narrower inherited right (e.g.
     // WRITE_DAC). A separate full-control ACE does not justify keeping
     // the grant as well. Match whole ACEs, consuming each copy once.
-    let mut original = if has_cap && !protected {
+    let mut original = if !protected {
         with_inheritance(dir, parent, child.ptr, &[], |sd| {
             ace_views(descriptor_acl(sd)?)
         })?
@@ -1195,7 +968,7 @@ pub(crate) fn remove_inherited(
                 .position(|(i, r)| !removed[i] && matches(&a, r))
         {
             removed[i] = true;
-            if a.deny || crate::persist::is_capability_sid(&a.sid) {
+            if crate::persist::is_capability_sid(&a.sid) {
                 return false;
             }
             let Some(pos) = original.iter().position(|b| {
@@ -1828,72 +1601,9 @@ fn apply_sandbox_aces_how(
         )
     };
     let target = DaclTarget::Path(canonical_path);
-    let result = if how == Commit::IfChanged {
-        apply_session_aces(target, sandbox_sid, set, compose)
-    } else {
-        commit_dacl(target, how, compose)
-    };
-    result
+    commit_dacl(target, how, compose)
         .map(|_| ())
         .with_context(|| format!("recompose '{canonical_path}'"))
-}
-
-// Read-deny targets outside a persistent root are held by the session.
-// Never let a file-provider propagation skip an unprotected alias, or
-// silently pass an inheritance boundary inside a denied directory.
-fn apply_session_aces(
-    target: DaclTarget<'_>,
-    sid: &str,
-    set: SbAceSet,
-    compose: impl Fn(*const ACL) -> Result<BuiltAcl>,
-) -> Result<Written> {
-    use crate::persist::{Propagation, Walk};
-    let path = target.label();
-    let (expected, _, dir) = crate::path_id::capture_id_and_links(path)?;
-    if !dir {
-        // A file has no children. Its own ACL is shared by every name.
-        return commit_checked(target, Commit::IfChanged, Propagate::Local, compose);
-    }
-    let prior: Vec<_> = read_aces_at(target)?
-        .into_iter()
-        .filter(|a| {
-            a.sid == sid
-                && !a.inherited
-                && a.deny
-                && a.flags != 0
-                && (a.mask == DenyMask::ReadDeny.bits() || a.mask == DenyMask::WriteDeny.bits())
-        })
-        .collect();
-    if prior.is_empty() && set.deny.is_none() {
-        return commit_dacl(target, Commit::IfChanged, compose);
-    }
-    let (h, actual, _) =
-        crate::profile::open_grant_object(path, Mask::OWNER_IMPLICIT.bits(), true)?;
-    if actual != expected {
-        bail!("deny target changed: '{path}'")
-    }
-    let desired: Vec<_> = set
-        .deny
-        .into_iter()
-        .map(|d| AceView::explicit(true, sid, d.bits(), OICI))
-        .collect();
-    let obsolete: Vec<_> = prior.into_iter().filter(|a| !desired.contains(a)).collect();
-    let mut report = Propagation::default();
-    // Leave the parent deny as the retry witness until all copies are gone.
-    if !obsolete.is_empty() {
-        report.walk(h.raw(), path, Walk::Remove(&obsolete));
-        report.check_since(0)?;
-    }
-    let written = commit_checked(
-        DaclTarget::Handle(h.raw(), path),
-        Commit::IfChanged,
-        Propagate::ByHandle,
-        compose,
-    )?;
-    if !desired.is_empty() {
-        report.walk(h.raw(), path, Walk::Deny(&desired));
-    }
-    Ok(written)
 }
 
 /// Whether `canonical_path` carries an EXPLICIT `(OI)(CI)` deny ACE
@@ -2368,17 +2078,7 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
         _ => bail!("unknown access entry {kind}"),
     };
     let trustee = LocalPsid::from_string(sid)?;
-    let (h, walk) = if kind == "session_write" {
-        let (id, _, dir) = crate::path_id::capture_id_and_links(path)?;
-        let (h, actual, _) =
-            crate::profile::open_grant_object(path, Mask::OWNER_IMPLICIT.bits(), dir)?;
-        if id != actual {
-            bail!("denyWrite target changed: '{path}'")
-        }
-        (h, dir)
-    } else {
-        (open_to_write_dacl(path)?, false)
-    };
+    let h = open_to_write_dacl(path)?;
     let mut head = Vec::new();
     let mut tail = Vec::new();
     if add && deny {
@@ -2387,8 +2087,8 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
     if add && !deny {
         tail.push(NewAce::Allow(trustee.as_psid(), mask, flags));
     }
-    let (how, mode) = if walk {
-        (Commit::Walk, Propagate::ByHandle)
+    let (how, mode) = if kind == "session_write" {
+        (Commit::Walk, Propagate::System)
     } else {
         (Commit::IfChanged, Propagate::Local)
     };
@@ -2407,21 +2107,6 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
         })?;
         rebuild_acl(kept.2, &head, &kept, &tail)
     })?;
-    if walk {
-        use crate::persist::{Propagation, Walk};
-        let mut report = Propagation::default();
-        let rules = [AceView::explicit(true, sid, mask, OICI)];
-        report.walk(
-            h.raw(),
-            path,
-            if add {
-                Walk::Deny(&rules)
-            } else {
-                Walk::Remove(&rules)
-            },
-        );
-        report.check_since(0)?;
-    }
     Ok(())
 }
 

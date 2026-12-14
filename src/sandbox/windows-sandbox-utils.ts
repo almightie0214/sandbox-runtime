@@ -611,8 +611,8 @@ export interface WindowsSandboxParams {
    * `(D;OICI;FA;;;<sb-SID>)` ACE under the `srt-win exec`
    * process's own PID and released after the child exits. Same
    * disk-first chokepoint as the session-level
-   * {@link stampWindowsAcl}. Unreachable deny targets generate
-   * warnings. Invalid inputs and failed cleanup still surface errors.
+   * {@link stampWindowsAcl}; same fail-closed semantics (exec
+   * fails if any path cannot be stamped).
    *
    * Normalized concrete paths — globs expanded by the caller via
    * {@link expandWindowsFsPaths}, the same as session-level.
@@ -934,7 +934,6 @@ function describeWindowsHolder(h: {
     case 'deny':
     case 'deny_fdc':
     case 'deny_delete':
-    case 'deny_satisfied':
       return `${who} holds a session deny on ${at}`
     default:
       return `${who} holds ${String(h.kind)} on ${at}`
@@ -2712,8 +2711,8 @@ export function uninstallWindowsSandbox(
  *
  * **UNC exception:** a `\\server\share\…` **literal** passes through
  * raw in BOTH modes (no existence probe — see {@link isUncPath});
- * `srt-win` soft-drops a missing UNC deny target rather than
- * materializing a placeholder chain on an SMB share. A UNC **glob**
+ * `srt-win` reports a missing UNC deny target as an error without
+ * creating a placeholder chain on an SMB share. A UNC **glob**
  * still walks the share (user-trusted).
  *
  * `[` and `]` are characters of a name here, but the walk that expands a
@@ -3215,8 +3214,8 @@ export interface WindowsAclStampOptions {
  * rejects globs). Callers that accept globs should pre-expand via
  * {@link expandWindowsFsPaths}.
  *
- * @throws on exit ≠ 0 — including exit 2 (invalid inputs).
- *   An inaccessible ACL is a warning. srt-win stamps valid inputs before exiting
+ * @throws on exit ≠ 0 — including exit 2 (one or more inputs
+ *   skipped). srt-win stamps the resolvable inputs before exiting
  *   2, so on throw the caller should call {@link restoreWindowsAcl}
  *   to release whatever WAS stamped.
  */

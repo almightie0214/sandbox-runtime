@@ -502,60 +502,6 @@ fn write_boundary(attrs: u32, dir: bool) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn deny_open_obstacle(e: &anyhow::Error) -> Option<&'static str> {
-    use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
-    if is_access_denied(e) {
-        return Some("열 수 없는 항목");
-    }
-    let code = e
-        .root_cause()
-        .downcast_ref::<windows::core::Error>()?
-        .code();
-    (code == ERROR_SHARING_VIOLATION.into() || code == ERROR_LOCK_VIOLATION.into())
-        .then_some("다른 프로세스가 잠근 항목")
-}
-
-// Check before recording a new deny. An unreachable target must not
-// leave a fictitious holder or overwrite a previous recovery record.
-// A direct file, including a hard link, is stamped on the file itself.
-pub(crate) fn deny_obstacle(path: &str, tree: bool) -> Result<Option<&'static str>> {
-    let why = match open_no_follow(path, ACCESS_STAMP) {
-        Ok(o) => {
-            if let Some(reason) = write_boundary(o.attrs, o.is_dir) {
-                reason
-            } else if tree && o.is_dir {
-                match open_no_follow(path, ACCESS_STAMP | FILE_LIST_DIRECTORY) {
-                    Ok(_) => return Ok(None),
-                    Err(e) if is_access_denied(&e) => "하위 목록을 읽을 수 없는 폴더",
-                    Err(e) => return Err(e),
-                }
-            } else {
-                return Ok(None);
-            }
-        }
-        Err(e) if is_access_denied(&e) => {
-            if open_bare(path, READ_CONTROL).is_ok() {
-                "권한 목록을 바꿀 권리가 없는 항목"
-            } else {
-                "권한 목록을 읽을 수 없는 항목"
-            }
-        }
-        Err(e) => match deny_open_obstacle(&e) {
-            Some(why) => why,
-            None => return Err(e),
-        },
-    };
-    Ok(Some(why))
-}
-
-pub(crate) fn deny_target_available(path: &str, tree: bool) -> Result<bool> {
-    if let Some(reason) = deny_obstacle(path, tree)? {
-        crate::persist::deny_warning(reason, path);
-        return Ok(false);
-    }
-    Ok(true)
-}
-
 pub(crate) fn open_write_child(
     parent: HANDLE,
     entry: &RawEntry,
@@ -1999,18 +1945,6 @@ fn exclusion_as_it_is(path: &str, ids: &Ids, why: &str) -> Probe {
             )
         }
     }
-}
-
-/// Whether `path` is closed to the sandbox account by its own access list,
-/// so that a session read deny that cannot be written there is already
-/// satisfied. `false` whenever that cannot be established.
-pub fn closed_to_sandbox(path: &str) -> bool {
-    Ids::load().is_ok_and(|ids| {
-        matches!(
-            own_access(path, &ids),
-            Ok(Some(Access { reads: false, .. }))
-        )
-    })
 }
 
 /// Whether the object at `path` carries no entry of ours, read with
@@ -5434,6 +5368,101 @@ mod tests {
         std::fs::remove_dir(prof.join("link")).ok();
         std::fs::remove_dir(prof.join(r"Documents\inner-link")).ok();
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn session_read_denies_release_profile_files_and_holds() {
+        use crate::state_db::{KIND_DENY, KIND_GRANT, locked_for_tests};
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestSessions";
+        const USER: &str = "S-1-5-21-8-4-1-1002";
+        let db = locked_for_tests();
+        let base = scratch("read-session");
+        let prof = base.join("profile");
+        let files = [
+            ".npmrc",
+            r".bun\note.txt",
+            r".bun\sub\deep.txt",
+            r".cargo\config.toml",
+            r"AppData\Roaming\npm\tool.cmd",
+        ];
+        for f in files {
+            write(&prof, f);
+        }
+        clear_marker(KEY).unwrap();
+        let layout = Layout {
+            own_env: Vec::new(),
+            ..Layout::resolve(Some(prof.to_str().unwrap())).unwrap()
+        };
+        let store = Store {
+            conn: db.conn(),
+            key: KEY,
+        };
+        let ids = ids();
+        let report = grant(&store, &ids, &layout, Added::default(), false).unwrap();
+        assert!(report.complete, "{report:?}");
+        let marker = read_marker_at(KEY).unwrap();
+        let recorded =
+            plan::RecordedAllows::new(marker.paths.iter().map(|r| (r.path.as_str(), r.kind)));
+        let closed = prof.join(".azure");
+        std::fs::create_dir_all(&closed).unwrap();
+        let h = acl::open_to_write_dacl(closed.to_str().unwrap()).unwrap();
+        let old = acl::inheritance_sd(h.raw()).unwrap();
+        let sd = crate::util::OwnedSd::from_sddl(&format!(
+            "D:P(D;;0x1;;;OW)(A;OICI;FA;;;{})",
+            ids.real_user_sid
+        ))
+        .unwrap();
+        let set = |sd: &crate::util::OwnedSd| unsafe {
+            windows::Win32::Security::SetKernelObjectSecurity(
+                h.raw(),
+                windows::Win32::Security::DACL_SECURITY_INFORMATION,
+                sd.ptr,
+            )
+            .unwrap();
+        };
+        set(&sd);
+        let paths = files.map(|f| canon(&prof.join(f)));
+        let snapshot = || paths.each_ref().map(|p| acl::read_aces(p).unwrap());
+        let original = snapshot();
+        for entries in &original {
+            assert!(
+                entries.iter().any(|a| !a.deny && a.sid == GROUP),
+                "{entries:?}"
+            );
+        }
+        for target in ["", "AppData", ".bun", r".bun\sub", ".npmrc"] {
+            let path = canon(&prof.join(target));
+            let also: Vec<_> = recorded
+                .covered(&path, &[])
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let deny = acl::SbAce::Deny(acl::DenyMask::ReadDeny);
+            let (_, failed) = db
+                .apply_aces_and(USER, &[(path.clone(), deny)], &also)
+                .unwrap();
+            assert_eq!(failed, 0, "{target}");
+            for (p, entries) in paths.iter().zip(snapshot()) {
+                assert_eq!(
+                    entries
+                        .iter()
+                        .any(|a| a.deny && a.sid == USER && a.mask & 1 != 0),
+                    std::path::Path::new(p).starts_with(&path),
+                    "{p} {entries:?}"
+                );
+            }
+            assert_eq!(db.release_aces(USER, KIND_GRANT).unwrap().1, 0);
+            let (released, failed) = db.release_aces(USER, KIND_DENY).unwrap();
+            assert_eq!(failed, 0, "{released:?}");
+            assert!(released.iter().all(|(_, r)| !r.is_pending()));
+            assert!(crate::state_db::live_holders(&db, None).unwrap().is_empty());
+            assert_eq!(snapshot(), original, "{target}");
+        }
+        set(&old);
+        drop(h);
+        assert!(forget(&store, &ids).unwrap().failed.is_empty());
+        assert!(read_marker_at(KEY).unwrap().is_empty());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// A profile with `Documents` granted by `--include`, under `key`.

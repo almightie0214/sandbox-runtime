@@ -456,24 +456,25 @@ try {
   Restore $PID
   Write-Host 'A31(d) ok: trailing-\ ⇒ directory placeholder'
 
-  # (e) broker-unwritable deny target soft-drops (exit 0) — the
-  #     sandbox cannot create there either. Constructed: deny the
-  #     REAL user create under $Root\a31e so `create_placeholder_
-  #     chain` hits PermissionDenied even on the elevated CI
-  #     runner. `Stamp` throws on nonzero exit, so reaching the
-  #     next line is the assertion.
+  # (e) A deny cannot succeed without a target, even when the broker
+  # cannot create the missing placeholder.
   $unw = Join-Path $Root 'a31e'
   New-Item -ItemType Directory $unw | Out-Null
   $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
   $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
     $me, 'CreateFiles,CreateDirectories', 'Deny')
   $a = Get-Acl $unw; $a.AddAccessRule($rule); Set-Acl $unw $a
-  Stamp @{ denyRead = @((Join-Path $unw 'sub\token')) }
+  $j = @{ denyRead = @((Join-Path $unw 'sub\token')) } | ConvertTo-Json -Compress
+  $raw = $j | & $Exe acl stamp --holder-pid $PID --sandbox-user-sid $sbSid 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 2 -or $raw -notmatch 'cannot create deny placeholder') {
+    throw "A31(e): expected a missing deny target error, got $LASTEXITCODE $raw"
+  }
+  Restore $PID
   if (Test-Path (Join-Path $unw 'sub')) {
     throw 'A31(e): placeholder created under broker-unwritable dir'
   }
   $a.RemoveAccessRule($rule) | Out-Null; Set-Acl $unw $a
-  Write-Host 'A31(e) ok: broker-unwritable deny target soft-drops'
+  Write-Host 'A31(e) ok: uncreatable deny target reported'
 
   # ── A33: restore is refused while its holder has a grant ────────
   $d33 = Join-Path $Root 'a33'

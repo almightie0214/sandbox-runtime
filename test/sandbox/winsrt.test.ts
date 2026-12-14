@@ -9673,7 +9673,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
             held_by: [
               { pid: 7, kind: 'profile', path: '(profile)' },
               { pid: 7, kind: 'deny', path: 'C:\\work\\.env' },
-              { pid: 8, kind: 'deny_satisfied', path: 'C:\\closed' },
+              { pid: 8, kind: 'deny_fdc', path: 'C:\\closed' },
               { pid: 9, kind: 'grant', path: 'C:\\tmp\\x' },
             ],
           }),
