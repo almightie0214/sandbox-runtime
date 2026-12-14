@@ -713,23 +713,109 @@ fn set_local_acl(
     Ok(())
 }
 
+// Windows derives the inherited portion, including creator substitution,
+// generic masks and the order of ACEs from successive generations. Supply
+// only the child's explicit entries, so retries replace inherited copies.
+pub(crate) fn inheritance_sd(h: HANDLE) -> Result<OwnedSd> {
+    use windows::Win32::Security::GROUP_SECURITY_INFORMATION;
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let r = unsafe {
+        GetSecurityInfo(
+            h,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        )
+    };
+    win32_ok(r, "read stored permissions")?;
+    Ok(OwnedSd::from_raw(sd))
+}
+
+pub(crate) fn inherit(h: HANDLE, dir: bool, parent: &OwnedSd, child: &OwnedSd) -> Result<()> {
+    use windows::Win32::Security::{
+        CreatePrivateObjectSecurityEx, DestroyPrivateObjectSecurity, GENERIC_MAPPING,
+        GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
+        SEF_AVOID_OWNER_CHECK, SEF_AVOID_PRIVILEGE_CHECK, SEF_DACL_AUTO_INHERIT,
+        SetSecurityDescriptorGroup, SetSecurityDescriptorOwner,
+    };
+    use windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ.0,
+        GenericWrite: FILE_GENERIC_WRITE.0,
+        GenericExecute: FILE_GENERIC_EXECUTE.0,
+        GenericAll: FILE_ALL_ACCESS.0,
+    };
+    let mut acl = std::ptr::null_mut();
+    let mut owner = PSID::default();
+    let mut group = PSID::default();
+    let mut defaulted = Default::default();
+    let mut present = Default::default();
+    let mut explicit = SECURITY_DESCRIPTOR::default();
+    let creator = PSECURITY_DESCRIPTOR((&mut explicit as *mut SECURITY_DESCRIPTOR).cast());
+    let mut new = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the original descriptor backs both SIDs and every kept ACE.
+    // The private descriptor is released even on a failed write.
+    unsafe {
+        GetSecurityDescriptorOwner(child.ptr, &mut owner, &mut defaulted)?;
+        GetSecurityDescriptorGroup(child.ptr, &mut group, &mut defaulted)?;
+        GetSecurityDescriptorDacl(child.ptr, &mut present, &mut acl, &mut defaulted)?;
+        if acl.is_null() {
+            bail!("null DACL");
+        }
+        let own = filter_aces(acl, |header, _| header.AceFlags & INHERITED_ACE == 0)?;
+        let kept = rebuild_acl_seq(own.2, &[AclPart::Kept(&own)])?;
+        InitializeSecurityDescriptor(creator, SECURITY_DESCRIPTOR_REVISION)?;
+        SetSecurityDescriptorOwner(creator, Some(owner), false)?;
+        SetSecurityDescriptorGroup(creator, Some(group), false)?;
+        SetSecurityDescriptorDacl(creator, true, Some(kept.as_ptr()), false)?;
+        CreatePrivateObjectSecurityEx(
+            Some(parent.ptr),
+            Some(creator),
+            &mut new,
+            None,
+            dir,
+            SEF_DACL_AUTO_INHERIT | SEF_AVOID_OWNER_CHECK | SEF_AVOID_PRIVILEGE_CHECK,
+            None,
+            &mapping,
+        )
+        .context("derive inherited permissions")?;
+        let flags = SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED;
+        let result = SetSecurityDescriptorControl(new, flags, flags)
+            .and_then(|_| SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, new));
+        DestroyPrivateObjectSecurity(&raw mut new)?;
+        result.context("write inherited permissions")
+    }
+}
+
 /// Walk only when inheritance changes or a walk was requested explicitly.
 /// A failed local edit must not widen into a propagating write.
 fn commit_dacl(
     target: DaclTarget<'_>,
     how: Commit,
-    compose: impl Fn(*const ACL) -> Result<BuiltAcl>,
+    compose: impl FnOnce(*const ACL) -> Result<BuiltAcl>,
 ) -> Result<Written> {
-    commit_checked(target, how, || Ok(()), compose)
+    commit_checked(target, how, false, compose)
 }
 
 fn commit_checked(
     target: DaclTarget<'_>,
     how: Commit,
-    before_walk: impl FnOnce() -> Result<()>,
-    compose: impl Fn(*const ACL) -> Result<BuiltAcl>,
+    walk_by_handle: bool,
+    compose: impl FnOnce(*const ACL) -> Result<BuiltAcl>,
 ) -> Result<Written> {
-    let (sd, old) = target.read()?;
+    let opened;
+    let h = match target {
+        DaclTarget::Handle(h, _) => h,
+        DaclTarget::Path(p) => {
+            opened = open_to_write_dacl(p)?;
+            opened.raw()
+        }
+    };
+    let (sd, old) = handle_dacl(h, target.label(), SE_KERNEL_OBJECT)?;
     let new = compose(old)?;
     let protected = sd_dacl_protected(&sd)?;
     let before = explicit_raw(old)?;
@@ -737,37 +823,23 @@ fn commit_checked(
     if how == Commit::IfChanged && before == after {
         return Ok(Written::Unchanged);
     }
-    if how != Commit::Walk && same_inheritable(&before, &after) {
-        let opened;
-        let h = match target {
-            DaclTarget::Handle(h, _) => h,
-            DaclTarget::Path(p) => {
-                opened = open_to_write_dacl(p)?;
-                opened.raw()
-            }
-        };
-        // Recompose a local edit from the stored ACL. The file view can
-        // infer both protection and inherited ACEs on an unmarked object.
-        let (stored, raw) = handle_dacl(h, target.label(), SE_KERNEL_OBJECT)?;
-        let auto = sd_dacl_auto_inherited(&stored)?;
-        let protected = sd_dacl_protected(&stored)?;
-        let local = compose(raw)?;
-        if !same_inheritable(&explicit_raw(raw)?, &explicit_raw(local.as_ptr())?) {
-            bail!(
-                "local edit would change inheritance on '{}'",
-                target.label()
-            );
-        }
-        write_dacl_on_object(h, raw, &local, protected, auto)?;
-        let (now, _) = handle_dacl(h, target.label(), SE_KERNEL_OBJECT)?;
-        if sd_dacl_auto_inherited(&now)? != auto || sd_dacl_protected(&now)? != protected {
-            bail!("local edit changed inheritance on '{}'", target.label());
-        }
-        WRITES.with(|w| w.set((w.get().0, w.get().1 + 1)));
-        return Ok(Written::Local);
+    let walk = how == Commit::Walk || !same_inheritable(&before, &after);
+    if walk && !walk_by_handle {
+        return write_tree(target, &new, protected);
     }
-    before_walk()?;
-    write_tree(target, &new, protected)
+    let auto = sd_dacl_auto_inherited(&sd)?;
+    write_dacl_on_object(h, old, &new, protected, auto)?;
+    let (now, _) = handle_dacl(h, target.label(), SE_KERNEL_OBJECT)?;
+    if sd_dacl_auto_inherited(&now)? != auto || sd_dacl_protected(&now)? != protected {
+        bail!("local edit changed inheritance on '{}'", target.label());
+    }
+    if walk {
+        // The caller propagates on verified child handles.
+        WRITES.with(|w| w.set((w.get().0 + 1, w.get().1)));
+        return Ok(Written::Tree);
+    }
+    WRITES.with(|w| w.set((w.get().0, w.get().1 + 1)));
+    Ok(Written::Local)
 }
 
 fn write_tree(target: DaclTarget<'_>, new: &BuiltAcl, protected: bool) -> Result<Written> {
@@ -1848,7 +1920,7 @@ pub fn write_persistent_aces_at(
     want: &[AceView],
     finish_walk: bool,
 ) -> Result<Written> {
-    write_persistent_checked(target, t, want, finish_walk, || Ok(()))
+    write_persistent_checked(target, t, want, finish_walk, false)
 }
 
 pub(crate) fn write_persistent_checked(
@@ -1856,7 +1928,7 @@ pub(crate) fn write_persistent_checked(
     t: &PersistentTrustees<'_>,
     want: &[AceView],
     finish_walk: bool,
-    before_walk: impl FnOnce() -> Result<()>,
+    walk_by_handle: bool,
 ) -> Result<Written> {
     let label = target.label();
     let stays = |hdr: &ACE_HEADER, body: &[u8]| {
@@ -1896,7 +1968,7 @@ pub(crate) fn write_persistent_checked(
     } else {
         Commit::Write
     };
-    commit_checked(target, how, before_walk, compose)
+    commit_checked(target, how, walk_by_handle, compose)
         .with_context(|| format!("persistent ACEs '{label}'"))
 }
 

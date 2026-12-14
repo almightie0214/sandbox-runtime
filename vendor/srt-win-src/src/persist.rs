@@ -761,14 +761,12 @@ pub(crate) fn converge_on(
     canon: &str,
     on: Option<&OpenObject>,
 ) -> Result<bool> {
-    converge_checked(conn, ids, canon, on, || {
-        // A crash replay must not mark a previously incomplete grant done
-        // while it still needs the user's permission.
-        for warning in check_children(canon, &Default::default())? {
-            eprintln!("srt-win: WARNING: {warning}");
-        }
-        Ok(())
-    })
+    let mut warnings = Vec::new();
+    let written = converge_checked(conn, ids, canon, on, &Default::default(), &mut warnings)?;
+    for warning in warnings {
+        eprintln!("srt-win: WARNING: {}", warning.message);
+    }
+    Ok(written)
 }
 
 fn converge_checked(
@@ -776,7 +774,8 @@ fn converge_checked(
     ids: &Ids,
     canon: &str,
     on: Option<&OpenObject>,
-    before_walk: impl FnOnce() -> Result<()>,
+    excluded: &std::collections::HashSet<&str>,
+    warnings: &mut Vec<WriteWarning>,
 ) -> Result<bool> {
     let (cur, is_dir) = match on {
         Some(o) => (o.id, o.is_dir),
@@ -841,15 +840,16 @@ fn converge_checked(
     .context("record persistent write intent")?;
     // The walk is spared only where nothing handed down changes, and
     // never where the record cannot vouch that an earlier write finished.
-    let unfinished = matches!(&record, Some((_, _, 0)));
-    // Keep the root pinned during inspection. The write must never
-    // re-resolve a name after a potentially long walk.
+    let unfinished = matches!(&record, Some((_, _, done)) if *done != 1);
     let pinned;
-    let inspect = is_root && is_dir && on.is_none();
-    let target = if inspect {
-        let (handle, id, dir) =
-            crate::profile::open_grant_object(canon, acl::Mask::OWNER_IMPLICIT.bits(), false)?;
-        if id != cur || !dir {
+    let propagate = is_root && is_dir && on.is_none();
+    let target = if propagate {
+        if std::path::Path::new(canon).parent().is_none() {
+            bail!("'{canon}': 드라이브 전체에는 저장소 쓰기 권한을 부여할 수 없음");
+        }
+        let (handle, id, _) =
+            crate::profile::open_grant_object(canon, acl::Mask::OWNER_IMPLICIT.bits(), true)?;
+        if id != cur {
             bail!("'{canon}' changed before propagation");
         }
         pinned = handle;
@@ -857,18 +857,20 @@ fn converge_checked(
     } else {
         target
     };
-    let written = acl::write_persistent_checked(target, &t, &want, unfinished || same, || {
-        if inspect {
-            before_walk()?;
-            if path_id::capture_file_id(canon)? != cur {
-                bail!("'{canon}' changed during inspection");
-            }
+    let written = acl::write_persistent_checked(target, &t, &want, unfinished || same, propagate)?;
+    let start = warnings.len();
+    if propagate
+        && written == acl::Written::Tree
+        && let DaclTarget::Handle(h, _) = target
+    {
+        propagate_write(h, canon, excluded, warnings)?;
+        if path_id::capture_file_id(canon)? != cur {
+            bail!("'{canon}' changed during propagation");
         }
-        Ok(())
-    })?;
-    if inspect && path_id::capture_file_id(canon)? != cur {
-        bail!("'{canon}' changed during propagation");
     }
+    // 0 is a crashed write (replayed by any DB opener). 2 is a completed
+    // pass with omissions: retry only at the next grant for this root.
+    let done = if warnings.len() == start { 1 } else { 2 };
     if want.is_empty() {
         for left in acl::foreign_group_denies(&aces, &t) {
             eprintln!(
@@ -885,8 +887,8 @@ fn converge_checked(
         )
     } else {
         conn.execute(
-            "UPDATE persistent_writes SET done = 1 WHERE canonical_path = ?1",
-            params![canon],
+            "UPDATE persistent_writes SET done = ?2 WHERE canonical_path = ?1",
+            params![canon, done],
         )
     }
     .context("record persistent write completion")?;
@@ -1036,10 +1038,16 @@ pub(crate) fn replay_pending(conn: &Connection) {
 
 // ─── Grant ──────────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WriteWarning {
+    pub message: String,
+    pub denial: Option<DeniedPath>,
+}
+
 /// Outcome of [`apply`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Applied {
-    pub warnings: Vec<String>,
+    pub warnings: Vec<WriteWarning>,
     pub roots: usize,
     /// DACL writes that walked a tree: the system brought the
     /// inherited entries of everything below the path up to date.
@@ -1227,24 +1235,14 @@ impl std::fmt::Display for WriteDacDenied {
 impl std::error::Error for WriteDacDenied {}
 
 pub(crate) fn check_write_dac(path: &str, scope: &'static str) -> Result<()> {
-    open_for_grant(path, scope, false).map(drop)
-}
-
-fn open_for_grant(
-    path: &str,
-    scope: &'static str,
-    child: bool,
-) -> Result<(crate::util::OwnedHandle, bool)> {
-    use crate::sid::{SidExistence, sid_account_exists};
     let open = |mask| crate::profile::open_grant_object(path, mask, false);
     match open(acl::Mask::OWNER_IMPLICIT.bits()) {
-        Ok((h, _, dir)) => Ok((h, dir)),
+        Ok(_) => Ok(()),
         Err(e) if crate::profile::is_access_denied(&e) => {
             // Keep the metadata handle alive while confirming the refusal.
             // A changed identity or a redirected ancestor yields no action.
             let (target, id, _) = match open(acl::Mask::READ_CONTROL.bits()) {
                 Ok(target) => target,
-                Err(e) if child => return Err(e.context("권한 목록을 읽을 수 없음")),
                 Err(_) => open(0)?,
             };
             match open(acl::Mask::OWNER_IMPLICIT.bits()) {
@@ -1255,32 +1253,9 @@ fn open_for_grant(
             if open(0)?.1 != id {
                 bail!("'{path}' changed during the permission check");
             }
-            let target_id = format!(
-                "{:016x}:{:032x}",
-                id.volume_serial,
-                u128::from_be_bytes(id.id128)
-            );
-            let owner_sid = acl::handle_owner(target.raw()).ok();
-            let owner_mapped = match owner_sid.as_deref().map(sid_account_exists) {
-                Some(Ok(SidExistence::Mapped)) => Some(true),
-                Some(Ok(SidExistence::Unmapped)) => Some(false),
-                _ => None,
-            };
             Err(WriteDacDenied {
-                denials: vec![DeniedPath {
-                    path: path.to_owned(),
-                    owner_sid,
-                    owner_mapped,
-                    target_id,
-                    scope,
-                }],
-                problems: if child && inheritance_blocked(target.raw(), path).unwrap_or(false) {
-                    vec![format!(
-                        "'{path}': 권한 변경 권리를 받아도 상위 폴더의 쓰기 권한을 상속받지 않음"
-                    )]
-                } else {
-                    Vec::new()
-                },
+                denials: vec![denial(path, scope, target.raw(), id)],
+                problems: Vec::new(),
             }
             .into())
         }
@@ -1288,9 +1263,30 @@ fn open_for_grant(
     }
 }
 
-fn inheritance_blocked(h: windows::Win32::Foundation::HANDLE, path: &str) -> Result<bool> {
-    let (sd, _) = acl::read_handle_dacl(h, path)?;
-    acl::sd_dacl_protected(&sd)
+fn denial(
+    path: &str,
+    scope: &'static str,
+    h: windows::Win32::Foundation::HANDLE,
+    id: FileId,
+) -> DeniedPath {
+    use crate::sid::{SidExistence, sid_account_exists};
+    let owner_sid = acl::handle_owner(h).ok();
+    let owner_mapped = match owner_sid.as_deref().map(sid_account_exists) {
+        Some(Ok(SidExistence::Mapped)) => Some(true),
+        Some(Ok(SidExistence::Unmapped)) => Some(false),
+        _ => None,
+    };
+    DeniedPath {
+        path: path.to_owned(),
+        owner_sid,
+        owner_mapped,
+        scope,
+        target_id: format!(
+            "{:016x}:{:032x}",
+            id.volume_serial,
+            u128::from_be_bytes(id.id128)
+        ),
+    }
 }
 
 // Preflight only the roots. Settled grants must not enumerate children.
@@ -1306,39 +1302,83 @@ fn check_roots(create: &[String], write: &[String]) -> Result<()> {
     failures.finish()
 }
 
-// TreeSetNamedSecurityInfoW(TREE_SEC_INFO_SET) can remove protection
-// from child DACLs. Inspect only before Windows' protection-preserving
-// write. Only a confirmed WRITE_DAC refusal needs an approval action.
-fn check_children(root: &str, excluded: &std::collections::HashSet<&str>) -> Result<Vec<String>> {
-    if std::path::Path::new(root).parent().is_none() {
-        bail!("'{root}': 드라이브 전체에는 저장소 쓰기 권한을 부여할 수 없음");
-    }
-    let mut pending = crate::profile::write_children(root)?;
-    let mut failures = WriteDacDenied::default();
-    while let Some(path) = pending.pop() {
-        if excluded.contains(path.as_str()) {
-            continue;
-        }
-        let result = (|| -> Result<()> {
-            let (h, dir) = open_for_grant(&path, "allowWrite", true)?;
-            if inheritance_blocked(h.raw(), &path)? {
-                bail!("상위 폴더의 쓰기 권한을 상속받지 않음");
+// Enumerate and edit through the same directory handles. Missing children
+// have gone away; other failures affect only that entry or its subtree.
+fn propagate_write(
+    root: windows::Win32::Foundation::HANDLE,
+    path: &str,
+    excluded: &std::collections::HashSet<&str>,
+    warnings: &mut Vec<WriteWarning>,
+) -> Result<()> {
+    let mut pending = Vec::new();
+    let mut current: Option<(crate::util::OwnedHandle, String)> = None;
+    loop {
+        let (parent, base) = match &current {
+            Some((h, p)) => (h.raw(), p.as_str()),
+            None => (root, path),
+        };
+        let visit = || -> Result<_> {
+            Ok((
+                acl::inheritance_sd(parent)?,
+                crate::profile::write_children(parent)?,
+            ))
+        };
+        match visit() {
+            Err(e) => warnings.push(WriteWarning {
+                message: format!("{base} · {e:#}"),
+                denial: None,
+            }),
+            Ok((sd, entries)) => {
+                for (name, dir) in entries {
+                    let child = format!(r"{base}\{name}");
+                    if excluded.contains(child.as_str()) {
+                        continue;
+                    }
+                    let apply = || -> Result<Option<crate::util::OwnedHandle>> {
+                        let Some((h, writable)) =
+                            crate::profile::open_write_child(parent, &name, dir)?
+                        else {
+                            return Ok(None);
+                        };
+                        let stored = acl::inheritance_sd(h.raw())?;
+                        if acl::sd_dacl_protected(&stored)? {
+                            bail!("상위 폴더의 쓰기 권한을 상속받지 않음");
+                        }
+                        if !writable {
+                            let id = path_id::file_id_from_handle(h.raw())?;
+                            return Err(WriteDacDenied {
+                                denials: vec![denial(&child, "allowWrite", h.raw(), id)],
+                                problems: Vec::new(),
+                            }
+                            .into());
+                        }
+                        acl::inherit(h.raw(), dir, &sd, &stored)?;
+                        Ok(dir.then_some(h))
+                    };
+                    match apply() {
+                        Ok(Some(h)) => pending.push((h, child)),
+                        Ok(None) => (),
+                        Err(e) if path_id::is_not_found(&e) => (),
+                        Err(e) => {
+                            let denial = e
+                                .downcast_ref::<WriteDacDenied>()
+                                .and_then(|d| d.denials.first())
+                                .cloned();
+                            let message = if denial.is_some() {
+                                format!("{child} · 권한 목록을 바꿀 권리가 없음")
+                            } else {
+                                format!("{child} · {e:#}")
+                            };
+                            warnings.push(WriteWarning { message, denial });
+                        }
+                    }
+                }
             }
-            if dir {
-                pending.extend(crate::profile::write_children(&path)?);
-            }
-            Ok(())
-        })();
-        if let Err(e) = result
-            && !path_id::is_not_found(&e)
-        {
-            failures.collect(e.context(path));
         }
-    }
-    if failures.denials.is_empty() {
-        Ok(failures.problems)
-    } else {
-        Err(failures.into())
+        current = pending.pop();
+        if current.is_none() {
+            return Ok(());
+        }
     }
 }
 
@@ -1553,10 +1593,7 @@ fn apply_checked(
             if !failures.denials.is_empty() && !roots.contains(p) {
                 break;
             }
-            let result = converge_checked(conn, ids, p, None, || {
-                out.warnings.extend(check_children(p, excluded)?);
-                Ok(())
-            });
+            let result = converge_checked(conn, ids, p, None, excluded, &mut out.warnings);
             match result {
                 Err(e) if e.is::<WriteDacDenied>() => {
                     failures.collect(e);
@@ -1573,7 +1610,9 @@ fn apply_checked(
             fresh.remove(p.as_str());
         }
         if !failures.denials.is_empty() {
-            failures.problems.extend(out.warnings);
+            failures
+                .problems
+                .extend(out.warnings.into_iter().map(|w| w.message));
             return Err(failures.into());
         }
         let after = acl::write_counts();
@@ -2883,42 +2922,46 @@ mod tests {
     }
 
     #[test]
-    fn write_dac_children_are_checked_only_when_propagating() {
+    fn partial_grants_retry_only_at_the_next_grant() {
         let t = Scratch::new();
         let db = crate::state_db::locked_for_tests();
         let root = std::slice::from_ref(&t.root);
-        let apply_again = || apply(&db, &t.ids, root, &[], &[]).map(|r| r.0);
+        let apply_again = || apply(&db, &t.ids, root, &[], &[]).unwrap().0;
         let protected = format!(r"{}\private", t.root);
         std::fs::create_dir(&protected).unwrap();
-        acl::set_path_dacl_from_sddl(&protected, "D:P(A;;FA;;;S-1-3-4)", "protected child")
+        acl::set_path_dacl_from_sddl(&protected, "D:P(A;;0x1301bf;;;S-1-3-4)", "protected child")
             .unwrap();
-        let first = apply_again().unwrap();
+        let dir = format!(r"{}\existing", t.root);
+        let leaf = format!(r"{dir}\old");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&leaf, b"old").unwrap();
+        let before = stored_security(&protected);
+        let first = apply_again();
         assert_eq!(first.writes, 1);
         assert_eq!(first.warnings.len(), 1);
-        assert!(first.warnings[0].contains(&protected));
+        assert!(first.warnings[0].message.contains(&protected));
+        assert!(first.warnings[0].denial.is_none());
         assert!(acl::sd_dacl_protected(&acl::read_file_dacl(&protected).unwrap().0).unwrap());
-
-        // A later object that refuses WRITE_DAC distinguishes a skipped
-        // inspection from a walk that only skipped writing.
-        let locked = format!(r"{}\later", t.root);
-        std::fs::write(&locked, b"old").unwrap();
-        acl::set_path_dacl_from_sddl(&locked, "D:P(A;;0x1301bf;;;S-1-3-4)", "lock later").unwrap();
-        let second = apply_again().unwrap();
+        assert_eq!(write_record(db.conn(), &t.root).unwrap().unwrap().2, 2);
+        assert_eq!(stored_security(&protected), before);
+        // Let Windows itself populate matching new objects. The existing
+        // objects must get the same inherited ACEs in the same order.
+        let new_dir = format!(r"{}\new", t.root);
+        let new_leaf = format!(r"{dir}\new");
+        std::fs::create_dir(&new_dir).unwrap();
+        std::fs::write(&new_leaf, b"new").unwrap();
+        let inherited = |path: &str| {
+            let h = acl::open_to_write_dacl(path).unwrap();
+            acl::stored_aces(h.raw(), path).unwrap()
+        };
+        let expected = (inherited(&new_dir), inherited(&new_leaf));
+        assert_eq!((inherited(&dir), inherited(&leaf)), expected);
+        std::fs::remove_dir(protected).unwrap();
+        assert_eq!(apply_again().writes, 1);
+        assert_eq!((inherited(&dir), inherited(&leaf)), expected);
+        let second = apply_again();
         assert_eq!((second.writes, second.unchanged), (0, 1));
         assert!(second.warnings.is_empty());
-        mark_write_unfinished(
-            db.conn(),
-            &t.root,
-            path_id::capture_file_id(&t.root).unwrap(),
-        )
-        .unwrap();
-        let err = apply_again().unwrap_err();
-        let failed = err.downcast_ref::<WriteDacDenied>().unwrap();
-        assert_eq!(failed.denials[0].path, locked);
-        assert!(failed.problems.iter().any(|w| w.contains(&protected)));
-        assert_eq!(write_record(db.conn(), &t.root).unwrap().unwrap().2, 0);
-        std::fs::remove_file(locked).unwrap();
-        assert_eq!(apply_again().unwrap().writes, 1);
         forget(&db, &t.ids, root, false, false).unwrap();
         assert!(kept_roots(db.conn()).unwrap().is_empty());
     }

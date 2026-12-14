@@ -219,6 +219,13 @@ fn open_no_follow(path: &str, access: u32) -> Result<Opened> {
 /// always adds `SYNCHRONIZE` and `FILE_READ_ATTRIBUTES`, which an object
 /// that denies reading refuses even to its owner.
 fn open_bare(path: &str, access: u32) -> Result<OwnedHandle> {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        bail!("open '{path}': not a full path");
+    };
+    open_nt(HANDLE::default(), &format!(r"\??\{rest}"), access)
+}
+
+fn open_nt(parent: HANDLE, path: &str, access: u32) -> Result<OwnedHandle> {
     use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows::Wdk::Storage::FileSystem::NtOpenFile;
     use windows::Win32::Foundation::{
@@ -229,10 +236,16 @@ fn open_bare(path: &str, access: u32) -> Result<OwnedHandle> {
     const FILE_SHARE_ALL: u32 = 0x7;
     const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let Some(rest) = path.strip_prefix(r"\\?\") else {
-        bail!("open '{path}': not a full path");
+    const OBJ_DONT_REPARSE: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+    let (access, options) = if parent.is_invalid() {
+        (access, FILE_OPEN_FOR_BACKUP_INTENT)
+    } else {
+        // Directory enumeration uses synchronous handle I/O.
+        (access | SYNCHRONIZE, FILE_SYNCHRONOUS_IO_NONALERT)
     };
-    let mut wide: Vec<u16> = format!(r"\??\{rest}").encode_utf16().collect();
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
     let bytes = u16::try_from(wide.len() * 2).map_err(|_| anyhow!("open '{path}': too long"))?;
     let name = UNICODE_STRING {
         Length: bytes,
@@ -242,7 +255,12 @@ fn open_bare(path: &str, access: u32) -> Result<OwnedHandle> {
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         ObjectName: &name,
-        Attributes: OBJECT_ATTRIBUTE_FLAGS(OBJ_CASE_INSENSITIVE),
+        RootDirectory: parent,
+        Attributes: OBJECT_ATTRIBUTE_FLAGS(if parent.is_invalid() {
+            OBJ_CASE_INSENSITIVE
+        } else {
+            OBJ_DONT_REPARSE
+        }),
         ..Default::default()
     };
     let mut handle = HANDLE::default();
@@ -256,7 +274,7 @@ fn open_bare(path: &str, access: u32) -> Result<OwnedHandle> {
             &attributes,
             &mut status_block,
             FILE_SHARE_ALL,
-            FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+            options | FILE_OPEN_REPARSE_POINT,
         )
     };
     if status.is_err() {
@@ -463,19 +481,54 @@ pub(crate) fn create_listing(h: HANDLE) -> Result<Vec<(String, i64, bool)>> {
         .collect()
 }
 
-// Only enumerate plain directories reached by their verified final names.
-// Excluded subtrees and reparse points are not part of a write grant.
-pub(crate) fn write_children(path: &str) -> Result<Vec<String>> {
-    let o = open_no_follow(path, ACCESS_LIST)?;
-    verify_location(&o, path)?;
-    if !o.is_dir || skip_reason(o.attrs, true).is_some() {
-        bail!("cannot inspect write directory '{path}'");
-    }
-    Ok(list_dir(o.h.raw())?
+// Only pass names from the directory handle, never a reconstructed path.
+pub(crate) fn write_children(h: HANDLE) -> Result<Vec<(String, bool)>> {
+    Ok(list_dir(h)?
         .into_iter()
         .filter(|e| e.skip.is_none())
-        .map(|e| format!(r"{}\{}", path.trim_end_matches('\\'), e.name.long))
+        .map(|e| (e.name.long, e.is_dir))
         .collect())
+}
+
+pub(crate) fn open_write_child(
+    parent: HANDLE,
+    name: &str,
+    dir: bool,
+) -> Result<Option<(OwnedHandle, bool)>> {
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let access = ACCESS_STAMP | if dir { FILE_LIST_DIRECTORY } else { 0 };
+    let open = |mask| open_nt(parent, name, mask);
+    let (h, writable) = match open(access) {
+        Ok(h) => (h, true),
+        Err(e) if is_access_denied(&e) => {
+            // Distinguish a directory listing refusal from a WRITE_DAC refusal.
+            match if dir { open(ACCESS_STAMP) } else { Err(e) } {
+                Ok(h) => (h, true),
+                Err(e) if is_access_denied(&e) => (
+                    open(READ_CONTROL | FILE_READ_ATTRIBUTES)
+                        .context("권한 목록을 읽을 수 없음")?,
+                    false,
+                ),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(h.raw(), &mut info) }?;
+    let is_dir = info.dwFileAttributes & ATTR_DIRECTORY != 0;
+    if skip_reason(info.dwFileAttributes, is_dir).is_some() {
+        return Ok(None);
+    }
+    if is_dir != dir {
+        bail!("항목 종류가 바뀜");
+    }
+    if !dir && info.nNumberOfLinks != 1 {
+        bail!("이름이 여럿인 파일이라 권한을 바꾸지 않음");
+    }
+    Ok(Some((h, writable)))
 }
 
 pub(crate) fn open_create_object(

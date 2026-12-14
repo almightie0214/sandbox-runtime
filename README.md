@@ -12,10 +12,12 @@ A lightweight sandboxing tool for enforcing filesystem and network restrictions 
 
 ## Installation
 
-[배포 파일](https://github.com/almightie0214/sandbox-runtime/releases/download/v0.0.83-theora.4/almightie0214-sandbox-runtime-0.0.83-theora.4.tgz)을 내려받은 폴더에서 실행합니다.
+Theora의 자동 검사와 설치 안내가 이 판을 참조하기 전에 아래 배포 파일을 먼저 공개해야 합니다. Windows에서 저장소의 하위 항목에만 쓰기 제한이 있으면 나머지 범위로 시작합니다. `acl grant --persistent`는 표준 출력에 항상 `warnings` 배열을 반환합니다. 맨 위 대상의 권한 변경 권리가 부족하면 종료 코드 27과 함께 표준 출력에 `denials`와 `problems`를 반환합니다.
+
+[배포 파일](https://github.com/almightie0214/sandbox-runtime/releases/download/v0.0.83-theora.5/almightie0214-sandbox-runtime-0.0.83-theora.5.tgz)을 내려받은 폴더에서 실행합니다.
 
 ```bash
-npm install -g ./almightie0214-sandbox-runtime-0.0.83-theora.4.tgz
+npm install -g ./almightie0214-sandbox-runtime-0.0.83-theora.5.tgz
 ```
 
 ## Basic Usage

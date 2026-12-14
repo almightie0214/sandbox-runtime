@@ -179,6 +179,31 @@ export type WindowsSandboxErrorCode =
    */
   | 'backend_unsupported'
 
+type DeniedPath = {
+  path: string
+  scope: 'allowCreate' | 'allowWrite'
+  ownerSid: string | null
+  targetId: string
+  ownerMapped: boolean | null
+}
+
+export type WindowsWriteWarning = {
+  message: string
+  denial: DeniedPath | null
+}
+
+function deniedPath(d: unknown): d is DeniedPath {
+  if (!d || typeof d !== 'object') return false
+  const p = d as Record<string, unknown>
+  return (
+    typeof p.path === 'string' &&
+    (p.scope === 'allowCreate' || p.scope === 'allowWrite') &&
+    typeof p.targetId === 'string' &&
+    (p.ownerSid === null || typeof p.ownerSid === 'string') &&
+    (p.ownerMapped === null || typeof p.ownerMapped === 'boolean')
+  )
+}
+
 /**
  * Error thrown by the Windows sandbox backend. Carries a stable
  * {@link WindowsSandboxErrorCode} on `.code` so callers can branch
@@ -195,13 +220,7 @@ export class WindowsSandboxError extends Error {
   readonly code: WindowsSandboxErrorCode
   readonly subcommand?: string
   readonly problems?: string[]
-  readonly denials?: {
-    path: string
-    scope: 'allowCreate' | 'allowWrite'
-    ownerSid: string | null
-    targetId: string
-    ownerMapped: boolean | null
-  }[]
+  readonly denials?: DeniedPath[]
   constructor(
     code: WindowsSandboxErrorCode,
     message: string,
@@ -3404,7 +3423,7 @@ export async function grantWindowsAclPersistent(
     denyRead: readonly string[]
     denyWrite: readonly string[]
   },
-): Promise<string[]> {
+): Promise<WindowsWriteWarning[]> {
   const holder = opts.holderPid ?? process.pid
   const stdin = JSON.stringify({
     read: opts.read,
@@ -3433,37 +3452,24 @@ export async function grantWindowsAclPersistent(
       `${r.stderr || r.stdout}`,
   )
   if (r.status !== 0) {
-    let detail = r.stderr || r.stdout
-    let denials: WindowsSandboxError['denials']
+    const detail = r.stderr || r.stdout
+    let denials: DeniedPath[] | undefined
     let problems: string[] | undefined
     if (r.status === 27) {
-      const last = detail.lastIndexOf('\n') + 1
-      // Cleanup can also exit 27 without a WRITE_DAC diagnosis.
-      if (detail[last] === '{') {
-        try {
-          const data = JSON.parse(detail.slice(last))
-          if (
-            data.code === 'acl_write_dac_denied' &&
-            Array.isArray(data.denials) &&
-            data.denials.every(
-              (d: Record<string, unknown>) =>
-                d &&
-                typeof d.path === 'string' &&
-                (d.scope === 'allowWrite' || d.scope === 'allowCreate') &&
-                typeof d.targetId === 'string' &&
-                (d.ownerSid === null || typeof d.ownerSid === 'string') &&
-                (d.ownerMapped === null || typeof d.ownerMapped === 'boolean'),
-            ) &&
-            Array.isArray(data.problems) &&
-            data.problems.every((p: unknown) => typeof p === 'string')
-          ) {
-            denials = data.denials
-            problems = data.problems
-            detail = detail.slice(0, last).trimEnd()
-          }
-        } catch {
-          // Keep the full diagnostic and the exit code on truncated output.
+      try {
+        const data = JSON.parse(r.stdout)
+        if (
+          data.code === 'acl_write_dac_denied' &&
+          Array.isArray(data.denials) &&
+          data.denials.every(deniedPath) &&
+          Array.isArray(data.problems) &&
+          data.problems.every((p: unknown) => typeof p === 'string')
+        ) {
+          denials = data.denials
+          problems = data.problems
         }
+      } catch {
+        // Retain the human diagnostic if the helper output was interrupted.
       }
     }
     throw new WindowsSandboxError(
@@ -3476,12 +3482,19 @@ export async function grantWindowsAclPersistent(
       problems,
     )
   }
-  if (!r.stdout) return []
   const { warnings } = parseSrtWinJson<{ warnings: unknown }>(
     ['acl', 'grant'],
     r,
   )
-  if (!Array.isArray(warnings) || warnings.some(w => typeof w !== 'string')) {
+  if (
+    !Array.isArray(warnings) ||
+    warnings.some(
+      w =>
+        !w ||
+        typeof w.message !== 'string' ||
+        (w.denial !== null && !deniedPath(w.denial)),
+    )
+  ) {
     throw new WindowsSandboxError(
       'srt_win_bad_json',
       'srt-win acl grant: invalid warnings',

@@ -159,7 +159,8 @@ CREATE TABLE IF NOT EXISTS persistent_denies (
 -- ACE list the write was for, `done` is 0 from before the DACL write
 -- until it returned. A session start skips the write only on a row
 -- with `done = 1` for the same list and file id; crash recovery
--- replays a row left at 0.
+-- replays a row left at 0. A partial propagation (2) is retried at
+-- the next grant, where the caller can report remaining warnings.
 CREATE TABLE IF NOT EXISTS persistent_writes (
   canonical_path TEXT PRIMARY KEY,
   file_id        BLOB NOT NULL,

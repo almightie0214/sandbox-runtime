@@ -85,19 +85,17 @@ where
     }
     match run(Cli::parse_from(&args), &args) {
         Ok(()) => 0,
-        Err(e)
-            if e.is::<srt_win::persist::WriteDacDenied>()
-                || e.is::<srt_win::create::CleanupAccessDenied>() =>
-        {
+        Err(e) if e.is::<srt_win::persist::WriteDacDenied>() => {
             eprintln!("srt-win: error: {e:#}");
-            if let Some(denials) = e.downcast_ref::<srt_win::persist::WriteDacDenied>() {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({
-                        "code": "acl_write_dac_denied", "denials": denials.denials, "problems":denials.problems,
-                    })
-                );
-            }
+            let report = e
+                .downcast_ref::<srt_win::persist::WriteDacDenied>()
+                .unwrap();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "code":"acl_write_dac_denied", "denials":report.denials, "problems":report.problems,
+                })
+            );
             srt_win::persist::EXIT_WRITE_DAC_DENIED
         }
         // Kept out by a profile grant or forget in progress: its own
@@ -2284,9 +2282,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             } = at;
             let fresh = witnesses.iter().filter(|w| !w.already).count();
             if let Some(k) = kept {
-                if !k.warnings.is_empty() {
-                    println!("{}", serde_json::json!({"warnings":k.warnings}));
-                }
+                println!("{}", serde_json::json!({"warnings":k.warnings}));
                 // `DACL write(s)` counts tree walks: 0 once every root is
                 // granted. Object-only writes are counted apart.
                 eprintln!(
@@ -2439,8 +2435,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     .iter()
                     .map(|(path, result)| {
                         let mut entry = serde_json::json!({"path":path, "status": result.as_str()});
-                        if let persist::Forgot::Failed(reason, _) = result {
+                        if let persist::Forgot::Failed(reason, report) = result {
                             entry["reason"] = serde_json::json!(reason);
+                            if let Some(report) = report {
+                                entry["denials"] = serde_json::json!(report.denials);
+                                entry["problems"] = serde_json::json!(report.problems);
+                            }
                         }
                         entry
                     })
@@ -2458,6 +2458,11 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     }
                 }
                 if !report.denials.is_empty() {
+                    // --json already wrote one complete result array, including the denials.
+                    if json {
+                        eprintln!("srt-win: error: {report}");
+                        std::process::exit(persist::EXIT_WRITE_DAC_DENIED);
+                    }
                     return Err(anyhow::Error::new(report).context(format!(
                         "acl forget: {failed} persistent grant(s) could not be removed"
                     )));
