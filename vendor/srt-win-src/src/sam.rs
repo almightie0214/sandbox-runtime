@@ -127,3 +127,48 @@ pub fn is_member_of(group_sid: &str, member_sid: &str) -> Result<bool> {
     }
     Ok(found)
 }
+
+// Query the local account without logging it on or using any credential.
+pub(crate) fn local_group_sids(user_sid: &str) -> Result<Vec<String>> {
+    use windows::Win32::NetworkManagement::NetManagement::{
+        LG_INCLUDE_INDIRECT, LOCALGROUP_USERS_INFO_0, NetUserGetLocalGroups,
+    };
+    let user = wstr(&sid::lookup_account_name(user_sid)?);
+    let mut buf = std::ptr::null_mut();
+    let mut count = 0;
+    let mut total = 0;
+    let rc = unsafe {
+        NetUserGetLocalGroups(
+            PCWSTR::null(),
+            pcwstr(&user),
+            0,
+            LG_INCLUDE_INDIRECT,
+            &mut buf,
+            u32::MAX,
+            &mut count,
+            &mut total,
+        )
+    };
+    let result = (|| {
+        if rc != 0 || count != total || (count != 0 && buf.is_null()) {
+            return Err(anyhow!("NetUserGetLocalGroups: {rc} ({count}/{total})"));
+        }
+        let mut groups = Vec::new();
+        for i in 0..count as usize {
+            // SAFETY: level zero returns count names backed by buf.
+            let group = unsafe {
+                (*buf.cast::<LOCALGROUP_USERS_INFO_0>().add(i))
+                    .lgrui0_name
+                    .to_string()
+            }?;
+            groups.push(sid::lookup_account_sid(&group)?);
+        }
+        Ok(groups)
+    })();
+    if !buf.is_null() {
+        unsafe {
+            let _ = NetApiBufferFree(Some(buf.cast()));
+        };
+    }
+    result
+}

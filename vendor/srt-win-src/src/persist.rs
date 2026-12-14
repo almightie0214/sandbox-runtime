@@ -1350,6 +1350,7 @@ fn check_roots(create: &[String], write: &[String]) -> Result<()> {
 // reason and show their common location once per grant.
 #[derive(Default)]
 pub(crate) struct Propagation {
+    access: Option<acl::SandboxAccess>,
     skipped: std::collections::BTreeMap<&'static str, (usize, std::path::PathBuf)>,
     seen: std::collections::HashSet<String>,
     links: std::collections::HashSet<[u8; 24]>,
@@ -1422,10 +1423,8 @@ impl Propagation {
                 None => (root, path),
             };
             let visit = || -> Result<_> {
-                Ok((
-                    acl::inheritance_sd(parent)?,
-                    crate::profile::list_dir_raw(parent)?,
-                ))
+                let sd = acl::inheritance_sd(parent)?;
+                Ok((sd, crate::profile::list_dir_raw(parent)?))
             };
             match visit() {
                 Err(e) => self.failure(base, e),
@@ -1495,35 +1494,37 @@ impl Propagation {
             return Ok(None);
         }
         let stored = acl::inheritance_sd(h.raw())?;
-        if acl::sd_dacl_protected(&stored)? {
-            match action {
-                Walk::Grant => {
-                    self.skip("상속 차단 항목", path);
-                    return Ok(None);
-                }
-                Walk::Deny(_) if dir && acl::private_directory(h.raw(), &stored)? => {
-                    // Still inspect every descendant; it can have its own ACL.
-                    return Ok(Some(h));
-                }
-                Walk::Deny(_) => bail!("상속 차단 · 거부를 보장할 수 없음"),
-                Walk::Remove(_) => {}
+        let protected = acl::sd_dacl_protected(&stored)?;
+        match action {
+            Walk::Grant if protected => {
+                self.skip("상속 차단 항목", path);
+                return Ok(None);
             }
-        }
-        if let Walk::Remove(rules) = action {
-            // Even a protected subtree or a newly linked file can still
-            // carry our earlier grant. Change only that grant's entries.
-            acl::edit_inherited(h.raw(), sd, &stored, dir, rules, false)?;
-        } else if !writable {
-            let id = path_id::file_id_from_handle(h.raw())?;
-            self.failures.push(WriteWarning {
-                message: format!("{path} · 권한 목록을 바꿀 권리가 없음"),
-                denial: Some(denial(path, "allowWrite", h.raw(), id)),
-            });
-            return Ok(None);
-        } else if let Walk::Deny(rules) = action {
-            acl::edit_inherited(h.raw(), sd, &stored, dir, rules, true)?;
-        } else {
-            acl::inherit(h.raw(), dir, sd, &stored)?;
+            Walk::Grant if !writable => {
+                let id = path_id::file_id_from_handle(h.raw())?;
+                self.failures.push(WriteWarning {
+                    message: format!("{path} · 권한 목록을 바꿀 권리가 없음"),
+                    denial: Some(denial(path, "allowWrite", h.raw(), id)),
+                });
+                return Ok(None);
+            }
+            Walk::Grant => acl::inherit(h.raw(), dir, sd, &stored)?,
+            Walk::Remove(rules) => {
+                acl::remove_inherited(h.raw(), sd, &stored, dir, shared || link, rules)?
+            }
+            Walk::Deny(rules) => {
+                if self.access.is_none() {
+                    self.access = Some(acl::SandboxAccess::load()?);
+                }
+                let access = self.access.as_ref().unwrap();
+                if protected {
+                    if !dir || !access.private_directory(h.raw(), &stored, rules)? {
+                        bail!("상속 차단 · 거부를 보장할 수 없음");
+                    }
+                } else {
+                    acl::deny_inherited(h.raw(), &stored, dir, rules, access)?;
+                }
+            }
         }
         Ok((dir && !link).then_some(h))
     }
@@ -3057,6 +3058,60 @@ mod tests {
         t.assert_empty();
     }
 
+    // Do not rely on CI's TEMP ACL. The real user already inherits
+    // full control independently of the grant's READ_CONTROL | WRITE_DAC.
+    fn inheriting_parent(t: &Scratch) {
+        acl::set_path_dacl_from_sddl(
+            &t.root,
+            &format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)", t.ids.real_user_sid),
+            "inheritable full control",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn grant_removal_restores_ordinary_descendants() {
+        let t = Scratch::new();
+        inheriting_parent(&t);
+        let db = crate::state_db::locked_for_tests();
+        let root = format!(r"{}\repo", t.root);
+        let child = format!(r"{root}\dir");
+        let file = format!(r"{child}\file");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(&file, b"data").unwrap();
+        let snapshot = || (stored_security(&child), stored_security(&file));
+        let original = snapshot();
+        for deny in [false, true] {
+            for replay in [false, true] {
+                let roots = std::slice::from_ref(&root);
+                let denies = if deny {
+                    vec![(child.clone(), SbAce::Deny(acl::DenyMask::ReadDeny))]
+                } else {
+                    vec![]
+                };
+                apply(&db, &t.ids, roots, &[], &denies).unwrap();
+                if replay {
+                    mark_write_unfinished(
+                        db.conn(),
+                        &root,
+                        path_id::capture_file_id(&root).unwrap(),
+                    )
+                    .unwrap();
+                    apply(&db, &t.ids, roots, &[], &denies).unwrap();
+                }
+                forget(&db, &t.ids, roots, false, false).unwrap();
+                assert_eq!(snapshot(), original, "deny={deny}, replay={replay}");
+            }
+        }
+        for pair in [[root.clone(), child.clone()], [child.clone(), root.clone()]] {
+            apply(&db, &t.ids, &pair, &[], &[]).unwrap();
+            for path in &pair {
+                forget(&db, &t.ids, std::slice::from_ref(path), false, false).unwrap();
+            }
+            assert_eq!(snapshot(), original, "{pair:?}");
+        }
+    }
+
     #[test]
     fn deliberate_boundaries_settle_and_nested_roots_inherit() {
         let t = Scratch::new();
@@ -3185,6 +3240,7 @@ mod tests {
     #[test]
     fn hard_link_created_after_grant_gets_the_session_deny_and_loses_the_grant() {
         let t = Scratch::new();
+        inheriting_parent(&t);
         let db = crate::state_db::locked_for_tests();
         let repo = format!(r"{}\repo", t.root);
         let dir = format!(r"{repo}\sub");
@@ -3253,13 +3309,138 @@ mod tests {
     }
 
     #[test]
+    fn private_boundary_checks_access_and_still_visits_children() {
+        let t = Scratch::new();
+        let dir = format!(r"{}\private", t.root);
+        let file = format!(r"{dir}\child");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, b"data").unwrap();
+        let session = new_session_deny_sid().unwrap();
+        let before_file = stored_security(&file);
+        let parent = acl::open_to_write_dacl(&dir).unwrap();
+        for extra in ["", "(A;;FR;;;SY)(A;OICI;FA;;;BA)"] {
+            let dacl = format!("D:P(A;;FA;;;{}){extra}", t.ids.real_user_sid);
+            let sd = crate::util::OwnedSd::from_sddl(&dacl).unwrap();
+            unsafe {
+                windows::Win32::Security::SetKernelObjectSecurity(
+                    parent.raw(),
+                    windows::Win32::Security::DACL_SECURITY_INFORMATION,
+                    sd.ptr,
+                )
+                .unwrap()
+            };
+            let before = stored_security(&dir);
+            acl::session_entry(&t.root, &session, "session_write", true).unwrap();
+            assert_eq!(stored_security(&dir), before);
+            assert!(
+                acl::read_aces(&file)
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.sid == session && a.deny)
+            );
+            acl::session_entry(&t.root, &session, "session_write", false).unwrap();
+            assert_eq!(stored_security(&file), before_file);
+            assert!(
+                !acl::read_aces(&file)
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.sid == session)
+            );
+        }
+    }
+
+    #[test]
+    fn settled_deny_checks_new_links_without_rewriting_existing_entries() {
+        use windows::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
+        let t = Scratch::new();
+        let db = crate::state_db::locked_for_tests();
+        let dir = format!(r"{}\secret", t.root);
+        std::fs::create_dir(&dir).unwrap();
+        let file = format!(r"{dir}\file");
+        std::fs::write(&file, b"old").unwrap();
+        let roots = std::slice::from_ref(&t.root);
+        let denies = [(dir.clone(), SbAce::Deny(acl::DenyMask::ReadDeny))];
+        apply(&db, &t.ids, roots, &[], &denies).unwrap();
+        let h = acl::open_to_write_dacl(&file).unwrap();
+        let saved = acl::inheritance_sd(h.raw()).unwrap();
+        // The exact canonical deny is present, but rewriting it is impossible.
+        let sd = crate::util::OwnedSd::from_sddl(&format!(
+            "D:AIAR(D;;WD;;;OW)(A;;0x1301bf;;;{})(D;ID;FA;;;{})",
+            t.ids.real_user_sid,
+            t.ids.group_sid.as_deref().unwrap()
+        ))
+        .unwrap();
+        unsafe { SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, sd.ptr).unwrap() };
+        assert!(acl::open_to_write_dacl(&file).is_err());
+        let check = apply(&db, &t.ids, roots, &[], &denies);
+        unsafe { SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, saved.ptr).unwrap() };
+        assert!(check.unwrap().0.warnings.is_empty());
+        forget(&db, &t.ids, roots, false, false).unwrap();
+    }
+
+    #[test]
+    fn inherited_deny_follows_explicit_entries_or_fails_closed() {
+        use windows::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
+        let t = Scratch::new();
+        let file = format!(r"{}\file", t.root);
+        std::fs::write(&file, b"data").unwrap();
+        let h = acl::open_to_write_dacl(&file).unwrap();
+        let session = new_session_deny_sid().unwrap();
+        let set = |extra: &str| {
+            let sd = crate::util::OwnedSd::from_sddl(&format!(
+                "D:AIAR(D;;WD;;;BG)(A;;FA;;;{}){extra}(A;ID;FR;;;AU)",
+                t.ids.real_user_sid
+            ))
+            .unwrap();
+            unsafe { SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, sd.ptr).unwrap() };
+        };
+        set("");
+        let before = stored_security(&file);
+        for _ in 0..2 {
+            acl::session_entry(&t.root, &session, "session_write", true).unwrap();
+            let entries = acl::stored_aces(h.raw(), &file).unwrap();
+            assert_eq!(entries.len(), 4);
+            assert!(entries[0].deny && !entries[0].inherited);
+            assert!(!entries[1].deny && !entries[1].inherited);
+            assert!(entries[2].deny && entries[2].inherited && entries[2].sid == session);
+            assert!(!entries[3].deny && entries[3].inherited);
+        }
+        acl::session_entry(&t.root, &session, "session_write", false).unwrap();
+        assert_eq!(before, stored_security(&file));
+        // A session SID can be removed by identity even if the deny
+        // must be explicit to precede a conflicting allow.
+        set("(A;;FW;;;BU)");
+        let before = stored_security(&file);
+        for _ in 0..2 {
+            acl::session_entry(&t.root, &session, "session_write", true).unwrap();
+            let entries = acl::stored_aces(h.raw(), &file).unwrap();
+            assert_eq!(entries.len(), 5);
+            assert!(entries[0].deny && !entries[0].inherited && entries[0].sid == session);
+        }
+        acl::session_entry(&t.root, &session, "session_write", false).unwrap();
+        assert_eq!(before, stored_security(&file));
+        let err = acl::apply_sandbox_aces_over(
+            &t.root,
+            "S-1-5-21-8-4-1-1002",
+            acl::SbAceSet {
+                deny: Some(acl::DenyMask::ReadDeny),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("명시적 허용"));
+    }
+
+    #[test]
     fn protected_descendant_blocks_deny_but_not_grant() {
         let t = Scratch::new();
         let db = crate::state_db::locked_for_tests();
         let denied = format!(r"{}\secret", t.root);
         let blocked = format!(r"{denied}\protected");
         std::fs::create_dir_all(&blocked).unwrap();
-        acl::set_path_dacl_from_sddl(&blocked, "D:P(A;;FA;;;OW)", "protected child").unwrap();
+        acl::set_path_dacl_from_sddl(&blocked, "D:P(A;;FA;;;OW)(A;;FR;;;AU)", "protected child")
+            .unwrap();
         let saved = stored_security(&blocked);
         let roots = std::slice::from_ref(&t.root);
         let error = apply(
