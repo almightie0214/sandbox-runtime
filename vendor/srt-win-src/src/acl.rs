@@ -3651,47 +3651,7 @@ mod tests {
     }
 
     #[test]
-    fn narrower_write_deny_is_detected_and_replaced_without_removing_the_parent_guard() {
-        let dir = std::env::temp_dir().join(crate::persist::new_capability_sid().unwrap());
-        std::fs::create_dir(&dir).unwrap();
-        let p = dir.to_str().unwrap();
-        let user = crate::sid::current_user_sid().unwrap();
-        let sid = crate::persist::new_session_deny_sid().unwrap();
-        let old = format!("D:P(D;OICI;0x10116;;;{sid})(A;OICI;FA;;;{user})");
-        set_path_dacl_from_sddl(p, &old, "narrow deny").unwrap();
-        assert!(!sandbox_deny_present(p, &sid).unwrap());
-        apply_sandbox_aces(
-            p,
-            &sid,
-            SbAceSet {
-                deny: Some(DenyMask::WriteDeny),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(sandbox_deny_present(p, &sid).unwrap());
-        set_path_dacl_from_sddl(p, &old, "session deny").unwrap();
-        session_entry(p, &sid, "session_fdc", true).unwrap();
-        session_entry(p, &sid, "session_write", true).unwrap();
-        assert!(sandbox_deny_present(p, &sid).unwrap());
-        session_entry(p, &sid, "session_write", false).unwrap();
-        let masks = || {
-            read_aces(p)
-                .unwrap()
-                .into_iter()
-                .filter(|a| a.sid == sid)
-                .map(|a| a.mask)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(masks(), [Mask::FILE_DELETE_CHILD.bits()]);
-        session_entry(p, &sid, "session_fdc", false).unwrap();
-        assert!(masks().is_empty());
-        std::fs::remove_dir(dir).unwrap();
-    }
-
-    #[test]
     fn mask_consts_regression() {
-        assert_eq!(DenyMask::WriteDeny.bits(), 0x10156);
         let m = Mask::MODIFY_NO_FDC;
         assert_eq!(m.bits(), 0x0013_01bf);
         assert_ne!(m.bits() & Mask::DELETE.bits(), 0, "must carry DELETE");

@@ -1126,30 +1126,6 @@ try {
   }
   Write-Host 'G3 ok: parent-FDC DENY ACE — child cannot del/ren the stamped file'
 
-  # ── G3b: parent-FDC DENY overrides BUILTIN\Users:FA on parent ────
-  # The sandbox user is a Users member; without the explicit DENY a
-  # parent with Users:(F) would give it FILE_DELETE_CHILD directly
-  # (the C:\ProgramData case). The DENY ACE is evaluated before
-  # any ALLOW, so the deny still holds.
-  $g3bDir  = Join-Path $gRoot 'g3b'
-  New-Item -ItemType Directory -Path $g3bDir | Out-Null
-  & icacls $g3bDir /grant '*S-1-5-32-545:(OI)(CI)(F)' | Out-Null
-  $g3bFile = Join-Path $g3bDir 'sec.txt'
-  'G3B' | Set-Content -Encoding ASCII $g3bFile
-  Stdin @('acl','stamp','--holder-pid',$PID,
-          '--sandbox-user-sid',$sbSid) `
-        "{`"denyRead`":[`"$($g3bFile -replace '\\','\\')`"]}"
-  $r = RExec @('--', $cmd, '/c', "del `"$g3bFile`"")
-  if (-not (Test-Path $g3bFile) -or
-      (Get-Content -Raw $g3bFile).Trim() -ne 'G3B') {
-    throw "G3b: child deleted file under Users:FA parent (DENY did not override). raw: $($r.raw)"
-  }
-  $r = RExec @('--', $cmd, '/c', "type `"$g3bFile`"")
-  if ($r.exit -eq 0 -or $r.out -match 'G3B') {
-    throw "G3b: child READ file under Users:FA parent. raw: $($r.raw)"
-  }
-  Write-Host 'G3b ok: parent-FDC DENY overrides inherited BUILTIN\Users:(F) on parent'
-
   # ── G4: broker (real user) can still read the stamped file ───────
   if ((Get-Content -Raw $secret).Trim() -ne 'SECRET') {
     throw 'G4: broker lost read on the stamped file'
@@ -1223,10 +1199,14 @@ try {
   }
   Write-Host 'G6 ok: revoke + restore remove all sb-user ACEs; child loses access'
 
-  # G7: the parent inherits Users full control from g3bDir. An empty
+  # G7: the parent inherits Users full control. An empty
   # directory ensures Delete cannot fail just because it has contents.
+  $g7Root = Join-Path $gRoot 'g7'
+  New-Item -ItemType Directory -Path $g7Root | Out-Null
+  & icacls $g7Root /grant '*S-1-5-32-545:(OI)(CI)(F)' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'G7: could not grant Users full control' }
   foreach ($policy in 'denyRead','denyWrite') {
-    $parent = Join-Path $g3bDir $policy
+    $parent = Join-Path $g7Root $policy
     $empty = Join-Path $parent 'empty'
     $blockedDir = Join-Path $parent 'blocked'
     $other = Join-Path $parent 'other'
@@ -1235,13 +1215,26 @@ try {
     $inner = Join-Path $blockedDir 'inner.txt'
     $take = Join-Path $blockedDir 'take.txt'
     $otherFile = Join-Path $other 'other.txt'
-    $file,$inner,$take,$otherFile | ForEach-Object { 'data' | Set-Content $_ }
+    $file,$inner,$take,$otherFile | ForEach-Object { 'G7-SECRET' | Set-Content -Encoding ASCII $_ }
     $original = @{}
     foreach ($path in $parent,$file,$empty,$blockedDir,$inner,$take,$other,$otherFile) {
       $original[$path] = (Get-Acl $path).Sddl
     }
+    if ($policy -eq 'denyRead') {
+      $read = @('--', $cmd, '/d', '/c', "type `"$file`"")
+      $r = RExec $read
+      if ($r.exit -ne 0 -or $r.out -notmatch 'G7-SECRET') {
+        throw "G7: expected the child to read the file before stamping. raw: $($r.raw)"
+      }
+    }
     $body = @{ $policy = @($file,$empty,$blockedDir) } | ConvertTo-Json -Compress
     Stdin @('acl','stamp','--holder-pid',$PID,'--sandbox-user-sid',$sbSid) $body
+    if ($policy -eq 'denyRead') {
+      $r = RExec $read
+      if ($r.exit -eq 0 -or $r.out -match 'G7-SECRET') {
+        throw "G7: child read the denied file under a Users full-control parent. raw: $($r.raw)"
+      }
+    }
     foreach ($path in $other,$otherFile) {
       if ((Get-Acl $path).Sddl -ne $original[$path]) {
         throw "G7: $policy changed sibling permissions on $path"
@@ -1850,4 +1843,4 @@ if ($null -ne (Get-LoopbackMode $Sublayer)) {
   throw "post-uninstall: the sublayer's loopback mode is still recorded: '$(Get-LoopbackMode $Sublayer)'"
 }
 $slRows = if ($slSkipped) { 'S4; S1-S3 SKIPPED' } else { 'S1-S4' }
-Write-Host "smoke-exec: PASS (R0b, V1/V1b/V1c/V1d, R1-R7c, R5g-R5j, R9/R9b, R11, R12, R13, R14, G1-G7/G3b, L0-L10, $slRows)"
+Write-Host "smoke-exec: PASS (R0b, V1/V1b/V1c/V1d, R1-R7c, R5g-R5j, R9/R9b, R11, R12, R13, R14, G1-G7, L0-L10, $slRows)"
