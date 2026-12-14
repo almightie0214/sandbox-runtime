@@ -159,7 +159,8 @@ CREATE TABLE IF NOT EXISTS persistent_denies (
 -- ACE list the write was for, `done` is 0 from before the DACL write
 -- until it returned. A session start skips the write only on a row
 -- with `done = 1` for the same list and file id; crash recovery
--- replays a row left at 0.
+-- replays a row left at 0. A partial propagation (2) is retried at
+-- the next grant, where the caller can report remaining warnings.
 CREATE TABLE IF NOT EXISTS persistent_writes (
   canonical_path TEXT PRIMARY KEY,
   file_id        BLOB NOT NULL,
@@ -438,8 +439,6 @@ pub fn acquire_session_lock() -> Result<impl Drop> {
     InitMutex::acquire()
 }
 
-use crate::profile::is_access_denied;
-
 /// Every holder row whose process is alive, except those of `except`.
 /// Fails if the process list cannot be read. Call under the init lock,
 /// after crash recovery.
@@ -603,14 +602,9 @@ pub const KIND_DENY: &[&str] = &[
     "deny",
     "deny_fdc",
     "deny_delete",
-    KIND_DENY_SATISFIED,
     "session_write",
     "session_fdc",
 ];
-/// A read deny that could not be written (access denied) on an object
-/// whose own access list gave the sandbox account no read at the time.
-/// No ACE and no `working_aces` row stand behind the row.
-pub const KIND_DENY_SATISFIED: &str = "deny_satisfied";
 /// Filter on `release_aces` for the grant lifecycle.
 pub const KIND_GRANT: &[&str] = &["grant", "traverse"];
 /// Holder rows with no ACE behind them: a session is running on a kept
@@ -1099,28 +1093,6 @@ impl Locked {
         Ok(())
     }
 
-    /// Record a read deny of the holder that the object's own access
-    /// list stands in for ([`KIND_DENY_SATISFIED`]).
-    fn note_satisfied_deny(&self, canon: &str) -> Result<()> {
-        delete_holder(&self.conn, Some(self.holder_pid.0 as i64), canon, "deny")?;
-        self.conn
-            .execute(
-                "DELETE FROM working_aces WHERE canonical_path = ?1 AND kind = ?2 \
-                 AND NOT EXISTS (SELECT 1 FROM ace_holders \
-                                 WHERE canonical_path = ?1 AND kind = ?2)",
-                params![canon, "deny"],
-            )
-            .context("DELETE unwritten deny")?;
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO ace_holders (canonical_path, kind, pid, want_mask) \
-                 VALUES (?1, ?2, ?3, 'denyRead')",
-                params![canon, KIND_DENY_SATISFIED, self.holder_pid.0 as i64],
-            )
-            .context("INSERT satisfied deny")?;
-        Ok(())
-    }
-
     /// A random restricting SID unique to this holder. A DENY for it
     /// does not match any other session sharing the sandbox account.
     pub fn session_writes(&self, targets: &[(String, SbAce)]) -> Result<Option<String>> {
@@ -1131,6 +1103,9 @@ impl Locked {
         if writes.is_empty() {
             return Ok(None);
         }
+        for (path, _) in &writes {
+            acl::open_to_write_dacl(path).with_context(|| format!("denyWrite '{path}'"))?;
+        }
         self.register_broker()?;
         let pid = self.holder_pid.0;
         let sid = match guard_sid(&self.conn, pid)? {
@@ -1139,10 +1114,6 @@ impl Locked {
         };
         let mut seen = std::collections::HashSet::new();
         for (p, _) in writes {
-            let (_, links, dir) = path_id::capture_id_and_links(p)?;
-            if !dir && links > 1 {
-                bail!("denyWrite '{p}' has multiple hard links");
-            }
             for (path, kind) in [
                 (Some(p.clone()), "session_write"),
                 (path_id::canonical_parent_of(p), "session_fdc"),
@@ -1345,29 +1316,13 @@ impl Locked {
         self.with_broker_registration(sandbox_sid, |db| {
             let mut witnesses = Vec::with_capacity(targets.len());
             let mut failed = 0usize;
-            let mut one = |canon: &str, ace: SbAce| -> bool {
+            let mut one = |canon: &str, ace: SbAce, covered: bool| -> bool {
                 match db.ensure_ace(canon, ace, sandbox_sid) {
                     Ok(w) => {
                         witnesses.push(w);
                         true
                     }
-                    // Access denied on an object whose own access list already gives
-                    // the sandbox account no read: the deny is satisfied, not failed.
-                    Err(e)
-                        if ace == SbAce::Deny(crate::acl::DenyMask::ReadDeny)
-                            && is_access_denied(&e)
-                            && crate::profile::closed_to_sandbox(canon) =>
-                    {
-                        eprintln!(
-                            "srt-win: '{canon}' cannot be given a read deny and is closed to \
-                             the sandbox account by its own access list"
-                        );
-                        if let Err(e) = db.note_satisfied_deny(canon) {
-                            eprintln!("srt-win: {} '{canon}': {e:#}", ace.kind());
-                            failed += 1;
-                        }
-                        false
-                    }
+                    Err(e) if covered && path_id::is_not_found(&e) => false,
                     Err(e) => {
                         eprintln!("srt-win: {} '{canon}': {e:#}", ace.kind());
                         failed += 1;
@@ -1376,37 +1331,15 @@ impl Locked {
                 }
             };
             for (canon, ace) in targets {
-                // Skip the parent-FDC ACE when the file's own
-                // Deny failed (e.g. hardlink refuse) — the batch
-                // is going to roll back anyway (`failed > 0`),
-                // and stamping the parent first just to release
-                // it in the same pass wastes a SetSecurityInfo
-                // round-trip and clutters the failure output.
-                if one(canon, *ace)
+                if one(canon, *ace, false)
                     && matches!(ace, SbAce::Deny(_) | SbAce::DenyDelete)
                     && let Some(p) = path_id::canonical_parent_of(canon)
                 {
-                    one(&p, SbAce::DenyFdc);
+                    one(&p, SbAce::DenyFdc, false);
                 }
             }
-            let read_deny = SbAce::Deny(crate::acl::DenyMask::ReadDeny);
             for canon in also {
-                match db.ensure_ace(canon, read_deny, sandbox_sid) {
-                    Ok(w) => witnesses.push(w),
-                    Err(e) if path_id::is_not_found(&e) => {}
-                    // Access denied, and the object's own access list already gives
-                    // the sandbox account no read: satisfied, not failed.
-                    Err(e) if is_access_denied(&e) && crate::profile::closed_to_sandbox(canon) => {
-                        if let Err(e) = db.note_satisfied_deny(canon) {
-                            eprintln!("srt-win: {} '{canon}': {e:#}", read_deny.kind());
-                            failed += 1;
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("srt-win: {} '{canon}': {e:#}", read_deny.kind());
-                        failed += 1;
-                    }
-                }
+                one(canon, SbAce::Deny(crate::acl::DenyMask::ReadDeny), true);
             }
             Ok((witnesses, failed))
         })
@@ -1516,24 +1449,13 @@ impl Locked {
     /// crash between leaves a row whose ACE hasn't been written —
     /// the next call re-derives and reapplies.
     fn ensure_ace(&self, canon: &str, want: SbAce, sandbox_sid: &str) -> Result<AceWitness> {
+        // An unstampable target must not leave a new hold which
+        // recovery would never be able to release.
+        if !matches!(want, SbAce::Grant(_)) {
+            acl::open_to_write_dacl(canon)?;
+        }
         let (cur_id, links, is_dir) = path_id::capture_id_and_links(canon)
             .with_context(|| format!("capture file_id+links '{canon}'"))?;
-        // Hardlink guard: NTFS hardlinks share one SD across
-        // distinct canonical paths, but `ace_holders` is
-        // PATH-keyed. A Deny on one alias is invisible to a holder
-        // of another — `release_one_ace` on the alias sees
-        // remaining=0 and recomposes the SHARED DACL without the
-        // deny while the other holder's child is still running.
-        // Refuse Deny on multi-link files; Grant is fail-open so
-        // an early release is safe, and `DenyFdc` only targets
-        // directories.
-        if matches!(want, SbAce::Deny(_)) && !is_dir && links > 1 {
-            bail!(
-                "deny refused: '{canon}' has {links} hardlink(s); \
-                 ace_holders rows are path-keyed, so releasing an \
-                 alias would prematurely strip the shared deny ACE"
-            );
-        }
         let prior: Option<Vec<u8>> = self
             .conn
             .prepare_cached(
@@ -1744,18 +1666,42 @@ impl Locked {
 /// here so a path with both a grant AND a deny (or a parent that is
 /// both granted and `deny_fdc`'d) is handled consistently.
 fn recompose_at(conn: &Connection, canon: &str, sandbox_sid: &str) -> Result<()> {
+    recompose_with_floor(
+        conn,
+        canon,
+        sandbox_sid,
+        crate::install::ambient_deny_recorded(canon),
+    )
+}
+
+fn recompose_with_floor(
+    conn: &Connection,
+    canon: &str,
+    sandbox_sid: &str,
+    ambient: bool,
+) -> Result<()> {
+    // Keep the strongest live denial across every name of this file.
+    // A release through a different name must not clear a shared denial.
+    let id = path_id::capture_file_id(canon)?;
     let rows: Vec<(String, String)> = query_vec(
         conn,
-        "SELECT kind, mask FROM working_aces \
-         WHERE canonical_path = ?1",
-        params![canon],
+        "SELECT kind, mask FROM working_aces WHERE file_id = ?1",
+        params![id.as_bytes().as_slice()],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut set = acl::SbAceSet::default();
     for (k, m) in &rows {
         match SbAce::parse(k, m)? {
-            SbAce::Grant(g) => set.grant = Some(g),
-            SbAce::Deny(d) => set.deny = Some(d),
+            SbAce::Grant(g) => {
+                if set.grant != Some(acl::GrantMask::Modify) {
+                    set.grant = Some(g);
+                }
+            }
+            SbAce::Deny(d) => {
+                if set.deny != Some(acl::DenyMask::ReadDeny) {
+                    set.deny = Some(d);
+                }
+            }
             SbAce::DenyFdc => set.deny_fdc = true,
             SbAce::DenyDelete => set.deny_delete = true,
         }
@@ -1766,7 +1712,7 @@ fn recompose_at(conn: &Connection, canon: &str, sandbox_sid: &str) -> Result<()>
     // ReadDeny wins while its row is held, and the floor returns on
     // release. The registry value is admin-written (HKLM\SOFTWARE
     // default DACL), so the list is trustworthy as read.
-    if crate::install::ambient_deny_recorded(canon) {
+    if ambient {
         set.deny.get_or_insert(acl::DenyMask::WriteDeny);
     }
     // The sandbox group, for the one place where a session's allow
@@ -2577,6 +2523,98 @@ mod tests {
     const TREE: &str = r"\\?\C:\tree";
     const SECRET: &str = r"\\?\C:\tree\secret";
     #[test]
+    fn ambient_floor_survives_partial_stamp_restore_and_crash_recovery() {
+        use windows::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
+        let base = std::env::temp_dir().join(crate::persist::new_capability_sid().unwrap());
+        let root = base.join("ProgramData");
+        let blocked = root.join("protected");
+        let blind = root.join("unreadable");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let path = path_id::canonicalize_path(root.to_str().unwrap())
+            .unwrap()
+            .0;
+        let sid = "S-1-5-21-8-4-1-1002";
+        let deny = acl::DenyMask::WriteDeny;
+        acl::apply_sandbox_aces(
+            &path,
+            sid,
+            acl::SbAceSet {
+                deny: Some(deny),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        acl::set_path_dacl_from_sddl(
+            blocked.to_str().unwrap(),
+            "D:P(A;;FA;;;OW)(A;;FR;;;AU)",
+            "boundary",
+        )
+        .unwrap();
+        let link = root.join("link");
+        let junction = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(junction.status.success());
+        std::fs::write(&blind, b"x").unwrap();
+        let blind = blind.to_str().unwrap();
+        let h = acl::open_to_write_dacl(blind).unwrap();
+        let before = acl::inheritance_sd(h.raw()).unwrap();
+        let sd = crate::util::OwnedSd::from_sddl("D:P(D;;RC;;;OW)(A;;FA;;;OW)").unwrap();
+        unsafe {
+            SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, sd.ptr).unwrap();
+        }
+        assert!(acl::read_aces(blind).is_err());
+        // The machine record is represented at the disk boundary only.
+        // Use the ordinary session database, ACL writes and releases.
+        let disk = Disk {
+            converge: |conn, p, s| recompose_with_floor(conn, p, s, p.ends_with(r"\ProgramData")),
+            alive: |_, _| false,
+            ..DISK
+        };
+        let db = locked_for_tests();
+        for crash in [false, true] {
+            let (w, failed) = db
+                .apply_aces(sid, &[(path.clone(), SbAce::Deny(deny))])
+                .unwrap();
+            assert_eq!((w.len(), failed), (2, 0));
+            if crash {
+                recover_with(db.conn(), Some(sid), &disk, false).unwrap();
+            } else {
+                for (p, k) in db.my_ace_holds(Some(KIND_DENY)).unwrap() {
+                    assert_eq!(
+                        release_hold(
+                            db.conn(),
+                            Some(db.holder_pid.0.into()),
+                            &p,
+                            &k,
+                            sid,
+                            &disk,
+                            false
+                        )
+                        .unwrap(),
+                        AceRelease::Revoked
+                    );
+                }
+                db.unregister_broker().unwrap();
+            }
+            assert_eq!(counts(db.conn()), (0, 0, 0));
+            assert!(acl::sandbox_deny_present(&path, sid).unwrap());
+        }
+        unsafe {
+            SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, before.ptr).unwrap();
+        }
+        drop(h);
+        std::fs::remove_dir(link).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn fork_session_entries_are_independent_and_do_not_list_parents() {
         with_mem_db(|db| {
             let dir = std::env::temp_dir().join(crate::persist::new_capability_sid().unwrap());
@@ -2595,6 +2633,11 @@ mod tests {
                 .find(|a| a.sid == sid)
                 .unwrap();
             assert_eq!((ace.mask, ace.flags), (0xa0, 0));
+            let alias = dir.join("alias.txt");
+            std::fs::hard_link(&file, &alias).unwrap();
+            let alias = path_id::canonicalize_path(alias.to_str().unwrap())
+                .unwrap()
+                .0;
             let target = [(path.clone(), SbAce::Deny(acl::DenyMask::WriteDeny))];
             let me = db.holder_pid;
             let own = db.session_writes(&target).unwrap().unwrap();
@@ -2605,7 +2648,10 @@ mod tests {
                 .spawn()
                 .unwrap();
             db.holder_pid = HolderPid(other.id());
-            let second = db.session_writes(&target).unwrap().unwrap();
+            let second = db
+                .session_writes(&[(alias.clone(), target[0].1)])
+                .unwrap()
+                .unwrap();
             assert_ne!(own, second);
             let entries = || acl::read_aces(&path).unwrap();
             assert!(!entries().iter().any(|a| a.sid == sid));
@@ -2619,6 +2665,16 @@ mod tests {
             db.holder_pid = me;
             assert_eq!(db.release_aces(sid, KIND_DENY).unwrap().1, 0);
             assert!(!entries().iter().any(|a| a.sid == own));
+            // Per-path rows for the shared sandbox SID must also survive
+            // dropping one of the two names.
+            let deny = SbAce::Deny(acl::DenyMask::ReadDeny);
+            db.register_broker().unwrap();
+            let _ = db.ensure_ace(&path, deny, sid).unwrap();
+            let _ = db.ensure_ace(&alias, deny, sid).unwrap();
+            db.release_one_ace(&alias, deny.kind(), sid).unwrap();
+            assert!(entries().iter().any(|a| a.deny && a.sid == sid));
+            db.release_one_ace(&path, deny.kind(), sid).unwrap();
+            assert!(!entries().iter().any(|a| a.deny && a.sid == sid));
             acl::session_entry(&parent, sid, "traverse", false).unwrap();
             std::fs::remove_dir_all(dir).unwrap();
         });
@@ -2872,46 +2928,6 @@ mod tests {
             false
         });
         assert!(gone);
-    }
-
-    /// A read deny the object's own list stands in for leaves one row
-    /// — no deny holder, nothing to take off the object — and
-    /// releasing it leaves no holder at all.
-    #[test]
-    fn a_satisfied_deny_is_released_without_a_write() {
-        with_mem_db(|db| {
-            let canon = r"\\?\C:\Users\me\AppData\Local\Closed";
-            let pid = db.holder_pid.0 as i64;
-            seed(db.conn(), pid, canon, "deny", "denyRead");
-            db.note_satisfied_deny(canon).unwrap();
-            let kinds: Vec<String> = query_vec(
-                db.conn(),
-                "SELECT kind FROM ace_holders WHERE canonical_path = ?1",
-                params![canon],
-                |r| r.get(0),
-            )
-            .unwrap();
-            assert_eq!(kinds, [KIND_DENY_SATISFIED]);
-            let working: i64 = db
-                .conn()
-                .query_row("SELECT COUNT(*) FROM working_aces", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(working, 0);
-            assert_eq!(
-                live_holders_with(db.conn(), None, |_, _| true)
-                    .unwrap()
-                    .len(),
-                1
-            );
-            let (_, failed) = db.release_aces(SID, KIND_DENY).unwrap();
-            assert_eq!(failed, 0, "nothing was written, nothing fails");
-            assert_eq!(counts(db.conn()), (0, 0, 0));
-            assert!(
-                live_holders_with(db.conn(), None, |_, _| true)
-                    .unwrap()
-                    .is_empty()
-            );
-        });
     }
 
     /// Who runs on a kept grant: live holders other than the caller,

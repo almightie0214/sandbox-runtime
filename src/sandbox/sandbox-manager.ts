@@ -110,6 +110,7 @@ import {
   type WindowsBinShell,
   type WindowsFsAccessSet,
   DEFAULT_WINDOWS_PROXY_PORT_RANGE,
+  type WindowsWriteWarning,
 } from './windows-sandbox-utils.js'
 import {
   isMxcSdkInstalled,
@@ -289,7 +290,7 @@ function assertWindowsSrtWinCapable(srtWin: SrtWinSpawn): void {
 // through the profile read grant.
 let windowsProfileRead: 'granted' | 'absent' | undefined
 // Children skipped when propagating this session's write grants.
-let windowsWriteWarnings: string[] = []
+let windowsWriteWarnings: WindowsWriteWarning[] = []
 // Windows: what the session has to tell its user about the profile
 // read grant it runs on (getWindowsProfileReadWarnings).
 let windowsProfileReadWarnings: WindowsProfileReadWarning[] = []
@@ -4129,7 +4130,6 @@ export interface ISandboxManager {
    * is absent, deny with a plain `false`.
    */
   readonly askCallbackDenyReason: true
-  readonly structuredWriteDac: true
   // Optional so downstream ISandboxManager implementers/mocks written
   // against older versions keep typechecking.
   getWindowsBackend?(): WindowsBackendSelection | undefined
@@ -4157,7 +4157,7 @@ export interface ISandboxManager {
    * entries that could not be removed. None of them is a rejection.
    */
   getWindowsProfileReadWarnings(): WindowsProfileReadWarning[]
-  getWindowsWriteWarnings(): string[]
+  getWindowsWriteWarnings(): WindowsWriteWarning[]
   /** What this `initialize()` found if it refreshed the profile read grant. */
   getWindowsProfileReadRefresh(): WindowsProfileGrantResult | undefined
   getSentinelRegistry(): SentinelRegistry
@@ -4201,7 +4201,6 @@ export const SandboxManager: ISandboxManager = {
   registerCommandNetworkLists,
   unregisterCommandNetworkLists,
   askCallbackDenyReason: true,
-  structuredWriteDac: true,
   getWindowsBackend,
   spawnSandboxed,
   cleanupAfterCommand,

@@ -219,6 +219,13 @@ fn open_no_follow(path: &str, access: u32) -> Result<Opened> {
 /// always adds `SYNCHRONIZE` and `FILE_READ_ATTRIBUTES`, which an object
 /// that denies reading refuses even to its owner.
 fn open_bare(path: &str, access: u32) -> Result<OwnedHandle> {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        bail!("open '{path}': not a full path");
+    };
+    open_nt(HANDLE::default(), &format!(r"\??\{rest}"), access)
+}
+
+fn open_nt(parent: HANDLE, path: &str, access: u32) -> Result<OwnedHandle> {
     use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows::Wdk::Storage::FileSystem::NtOpenFile;
     use windows::Win32::Foundation::{
@@ -229,10 +236,16 @@ fn open_bare(path: &str, access: u32) -> Result<OwnedHandle> {
     const FILE_SHARE_ALL: u32 = 0x7;
     const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let Some(rest) = path.strip_prefix(r"\\?\") else {
-        bail!("open '{path}': not a full path");
+    const OBJ_DONT_REPARSE: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+    let (access, options) = if parent.is_invalid() {
+        (access, FILE_OPEN_FOR_BACKUP_INTENT)
+    } else {
+        // Directory enumeration uses synchronous handle I/O.
+        (access | SYNCHRONIZE, FILE_SYNCHRONOUS_IO_NONALERT)
     };
-    let mut wide: Vec<u16> = format!(r"\??\{rest}").encode_utf16().collect();
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
     let bytes = u16::try_from(wide.len() * 2).map_err(|_| anyhow!("open '{path}': too long"))?;
     let name = UNICODE_STRING {
         Length: bytes,
@@ -242,7 +255,12 @@ fn open_bare(path: &str, access: u32) -> Result<OwnedHandle> {
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         ObjectName: &name,
-        Attributes: OBJECT_ATTRIBUTE_FLAGS(OBJ_CASE_INSENSITIVE),
+        RootDirectory: parent,
+        Attributes: OBJECT_ATTRIBUTE_FLAGS(if parent.is_invalid() {
+            OBJ_CASE_INSENSITIVE
+        } else {
+            OBJ_DONT_REPARSE
+        }),
         ..Default::default()
     };
     let mut handle = HANDLE::default();
@@ -256,7 +274,7 @@ fn open_bare(path: &str, access: u32) -> Result<OwnedHandle> {
             &attributes,
             &mut status_block,
             FILE_SHARE_ALL,
-            FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+            options | FILE_OPEN_REPARSE_POINT,
         )
     };
     if status.is_err() {
@@ -383,8 +401,8 @@ fn list_dir(h: HANDLE) -> Result<Vec<Entry>> {
 }
 
 /// One entry of a directory listing, as the directory reports it.
-struct RawEntry {
-    long: String,
+pub(crate) struct RawEntry {
+    pub(crate) long: String,
     /// `long` is the name itself, not a lossy rendering of one that is
     /// not valid Unicode.
     valid_name: bool,
@@ -394,7 +412,7 @@ struct RawEntry {
     file_id: i64,
 }
 
-fn list_dir_raw(h: HANDLE) -> Result<Vec<RawEntry>> {
+pub(crate) fn list_dir_raw(h: HANDLE) -> Result<Vec<RawEntry>> {
     use windows::Win32::Foundation::ERROR_NO_MORE_FILES;
     use windows::Win32::Storage::FileSystem::{
         FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
@@ -463,19 +481,95 @@ pub(crate) fn create_listing(h: HANDLE) -> Result<Vec<(String, i64, bool)>> {
         .collect()
 }
 
-// Only enumerate plain directories reached by their verified final names.
-// Excluded subtrees and reparse points are not part of a write grant.
-pub(crate) fn write_children(path: &str) -> Result<Vec<String>> {
-    let o = open_no_follow(path, ACCESS_LIST)?;
-    verify_location(&o, path)?;
-    if !o.is_dir || skip_reason(o.attrs, true).is_some() {
-        bail!("cannot inspect write directory '{path}'");
+pub(crate) enum WriteChild {
+    Skip(&'static str),
+    Open {
+        h: OwnedHandle,
+        dir: bool,
+        writable: bool,
+        shared: bool,
+        link: bool,
+    },
+}
+
+fn write_boundary(attrs: u32, dir: bool) -> Option<&'static str> {
+    if dir && attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0 {
+        Some("다운로드가 필요한 클라우드 폴더")
+    } else if attrs & ATTR_REPARSE_POINT != 0 {
+        Some("재해석 지점")
+    } else {
+        None
     }
-    Ok(list_dir(o.h.raw())?
-        .into_iter()
-        .filter(|e| e.skip.is_none())
-        .map(|e| format!(r"{}\{}", path.trim_end_matches('\\'), e.name.long))
-        .collect())
+}
+
+pub(crate) fn open_write_child(
+    parent: HANDLE,
+    entry: &RawEntry,
+    removing: bool,
+) -> Result<WriteChild> {
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    if !entry.valid_name {
+        return Ok(WriteChild::Skip("유효하지 않은 유니코드 이름"));
+    }
+    let name = &entry.long;
+    let dir = entry.attrs & ATTR_DIRECTORY != 0;
+    // Inspect a reparse point itself on removal, never its destination.
+    if let Some(why) = write_boundary(entry.attrs, dir)
+        && !(removing
+            && entry.attrs & ATTR_REPARSE_POINT != 0
+            && entry.attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) == 0)
+    {
+        return Ok(WriteChild::Skip(why));
+    }
+    let access = ACCESS_STAMP
+        | if dir && entry.attrs & ATTR_REPARSE_POINT == 0 {
+            FILE_LIST_DIRECTORY
+        } else {
+            0
+        };
+    let open = |mask| open_nt(parent, name, mask);
+    let (h, writable) = match open(access) {
+        Ok(h) => (h, true),
+        Err(e) if is_access_denied(&e) => {
+            // Distinguish a directory listing refusal from a WRITE_DAC refusal.
+            match if dir { open(ACCESS_STAMP) } else { Err(e) } {
+                Ok(h) => (h, true),
+                Err(e) if is_access_denied(&e) => (
+                    open(access & !WRITE_DAC)
+                        .or_else(|_| open(READ_CONTROL | FILE_READ_ATTRIBUTES))
+                        .context("권한 목록을 읽을 수 없음")?,
+                    false,
+                ),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(h.raw(), &mut info) }?;
+    let is_dir = info.dwFileAttributes & ATTR_DIRECTORY != 0;
+    let link = info.dwFileAttributes & ATTR_REPARSE_POINT != 0;
+    if let Some(why) = write_boundary(info.dwFileAttributes, is_dir)
+        && !(removing
+            && link
+            && info.dwFileAttributes
+                & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS)
+                == 0)
+    {
+        return Ok(WriteChild::Skip(why));
+    }
+    if is_dir != dir {
+        bail!("항목 종류가 바뀜");
+    }
+    Ok(WriteChild::Open {
+        h,
+        dir,
+        writable,
+        shared: !dir && info.nNumberOfLinks > 1,
+        link,
+    })
 }
 
 pub(crate) fn open_create_object(
@@ -1326,7 +1420,7 @@ pub const CAPABILITIES: &[&str] = &[
     "exec-holder",
     "profile-retry-stale",
     "allow-create",
-    "structured-write-dac",
+    "write-dac-warnings-json",
 ];
 
 /// The recorded paths that carry an allow of their own, for working
@@ -1853,18 +1947,6 @@ fn exclusion_as_it_is(path: &str, ids: &Ids, why: &str) -> Probe {
     }
 }
 
-/// Whether `path` is closed to the sandbox account by its own access list,
-/// so that a session read deny that cannot be written there is already
-/// satisfied. `false` whenever that cannot be established.
-pub fn closed_to_sandbox(path: &str) -> bool {
-    Ids::load().is_ok_and(|ids| {
-        matches!(
-            own_access(path, &ids),
-            Ok(Some(Access { reads: false, .. }))
-        )
-    })
-}
-
 /// Whether the object at `path` carries no entry of ours, read with
 /// the least access that can. `false` whenever that cannot be
 /// established.
@@ -1890,7 +1972,7 @@ const COPIES_NAMED: usize = 8;
 fn copies_beneath(dir: &str, ids: &Ids) -> Vec<String> {
     scan_copies(
         dir,
-        |a| is_group_sid(ids, &a.sid) && !a.deny,
+        |a| a.inherited && is_group_sid(ids, &a.sid) && !a.deny,
         |a| is_group_sid(ids, &a.sid),
     )
 }
@@ -1900,7 +1982,12 @@ fn copies_beneath(dir: &str, ids: &Ids) -> Vec<String> {
 pub(crate) fn write_copies_beneath(dir: &str, ids: &Ids) -> Vec<String> {
     scan_copies(
         dir,
-        |a| acl::is_persistent_ace(a, &ids.trustees()),
+        // Copying the ACL while disabling inheritance clears INHERITED_ACE
+        // but does not change a product capability's identity.
+        |a| {
+            (a.inherited || persist::is_capability_sid(&a.sid))
+                && acl::is_persistent_ace(a, &ids.trustees())
+        },
         |_| false,
     )
 }
@@ -1937,7 +2024,7 @@ fn scan_copies(
                     ) {
                         pending.push(p.clone());
                     }
-                    aces.iter().any(|a| a.inherited && matches(a))
+                    aces.iter().any(&matches)
                 }
                 Err(e) => !path_id::is_not_found(&e),
             };
@@ -4891,7 +4978,16 @@ mod tests {
     /// back as DACLs.
     #[test]
     fn grant_refresh_and_forget_on_a_profile_tree() {
+        for legacy in [false, true] {
+            check_profile_tree(legacy);
+        }
+    }
+
+    fn check_profile_tree(legacy: bool) {
         let base = scratch("grant");
+        if legacy {
+            acl::legacy_parent(base.to_str().unwrap());
+        }
         let prof = base.join("profile");
         let outside = base.join("outside");
         for f in [
@@ -5272,6 +5368,101 @@ mod tests {
         std::fs::remove_dir(prof.join("link")).ok();
         std::fs::remove_dir(prof.join(r"Documents\inner-link")).ok();
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn session_read_denies_release_profile_files_and_holds() {
+        use crate::state_db::{KIND_DENY, KIND_GRANT, locked_for_tests};
+        const KEY: &str = r"Software\theora-sandbox\ProfileGrantTestSessions";
+        const USER: &str = "S-1-5-21-8-4-1-1002";
+        let db = locked_for_tests();
+        let base = scratch("read-session");
+        let prof = base.join("profile");
+        let files = [
+            ".npmrc",
+            r".bun\note.txt",
+            r".bun\sub\deep.txt",
+            r".cargo\config.toml",
+            r"AppData\Roaming\npm\tool.cmd",
+        ];
+        for f in files {
+            write(&prof, f);
+        }
+        clear_marker(KEY).unwrap();
+        let layout = Layout {
+            own_env: Vec::new(),
+            ..Layout::resolve(Some(prof.to_str().unwrap())).unwrap()
+        };
+        let store = Store {
+            conn: db.conn(),
+            key: KEY,
+        };
+        let ids = ids();
+        let report = grant(&store, &ids, &layout, Added::default(), false).unwrap();
+        assert!(report.complete, "{report:?}");
+        let marker = read_marker_at(KEY).unwrap();
+        let recorded =
+            plan::RecordedAllows::new(marker.paths.iter().map(|r| (r.path.as_str(), r.kind)));
+        let closed = prof.join(".azure");
+        std::fs::create_dir_all(&closed).unwrap();
+        let h = acl::open_to_write_dacl(closed.to_str().unwrap()).unwrap();
+        let old = acl::inheritance_sd(h.raw()).unwrap();
+        let sd = crate::util::OwnedSd::from_sddl(&format!(
+            "D:P(D;;0x1;;;OW)(A;OICI;FA;;;{})",
+            ids.real_user_sid
+        ))
+        .unwrap();
+        let set = |sd: &crate::util::OwnedSd| unsafe {
+            windows::Win32::Security::SetKernelObjectSecurity(
+                h.raw(),
+                windows::Win32::Security::DACL_SECURITY_INFORMATION,
+                sd.ptr,
+            )
+            .unwrap();
+        };
+        set(&sd);
+        let paths = files.map(|f| canon(&prof.join(f)));
+        let snapshot = || paths.each_ref().map(|p| acl::read_aces(p).unwrap());
+        let original = snapshot();
+        for entries in &original {
+            assert!(
+                entries.iter().any(|a| !a.deny && a.sid == GROUP),
+                "{entries:?}"
+            );
+        }
+        for target in ["", "AppData", ".bun", r".bun\sub", ".npmrc"] {
+            let path = canon(&prof.join(target));
+            let also: Vec<_> = recorded
+                .covered(&path, &[])
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let deny = acl::SbAce::Deny(acl::DenyMask::ReadDeny);
+            let (_, failed) = db
+                .apply_aces_and(USER, &[(path.clone(), deny)], &also)
+                .unwrap();
+            assert_eq!(failed, 0, "{target}");
+            for (p, entries) in paths.iter().zip(snapshot()) {
+                assert_eq!(
+                    entries
+                        .iter()
+                        .any(|a| a.deny && a.sid == USER && a.mask & 1 != 0),
+                    std::path::Path::new(p).starts_with(&path),
+                    "{p} {entries:?}"
+                );
+            }
+            assert_eq!(db.release_aces(USER, KIND_GRANT).unwrap().1, 0);
+            let (released, failed) = db.release_aces(USER, KIND_DENY).unwrap();
+            assert_eq!(failed, 0, "{released:?}");
+            assert!(released.iter().all(|(_, r)| !r.is_pending()));
+            assert!(crate::state_db::live_holders(&db, None).unwrap().is_empty());
+            assert_eq!(snapshot(), original, "{target}");
+        }
+        set(&old);
+        drop(h);
+        assert!(forget(&store, &ids).unwrap().failed.is_empty());
+        assert!(read_marker_at(KEY).unwrap().is_empty());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// A profile with `Documents` granted by `--include`, under `key`.

@@ -656,8 +656,10 @@ pub(crate) fn open_to_write_dacl(path: &str) -> Result<crate::util::OwnedHandle>
     Ok(crate::util::OwnedHandle(h))
 }
 
-/// Write `explicit` plus `old`'s inherited entries on the object alone. The
-/// auto-inherited mark survives only if the descriptor also carries
+/// Write `explicit` plus `old`'s inherited entries on the object alone.
+/// A noncanonical mix is normalized to explicit entries first, followed
+/// by inherited entries in their original order.
+/// The auto-inherited mark survives only if the descriptor also carries
 /// `SE_DACL_AUTO_INHERIT_REQ`; without it the system clears the mark.
 fn write_dacl_on_object(
     h: HANDLE,
@@ -711,64 +713,360 @@ fn set_local_acl(
     Ok(())
 }
 
-/// Write `new` (the explicit entries) as `target`'s access list. On the
-/// object alone when nothing handed down changes ([`same_inheritable`]);
-/// otherwise, or if that fails or loses a mark, with the walking call.
-pub(crate) fn commit_dacl(
-    target: DaclTarget<'_>,
-    sd: &OwnedSd,
-    old: *const ACL,
-    new: &BuiltAcl,
-    how: Commit,
-) -> Result<Written> {
-    commit_checked(target, sd, old, new, how, || Ok(()))
+// Windows derives the inherited portion, including creator substitution,
+// generic masks and the order of ACEs from successive generations. Supply
+// only the child's explicit entries, so retries replace inherited copies.
+pub(crate) fn inheritance_sd(h: HANDLE) -> Result<OwnedSd> {
+    use windows::Win32::Security::GROUP_SECURITY_INFORMATION;
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let r = unsafe {
+        GetSecurityInfo(
+            h,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        )
+    };
+    win32_ok(r, "read stored permissions")?;
+    Ok(OwnedSd::from_raw(sd))
 }
 
-// Only the propagating write needs to inspect the children. A local
-// write might fall back to propagation, so decide here, not in the caller.
+fn with_inheritance<T>(
+    dir: bool,
+    parent: &OwnedSd,
+    child: PSECURITY_DESCRIPTOR,
+    removed: &[AceView],
+    apply: impl FnOnce(PSECURITY_DESCRIPTOR) -> Result<T>,
+) -> Result<T> {
+    use windows::Win32::Security::{
+        CreatePrivateObjectSecurityEx, DestroyPrivateObjectSecurity, GetSecurityDescriptorDacl,
+        GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, SEF_AVOID_OWNER_CHECK,
+        SEF_AVOID_PRIVILEGE_CHECK, SEF_DACL_AUTO_INHERIT, SetSecurityDescriptorGroup,
+        SetSecurityDescriptorOwner,
+    };
+    let mapping = file_mapping();
+    let mut acl = std::ptr::null_mut();
+    let mut owner = PSID::default();
+    let mut group = PSID::default();
+    let mut defaulted = Default::default();
+    let mut present = Default::default();
+    let mut explicit = SECURITY_DESCRIPTOR::default();
+    let creator = PSECURITY_DESCRIPTOR((&mut explicit as *mut SECURITY_DESCRIPTOR).cast());
+    let mut new = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the original descriptor backs both SIDs and every kept ACE.
+    // The private descriptor is released even on a failed write.
+    unsafe {
+        GetSecurityDescriptorOwner(child, &mut owner, &mut defaulted)?;
+        GetSecurityDescriptorGroup(child, &mut group, &mut defaulted)?;
+        GetSecurityDescriptorDacl(child, &mut present, &mut acl, &mut defaulted)?;
+        if acl.is_null() {
+            bail!("null DACL");
+        }
+        let own = filter_aces(acl, |header, body| {
+            if header.AceFlags & INHERITED_ACE != 0 {
+                return false;
+            }
+            removed.is_empty()
+                || !ace_view(header, body).is_some_and(|a| {
+                    crate::persist::is_capability_sid(&a.sid)
+                        && removed.iter().any(|r| r.sid == a.sid)
+                })
+        })?;
+        let kept = rebuild_acl_seq(own.2, &[AclPart::Kept(&own)])?;
+        InitializeSecurityDescriptor(creator, SECURITY_DESCRIPTOR_REVISION)?;
+        SetSecurityDescriptorOwner(creator, Some(owner), false)?;
+        SetSecurityDescriptorGroup(creator, Some(group), false)?;
+        SetSecurityDescriptorDacl(creator, true, Some(kept.as_ptr()), false)?;
+        CreatePrivateObjectSecurityEx(
+            Some(parent.ptr),
+            Some(creator),
+            &mut new,
+            None,
+            dir,
+            SEF_DACL_AUTO_INHERIT | SEF_AVOID_OWNER_CHECK | SEF_AVOID_PRIVILEGE_CHECK,
+            None,
+            &mapping,
+        )
+        .context("derive inherited permissions")?;
+        let result = apply(new);
+        DestroyPrivateObjectSecurity(&raw mut new)?;
+        result
+    }
+}
+
+pub(crate) fn inherit(
+    h: HANDLE,
+    dir: bool,
+    parent: &OwnedSd,
+    child: &OwnedSd,
+    grant: &[AceView],
+) -> Result<()> {
+    with_inheritance_marks(dir, parent, child, grant, |sd| {
+        inherit_without(h, dir, parent, sd, &[])
+    })
+}
+
+fn with_inheritance_marks(
+    dir: bool,
+    parent: &OwnedSd,
+    child: &OwnedSd,
+    additions: &[AceView],
+    apply: impl FnOnce(PSECURITY_DESCRIPTOR) -> Result<()>,
+) -> Result<()> {
+    if sd_dacl_auto_inherited(child)? {
+        return apply(child.ptr);
+    }
+
+    // Legacy ACEs lack INHERITED_ACE. Windows can identify the inherited
+    // block only against the parent without our additions. Derive that
+    // input even on replay, when the parent was stamped in a prior run.
+    // Only the classification uses this list. The actual inheritance is
+    // always calculated from the full, current parent.
+    use windows::Win32::Security::{
+        ConvertToAutoInheritPrivateObjectSecurity, DestroyPrivateObjectSecurity,
+    };
+    let mut pending = additions.to_vec();
+    let kept = filter_aces(descriptor_acl(parent.ptr)?, |hdr, bytes| {
+        if let Some(mut a) = ace_view(hdr, bytes) {
+            // At depth > 1 the parent's copy is itself inherited.
+            a.inherited = false;
+            if a.flags != 0
+                && let Some(i) = pending.iter().position(|g| *g == a)
+            {
+                pending.swap_remove(i);
+                return false;
+            }
+        }
+        true
+    })?;
+    let baseline = rebuild_acl_seq(kept.2, &[AclPart::Kept(&kept)])?;
+    let mut sd = SECURITY_DESCRIPTOR::default();
+    let before = PSECURITY_DESCRIPTOR((&raw mut sd).cast());
+    let mut converted = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        InitializeSecurityDescriptor(before, SECURITY_DESCRIPTOR_REVISION)?;
+        SetSecurityDescriptorDacl(before, true, Some(baseline.as_ptr()), false)?;
+        ConvertToAutoInheritPrivateObjectSecurity(
+            Some(before),
+            child.ptr,
+            &mut converted,
+            None,
+            dir,
+            &file_mapping(),
+        )?;
+        let result = apply(converted);
+        DestroyPrivateObjectSecurity(&raw mut converted)?;
+        result
+    }
+}
+
+fn inherit_without(
+    h: HANDLE,
+    dir: bool,
+    parent: &OwnedSd,
+    child: PSECURITY_DESCRIPTOR,
+    removed: &[AceView],
+) -> Result<()> {
+    with_inheritance(dir, parent, child, removed, |new| unsafe {
+        let flags = SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED;
+        SetSecurityDescriptorControl(new, flags, flags)?;
+        SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, new)
+            .context("write inherited permissions")
+    })
+}
+
+fn descriptor_acl(sd: PSECURITY_DESCRIPTOR) -> Result<*mut ACL> {
+    let mut acl = std::ptr::null_mut();
+    let mut present = Default::default();
+    let mut defaulted = Default::default();
+    unsafe {
+        windows::Win32::Security::GetSecurityDescriptorDacl(
+            sd,
+            &mut present,
+            &mut acl,
+            &mut defaulted,
+        )?
+    };
+    if acl.is_null() {
+        bail!("null DACL")
+    }
+    Ok(acl)
+}
+
+fn file_mapping() -> windows::Win32::Security::GENERIC_MAPPING {
+    use windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+    windows::Win32::Security::GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ.0,
+        GenericWrite: FILE_GENERIC_WRITE.0,
+        GenericExecute: FILE_GENERIC_EXECUTE.0,
+        GenericAll: FILE_ALL_ACCESS.0,
+    }
+}
+
+// Use the same Windows calculation as a grant on ordinary descendants.
+// On a shared file, a reparse point or an inheritance boundary, only
+// remove the product's own copies; never import another parent's ACL.
+pub(crate) fn remove_inherited(
+    h: HANDLE,
+    parent: &OwnedSd,
+    child: &OwnedSd,
+    dir: bool,
+    isolated: bool,
+    rules: &[AceView],
+) -> Result<()> {
+    let acl = descriptor_acl(child.ptr)?;
+    let protected = sd_dacl_protected(child)?;
+    let entries = ace_views(acl)?;
+    let has_cap = entries
+        .iter()
+        .any(|a| crate::persist::is_capability_sid(&a.sid) && rules.iter().any(|r| r.sid == a.sid));
+    if !has_cap {
+        return Ok(());
+    }
+    let matches = |a: &AceView, r: &AceView| {
+        !a.deny
+            && a.sid == r.sid
+            && (crate::persist::is_capability_sid(&a.sid) || (a.inherited && r.mask == a.mask))
+    };
+    if !protected && !isolated {
+        // A previously protected copy can be explicit even after
+        // inheritance is re-enabled. Omit that unique SID in the input.
+        return inherit_without(h, dir, parent, child.ptr, rules);
+    }
+
+    // A grant may have subsumed a narrower inherited right (e.g.
+    // WRITE_DAC). A separate full-control ACE does not justify keeping
+    // the grant as well. Match whole ACEs, consuming each copy once.
+    let mut original = if !protected {
+        with_inheritance(dir, parent, child.ptr, &[], |sd| {
+            ace_views(descriptor_acl(sd)?)
+        })?
+    } else {
+        Vec::new()
+    };
+    for a in &entries {
+        if a.inherited
+            && !a.deny
+            && !rules.iter().any(|r| matches(a, r))
+            && let Some(i) = original.iter().position(|b| b == a)
+        {
+            original.swap_remove(i);
+        }
+    }
+    let mut removed = vec![false; rules.len()];
+    let mut replacements = Vec::new();
+    let mut offset = size_of::<ACL>();
+    let kept = filter_aces(acl, |hdr, body| {
+        if let Some(a) = ace_view(hdr, body)
+            && let Some(i) = rules
+                .iter()
+                .enumerate()
+                .position(|(i, r)| !removed[i] && matches(&a, r))
+        {
+            removed[i] = true;
+            if crate::persist::is_capability_sid(&a.sid) {
+                return false;
+            }
+            let Some(pos) = original.iter().position(|b| {
+                b.inherited
+                    && !b.deny
+                    && b.sid == a.sid
+                    && b.flags == a.flags
+                    && b.mask & !a.mask == 0
+            }) else {
+                return false;
+            };
+            replacements.push((offset, original.swap_remove(pos).mask));
+        }
+        offset += body.len();
+        true
+    })?;
+    let mut new = rebuild_acl(kept.2, &[], &kept, &[])?;
+    for (at, mask) in replacements {
+        new.buf[at + 4..at + ACE_FIXED].copy_from_slice(&mask.to_le_bytes());
+    }
+    set_local_acl(h, &new, protected, sd_dacl_auto_inherited(child)?, None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Propagate {
+    System,
+    ByHandle,
+    Local,
+}
+
+/// Walk only when inheritance changes or a walk was requested explicitly.
+/// A failed local edit must not widen into a propagating write.
+fn commit_dacl(
+    target: DaclTarget<'_>,
+    how: Commit,
+    compose: impl Fn(*const ACL) -> Result<BuiltAcl>,
+) -> Result<Written> {
+    commit_checked(target, how, Propagate::System, compose)
+}
+
 fn commit_checked(
     target: DaclTarget<'_>,
-    sd: &OwnedSd,
-    old: *const ACL,
-    new: &BuiltAcl,
     how: Commit,
-    before_walk: impl FnOnce() -> Result<()>,
+    propagate: Propagate,
+    compose: impl Fn(*const ACL) -> Result<BuiltAcl>,
 ) -> Result<Written> {
-    let protected = sd_dacl_protected(sd)?;
+    let opened;
+    let h = match target {
+        DaclTarget::Handle(h, _) => h,
+        DaclTarget::Path(p) => {
+            opened = open_to_write_dacl(p)?;
+            opened.raw()
+        }
+    };
+    let (sd, old) = handle_dacl(h, target.label(), SE_KERNEL_OBJECT)?;
+    let new = compose(old)?;
+    let protected = sd_dacl_protected(&sd)?;
     let before = explicit_raw(old)?;
     let after = explicit_raw(new.as_ptr())?;
     if how == Commit::IfChanged && before == after {
         return Ok(Written::Unchanged);
     }
-    if how != Commit::Walk && same_inheritable(&before, &after) {
-        let auto = sd_dacl_auto_inherited(sd)?;
-        let on_object = || -> Result<bool> {
-            let opened;
-            let h = match target {
-                DaclTarget::Handle(h, _) => h,
-                DaclTarget::Path(p) => {
-                    opened = open_to_write_dacl(p)?;
-                    opened.raw()
-                }
-            };
-            write_dacl_on_object(h, old, new, protected, auto)?;
-            // Read back: the mark must be what it was.
-            let (now, _) = read_handle_dacl(h, target.label())?;
-            Ok(sd_dacl_auto_inherited(&now)? == auto && sd_dacl_protected(&now)? == protected)
-        };
-        // Could it not be done that way, or did it not leave the
-        // list's marks as they were, the walking call does both.
-        if let Ok(true) = on_object() {
-            WRITES.with(|w| w.set((w.get().0, w.get().1 + 1)));
-            return Ok(Written::Local);
-        }
+    let walk = propagate != Propagate::Local
+        && (how == Commit::Walk || !same_inheritable(&before, &after));
+    // Only a tree write switches legacy ACLs to automatic inheritance.
+    // The file provider can identify copies of the parent's ACEs before
+    // we change the list. Never submit those again as explicit ACEs.
+    let auto = sd_dacl_auto_inherited(&sd)?;
+    let (_backing, old, new) = if walk && !auto && !protected {
+        let (view, acl) = read_handle_dacl(h, target.label())?;
+        (view, acl, compose(acl)?)
+    } else {
+        (sd, old, new)
+    };
+    if walk && propagate == Propagate::System {
+        return write_tree(target, &new, protected);
     }
+    let auto = auto || walk;
+    write_dacl_on_object(h, old, &new, protected, auto)?;
+    let (now, _) = handle_dacl(h, target.label(), SE_KERNEL_OBJECT)?;
+    if sd_dacl_auto_inherited(&now)? != auto || sd_dacl_protected(&now)? != protected {
+        bail!("local edit changed inheritance on '{}'", target.label());
+    }
+    if walk {
+        // The caller propagates on verified child handles.
+        WRITES.with(|w| w.set((w.get().0 + 1, w.get().1)));
+        return Ok(Written::Tree);
+    }
+    WRITES.with(|w| w.set((w.get().0, w.get().1 + 1)));
+    Ok(Written::Local)
+}
+
+fn write_tree(target: DaclTarget<'_>, new: &BuiltAcl, protected: bool) -> Result<Written> {
     let prot = if protected {
         Protection::Protected
     } else {
         Protection::Unprotected
     };
-    before_walk()?;
     target.write(new.as_ptr(), prot)?;
     WRITES.with(|w| w.set((w.get().0 + 1, w.get().1)));
     Ok(Written::Tree)
@@ -1263,11 +1561,6 @@ fn apply_sandbox_aces_how(
     let sid = LocalPsid::from_string(sandbox_sid)
         .with_context(|| format!("parse sandbox SID '{sandbox_sid}'"))?;
     let sid_bytes = sid.as_bytes();
-    // 1. Read the current DACL and its protection state. `sd` owns
-    //    the buffer `old`/`keep` point into; it's freed after step
-    //    4's write.
-    let (sd, old) =
-        read_file_dacl(canonical_path).with_context(|| format!("recompose '{canonical_path}'"))?;
     // The surviving explicit ACEs (not inherited, not for sandbox_sid)
     // stay unmoved; the set's entries go around them.
     let (denies, allows) = set.aces(sid.as_psid());
@@ -1282,32 +1575,33 @@ fn apply_sandbox_aces_how(
         .map(LocalPsid::from_string)
         .transpose()
         .context("parse sandbox group SID")?;
-    let mut group_denies_here = false;
-    if let (Some(group), false) = (&group, allows.is_empty()) {
-        let group_bytes = group.as_bytes();
-        filter_aces(old, |hdr, body| {
-            // A deny of reading, that is: the delete-child and delete
-            // denies kept beside a root say nothing about reads.
-            let denies_read = body.len() >= 8 && body[4] & 0x1 != 0;
-            group_denies_here |= stays(hdr, body)
-                && is_deny_type(hdr)
-                && denies_read
-                && ace_sid_is(body, group_bytes);
-            false
-        })?;
-    }
-    let new = place_around(
-        old,
-        stays,
-        Placement {
-            allows_first: group_denies_here,
-        },
-        &denies,
-        &allows,
-    )?;
-    // Protection is preserved; nothing is written if no explicit entry
-    // changes ([`commit_dacl`]).
-    commit_dacl(DaclTarget::Path(canonical_path), &sd, old, &new, how)
+    let compose = |old| {
+        let mut group_denies_here = false;
+        if let (Some(group), false) = (&group, allows.is_empty()) {
+            let group_bytes = group.as_bytes();
+            filter_aces(old, |hdr, body| {
+                // A deny of reading, that is: the delete-child and delete
+                // denies kept beside a root say nothing about reads.
+                let denies_read = body.len() >= 8 && body[4] & 0x1 != 0;
+                group_denies_here |= stays(hdr, body)
+                    && is_deny_type(hdr)
+                    && denies_read
+                    && ace_sid_is(body, group_bytes);
+                false
+            })?;
+        }
+        place_around(
+            old,
+            stays,
+            Placement {
+                allows_first: group_denies_here,
+            },
+            &denies,
+            &allows,
+        )
+    };
+    let target = DaclTarget::Path(canonical_path);
+    commit_dacl(target, how, compose)
         .map(|_| ())
         .with_context(|| format!("recompose '{canonical_path}'"))
 }
@@ -1785,23 +2079,6 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
     };
     let trustee = LocalPsid::from_string(sid)?;
     let h = open_to_write_dacl(path)?;
-    let (sd, old) = if kind == "session_write" {
-        read_handle_dacl(h.raw(), path)?
-    } else {
-        handle_dacl(h.raw(), path, SE_KERNEL_OBJECT)?
-    };
-    if old.is_null() {
-        bail!("null DACL on '{path}'");
-    }
-    let kept = filter_aces(old, |hdr, body| {
-        hdr.AceFlags & INHERITED_ACE == 0
-            && !ace_view(hdr, body).is_some_and(|a| {
-                a.sid == sid
-                    && a.deny == deny
-                    && a.mask == mask
-                    && (kind == "session_write" || a.flags == 0)
-            })
-    })?;
     let mut head = Vec::new();
     let mut tail = Vec::new();
     if add && deny {
@@ -1810,24 +2087,26 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
     if add && !deny {
         tail.push(NewAce::Allow(trustee.as_psid(), mask, flags));
     }
-    let new = rebuild_acl(kept.2, &head, &kept, &tail)?;
-    if kind == "session_write" {
-        commit_dacl(
-            DaclTarget::Handle(h.raw(), path),
-            &sd,
-            old,
-            &new,
-            Commit::Walk,
-        )?;
-    } else if explicit_raw(old)? != explicit_raw(new.as_ptr())? {
-        write_dacl_on_object(
-            h.raw(),
-            old,
-            &new,
-            sd_dacl_protected(&sd)?,
-            sd_dacl_auto_inherited(&sd)?,
-        )?;
-    }
+    let (how, mode) = if kind == "session_write" {
+        (Commit::Walk, Propagate::System)
+    } else {
+        (Commit::IfChanged, Propagate::Local)
+    };
+    commit_checked(DaclTarget::Handle(h.raw(), path), how, mode, |old| {
+        if old.is_null() {
+            bail!("null DACL on '{path}'");
+        }
+        let kept = filter_aces(old, |hdr, body| {
+            hdr.AceFlags & INHERITED_ACE == 0
+                && !ace_view(hdr, body).is_some_and(|a| {
+                    a.sid == sid
+                        && a.deny == deny
+                        && a.mask == mask
+                        && (kind == "session_write" || a.flags == 0)
+                })
+        })?;
+        rebuild_acl(kept.2, &head, &kept, &tail)
+    })?;
     Ok(())
 }
 
@@ -1849,7 +2128,7 @@ pub fn write_persistent_aces_at(
     want: &[AceView],
     finish_walk: bool,
 ) -> Result<Written> {
-    write_persistent_checked(target, t, want, finish_walk, || Ok(()))
+    write_persistent_checked(target, t, want, finish_walk, Propagate::System)
 }
 
 pub(crate) fn write_persistent_checked(
@@ -1857,12 +2136,9 @@ pub(crate) fn write_persistent_checked(
     t: &PersistentTrustees<'_>,
     want: &[AceView],
     finish_walk: bool,
-    before_walk: impl FnOnce() -> Result<()>,
+    propagate: Propagate,
 ) -> Result<Written> {
     let label = target.label();
-    let (sd, old) = target
-        .read()
-        .with_context(|| format!("persistent ACEs '{label}'"))?;
     let stays = |hdr: &ACE_HEADER, body: &[u8]| {
         hdr.AceFlags & INHERITED_ACE == 0
             && !ace_view(hdr, body).is_some_and(|a| is_persistent_ace(&a, t))
@@ -1884,21 +2160,23 @@ pub(crate) fn write_persistent_checked(
     let allows: Vec<NewAce> = pairs().filter(|(a, _)| !a.deny).map(new_ace).collect();
     // Our denies always go first — ahead of everything, a session's
     // entries included.
-    let new = place_around(
-        old,
-        stays,
-        Placement {
-            allows_first: false,
-        },
-        &denies,
-        &allows,
-    )?;
+    let compose = |old| {
+        place_around(
+            old,
+            stays,
+            Placement {
+                allows_first: false,
+            },
+            &denies,
+            &allows,
+        )
+    };
     let how = if finish_walk {
         Commit::Walk
     } else {
         Commit::Write
     };
-    commit_checked(target, &sd, old, &new, how, before_walk)
+    commit_checked(target, how, propagate, compose)
         .with_context(|| format!("persistent ACEs '{label}'"))
 }
 
@@ -1925,6 +2203,25 @@ pub fn persistent_layout_ok(aces: &[AceView], t: &PersistentTrustees<'_>) -> boo
 }
 
 const INHERITED_ACE: u8 = 0x10;
+
+// Reproduce a TEMP directory with inheritable ACEs but no automatic
+// inheritance bit. The file provider would set it during setup.
+#[cfg(test)]
+pub(crate) fn legacy_parent(path: &str) {
+    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
+    let sd = crate::util::OwnedSd::from_sddl(&format!(
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
+        crate::sid::current_user_sid().unwrap()
+    ))
+    .unwrap();
+    let h = open_to_write_dacl(path).unwrap();
+    unsafe {
+        SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, sd.ptr).unwrap();
+    }
+    let (sd, _) = handle_dacl(h.raw(), path, SE_KERNEL_OBJECT).unwrap();
+    assert!(!sd_dacl_auto_inherited(&sd).unwrap());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2240,6 +2537,12 @@ mod tests {
     /// The persistent ACEs through the real DACL write and read.
     #[test]
     fn persistent_aces_round_trip_on_disk() {
+        for legacy in [false, true] {
+            check_persistent_aces(legacy);
+        }
+    }
+
+    fn check_persistent_aces(legacy: bool) {
         // Guests stands in for the sandbox group.
         const GROUP: &str = "S-1-5-32-546";
         let real = crate::sid::current_user_sid().unwrap();
@@ -2251,7 +2554,12 @@ mod tests {
             sandbox_user_sid: None,
             recorded_denies: None,
         };
-        let dir = std::env::temp_dir().join(format!("srtwin-persist-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("srtwin-persist-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        if legacy {
+            legacy_parent(base.to_str().unwrap());
+        }
+        let dir = base.join("root");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub").join("f.txt"), b"x").unwrap();
         let path = dir.to_str().unwrap();
@@ -2302,7 +2610,8 @@ mod tests {
         let below = read_aces(file.to_str().unwrap()).unwrap();
         assert!(!below.iter().any(|a| a.sid == cap || a.sid == GROUP));
 
-        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(after, before);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// What the profile read grant writes, per kind of path: one
@@ -3016,22 +3325,21 @@ mod tests {
             mask: FENCE,
             sid: GROUP.to_owned(),
         };
-        let (sd, old) = read_file_dacl(path).unwrap();
         let group = LocalPsid::from_string(GROUP).unwrap();
-        let laid = place_around(
-            old,
-            |h, _| h.AceFlags & INHERITED_ACE == 0,
-            Placement::default(),
-            &[NewAce::Deny(group.as_psid(), FENCE, NO_INHERIT)],
-            &[],
-        )
-        .unwrap();
+        let laid = |old| {
+            place_around(
+                old,
+                |h, _| h.AceFlags & INHERITED_ACE == 0,
+                Placement::default(),
+                &[NewAce::Deny(group.as_psid(), FENCE, NO_INHERIT)],
+                &[],
+            )
+        };
         let untouched = below();
         assert_eq!(
-            commit_dacl(DaclTarget::Path(path), &sd, old, &laid, Commit::Write).unwrap(),
+            commit_dacl(DaclTarget::Path(path), Commit::Write, laid).unwrap(),
             Written::Local
         );
-        drop(sd);
         assert_eq!(below(), untouched, "an object-only write reached below");
         let now = state(path);
         assert_eq!(
@@ -3124,21 +3432,20 @@ mod tests {
         );
         assert_eq!(write_counts().0 - before.0, 1);
 
-        let (sd, old) = read_file_dacl(path).unwrap();
-        let with_stray = place_around(
-            old,
-            |h, _| h.AceFlags & INHERITED_ACE == 0,
-            Placement::default(),
-            &[],
-            &[NewAce::Allow(
-                group.as_psid(),
-                Mask::FILE_ALL.bits(),
-                NO_INHERIT,
-            )],
-        )
-        .unwrap();
-        commit_dacl(DaclTarget::Path(path), &sd, old, &with_stray, Commit::Write).unwrap();
-        drop(sd);
+        let with_stray = |old| {
+            place_around(
+                old,
+                |h, _| h.AceFlags & INHERITED_ACE == 0,
+                Placement::default(),
+                &[],
+                &[NewAce::Allow(
+                    group.as_psid(),
+                    Mask::FILE_ALL.bits(),
+                    NO_INHERIT,
+                )],
+            )
+        };
+        commit_dacl(DaclTarget::Path(path), Commit::Write, with_stray).unwrap();
         let aces = read_aces(path).unwrap();
         assert_ne!(
             persistent_on_disk(&aces, &t_fenced, true),
@@ -3192,6 +3499,32 @@ mod tests {
         assert_eq!(write_counts(), before, "an unchanged list is not written");
         apply_sandbox_aces_over(path, SB, SbAceSet::default(), None).unwrap();
         assert_eq!(lists(&below()), lists(&untouched));
+        // The file provider infers a protected ACL from this unmarked
+        // descriptor. Neither a session fence nor its removal may store it.
+        let legacy = dir.join("legacy");
+        std::fs::create_dir(&legacy).unwrap();
+        let legacy = legacy.to_str().unwrap();
+        let h = open_to_write_dacl(legacy).unwrap();
+        let plain = OwnedSd::from_sddl(&format!("D:(A;;FA;;;{real})(A;;FA;;;BA)")).unwrap();
+        unsafe { SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, plain.ptr).unwrap() };
+        let stored = || {
+            let (sd, acl) = handle_dacl(h.raw(), legacy, SE_KERNEL_OBJECT).unwrap();
+            (
+                sd_dacl_protected(&sd).unwrap(),
+                sd_dacl_auto_inherited(&sd).unwrap(),
+                explicit_raw(acl).unwrap(),
+            )
+        };
+        let original = stored();
+        assert!(!original.0 && !original.1);
+        apply_sandbox_aces_over(legacy, SB, session, None).unwrap();
+        let edited = stored();
+        assert!(!edited.0 && !edited.1);
+        assert_eq!(edited.2.len(), original.2.len() + 1);
+        apply_sandbox_aces_over(legacy, SB, SbAceSet::default(), None).unwrap();
+        assert_eq!(stored(), original);
+        drop(h);
+
         let shut = dir.join("shut");
         std::fs::create_dir_all(&shut).unwrap();
         let shut = shut.to_str().unwrap();
@@ -3203,20 +3536,19 @@ mod tests {
         write_file_dacl(shut, lockdown.as_ptr(), Protection::Protected).unwrap();
         let shut_before = state(shut);
         assert!(shut_before.2, "setup: protected");
-        let (sd, old) = read_file_dacl(shut).unwrap();
-        let with_own = place_around(
-            old,
-            |h, _| h.AceFlags & INHERITED_ACE == 0,
-            Placement::default(),
-            &[NewAce::Deny(group.as_psid(), FENCE, NO_INHERIT)],
-            &[],
-        )
-        .unwrap();
+        let with_own = |old| {
+            place_around(
+                old,
+                |h, _| h.AceFlags & INHERITED_ACE == 0,
+                Placement::default(),
+                &[NewAce::Deny(group.as_psid(), FENCE, NO_INHERIT)],
+                &[],
+            )
+        };
         assert_eq!(
-            commit_dacl(DaclTarget::Path(shut), &sd, old, &with_own, Commit::Write).unwrap(),
+            commit_dacl(DaclTarget::Path(shut), Commit::Write, with_own).unwrap(),
             Written::Local
         );
-        drop(sd);
         let shut_after = state(shut);
         assert_eq!((shut_after.1, shut_after.2), (shut_before.1, true));
         assert_eq!(shut_after.0.len(), shut_before.0.len() + 1);

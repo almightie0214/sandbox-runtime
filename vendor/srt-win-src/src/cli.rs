@@ -83,18 +83,25 @@ where
     if args.get(1).map(OsString::as_os_str) == Some(SRT_WIN_DISPATCH_ARG1.as_ref()) {
         args.remove(1);
     }
-    match run(Cli::parse_from(&args), &args) {
+    let cli = Cli::parse_from(&args);
+    let forget_json = matches!(
+        &cli.cmd,
+        Cmd::Acl {
+            sub: AclCmd::Forget { json: true, .. }
+        }
+    );
+    match run(cli, &args) {
         Ok(()) => 0,
-        Err(e)
-            if e.is::<srt_win::persist::WriteDacDenied>()
-                || e.is::<srt_win::create::CleanupAccessDenied>() =>
-        {
+        Err(e) if e.is::<srt_win::persist::WriteDacDenied>() => {
             eprintln!("srt-win: error: {e:#}");
-            if let Some(denials) = e.downcast_ref::<srt_win::persist::WriteDacDenied>() {
-                eprintln!(
+            let report = e
+                .downcast_ref::<srt_win::persist::WriteDacDenied>()
+                .unwrap();
+            if !forget_json {
+                println!(
                     "{}",
                     serde_json::json!({
-                        "code": "acl_write_dac_denied", "denials": denials.denials, "problems":denials.problems,
+                        "code":"acl_write_dac_denied", "denials":report.denials, "problems":report.problems,
                     })
                 );
             }
@@ -836,13 +843,8 @@ struct AceTargets {
 /// releasing any one holder cannot strip an intermediate another
 /// holder still depends on.
 ///
-/// A `Deny` target the broker cannot create (`PermissionDenied` —
-/// e.g. under `Program Files` non-elevated) or that names a UNC
-/// path is soft-DROPPED, not `bad_inputs`: the sandbox user
-/// cannot create there either. Approximation — an asymmetric ACL
-/// that grants the sandbox account create where the real user is
-/// denied is possible but rare. A `Grant` on a missing path stays
-/// a soft-skip (nothing to grant on).
+/// A deny must have a target. A missing target that cannot be
+/// materialized is a failed input, including on a network share.
 ///
 /// Runs under `with_init_lock` so placeholder creation, its DB
 /// record, and the ancestor-discovery query are all serialized
@@ -867,7 +869,6 @@ fn canonicalize_ace_targets(
     use srt_win::path_id::{
         CanonError, canonicalize_path, create_placeholder_chain, is_unc_path, strip_extended_prefix,
     };
-    use std::io::ErrorKind;
     let mut targets = Vec::new();
     let mut bad_inputs = Vec::new();
     let mut also_read_deny: Vec<String> = Vec::new();
@@ -917,11 +918,10 @@ fn canonicalize_ace_targets(
             }
             Err(CanonError::NotFound(_)) if matches!(ace, SbAce::Deny(_)) => {
                 if is_unc_path(p) {
-                    eprintln!(
-                        "srt-win: deny target '{p}' is a UNC path \
-                         and does not exist; dropping — the local \
-                         ACL model does not cover SMB shares"
-                    );
+                    bad_inputs.push((
+                        p.clone(),
+                        "cannot create a deny placeholder on a network share".to_owned(),
+                    ));
                     continue;
                 }
                 let leaf_is_dir = p.ends_with(['\\', '/']);
@@ -938,26 +938,8 @@ fn canonicalize_ace_targets(
                         leaf_canon
                     }
                     Err(e) => {
-                        // Soft-drop per the doc above (NotFound =
-                        // unwind removed a half-built chain); any
-                        // other kind fails loudly via bad_inputs.
-                        let io_kind = e
-                            .root_cause()
-                            .downcast_ref::<std::io::Error>()
-                            .map(|io| io.kind());
-                        if matches!(
-                            io_kind,
-                            Some(ErrorKind::PermissionDenied | ErrorKind::NotFound)
-                        ) {
-                            eprintln!(
-                                "srt-win: cannot create placeholder \
-                                 for deny target '{p}' ({e:#}); \
-                                 dropping — the sandbox cannot \
-                                 create there either"
-                            );
-                        } else {
-                            bad_inputs.push((p.clone(), format!("{e:#}")));
-                        }
+                        bad_inputs
+                            .push((p.clone(), format!("cannot create deny placeholder: {e:#}")));
                         continue;
                     }
                 }
@@ -2284,9 +2266,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             } = at;
             let fresh = witnesses.iter().filter(|w| !w.already).count();
             if let Some(k) = kept {
-                if !k.warnings.is_empty() {
-                    println!("{}", serde_json::json!({"warnings":k.warnings}));
-                }
+                println!("{}", serde_json::json!({"warnings":k.warnings}));
                 // `DACL write(s)` counts tree walks: 0 once every root is
                 // granted. Object-only writes are counted apart.
                 eprintln!(
@@ -2439,8 +2419,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     .iter()
                     .map(|(path, result)| {
                         let mut entry = serde_json::json!({"path":path, "status": result.as_str()});
-                        if let persist::Forgot::Failed(reason, _) = result {
+                        if let persist::Forgot::Failed(reason, report) = result {
                             entry["reason"] = serde_json::json!(reason);
+                            if let Some(report) = report {
+                                entry["denials"] = serde_json::json!(report.denials);
+                                entry["problems"] = serde_json::json!(report.problems);
+                            }
                         }
                         entry
                     })

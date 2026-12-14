@@ -243,7 +243,7 @@ const SRT_WIN_CAPABILITIES = [
   'read-deny-except',
   'exec-holder',
   'profile-retry-stale',
-  'structured-write-dac',
+  'write-dac-warnings-json',
 ]
 const CURRENT_PROFILE_GRANT = JSON.stringify({
   record_version: 1,
@@ -2567,7 +2567,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       denyWrite: ['C:\\work\\repo\\.git\\hooks'],
       srtWin,
     }
-    stubSpawn(() => ({ status: 0, stdout: '' }))
+    stubSpawn(() => ({ status: 0, stdout: '{"warnings":[]}' }))
     answerAsyncBySync()
     const pending = winUtils.grantWindowsAclPersistent(opts)
     expect(pending).toBeInstanceOf(Promise)
@@ -4220,7 +4220,10 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
           argv: argv.slice(at + 1),
           stdin: opts.input === undefined ? undefined : JSON.parse(opts.input),
         })
-        return aclResult[argv[at]] ?? exit(0, argv[at] === 'grant' ? '' : '[]')
+        return (
+          aclResult[argv[at]] ??
+          exit(0, argv[at] === 'grant' ? '{"warnings":[]}' : '[]')
+        )
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
       }) as any),
     ]
@@ -4531,7 +4534,9 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
     })
 
     it('reports child warnings without rejecting the session or retaining them on reset', async () => {
-      const warnings = [join(dir, 'protected') + ' does not inherit']
+      const warnings = [
+        { message: join(dir, 'protected') + ' does not inherit', denial: null },
+      ]
       aclResult.grant = exit(0, JSON.stringify({ warnings }))
       await SandboxManager.initialize(config())
       expect(SandboxManager.getWindowsWriteWarnings()).toEqual(warnings)
@@ -4558,13 +4563,12 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       ]
       aclResult.grant = {
         ...exit(27),
-        stderr:
-          'permission failure\n' +
-          JSON.stringify({
-            code: 'acl_write_dac_denied',
-            denials,
-            problems: ['missing folder'],
-          }),
+        stderr: 'permission failure',
+        stdout: JSON.stringify({
+          code: 'acl_write_dac_denied',
+          denials,
+          problems: ['missing folder'],
+        }),
       }
       const err = await rejection(config())
       expect(err.code).toBe('acl_write_dac_denied')
@@ -4575,7 +4579,11 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
     })
 
     it('preserves the diagnostic if the denial JSON is truncated', async () => {
-      aclResult.grant = { ...exit(27), stderr: 'source diagnostic\n{"code":' }
+      aclResult.grant = {
+        ...exit(27),
+        stderr: 'source diagnostic',
+        stdout: '{"code":',
+      }
       const err = await rejection(config())
       expect(err.code).toBe('acl_write_dac_denied')
       expect(err.message).toContain(aclResult.grant.stderr)
@@ -4589,11 +4597,11 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       cfg.filesystem.allowCreate = [dir]
       const child = join(dir, 'locked')
       aclResult.grant = {
-        ...exit(27),
+        ...exit(1),
         stderr: `allowCreate cleanup pending on '${dir}': access denied during allowCreate cleanup: remaining path '${child}'`,
       }
       const err = await rejection(cfg)
-      expect(err.code).toBe('acl_write_dac_denied')
+      expect(err.code).toBe('acl_grant_failed')
       expect(err.message).toContain(child)
       expect(err.message).toContain('access denied')
       expect(verifyCalls).toHaveLength(0)
@@ -4853,7 +4861,9 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
         if (!argv.includes('acl')) return exit(0, stdoutFor(argv))
         const sub = argv[argv.indexOf('acl') + 1]
         aclCalls.push(sub)
-        return aclResult[sub] ?? exit(0, sub === 'grant' ? '' : '[]')
+        return (
+          aclResult[sub] ?? exit(0, sub === 'grant' ? '{"warnings":[]}' : '[]')
+        )
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
       }) as any),
     ]
@@ -7644,7 +7654,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
           return exit(0, JSON.stringify(profileStatus))
         }
         if (key === 'profile grant') return exit(0, grantJson())
-        if (key === 'acl grant') return exit(0, '')
+        if (key === 'acl grant') return exit(0, '{"warnings":[]}')
         return exit(0, cmd === 'acl' ? '[]' : '{}')
       }) as never),
     ]
@@ -9663,7 +9673,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
             held_by: [
               { pid: 7, kind: 'profile', path: '(profile)' },
               { pid: 7, kind: 'deny', path: 'C:\\work\\.env' },
-              { pid: 8, kind: 'deny_satisfied', path: 'C:\\closed' },
+              { pid: 8, kind: 'deny_fdc', path: 'C:\\closed' },
               { pid: 9, kind: 'grant', path: 'C:\\tmp\\x' },
             ],
           }),
