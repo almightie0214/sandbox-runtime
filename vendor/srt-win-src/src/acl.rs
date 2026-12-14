@@ -1039,6 +1039,15 @@ pub(crate) fn deny_inherited(
     )
 }
 
+#[derive(Debug)]
+pub(crate) struct ExplicitAllow;
+impl std::fmt::Display for ExplicitAllow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("명시적 허용이 상속 거부보다 우선함")
+    }
+}
+impl std::error::Error for ExplicitAllow {}
+
 fn insert_deny(
     h: HANDLE,
     sd: PSECURITY_DESCRIPTOR,
@@ -1054,7 +1063,7 @@ fn insert_deny(
             .iter()
             .all(|r| crate::persist::is_session_deny_sid(&r.sid))
     {
-        bail!("명시적 허용이 상속된 거부보다 우선하여 접근 차단을 보장할 수 없음");
+        bail!(ExplicitAllow);
     }
     let flags = (if direct { 0 } else { INHERITED_ACE }) | if dir { OICI.0 as u8 } else { 0 };
     let mut first_inherited = None;
@@ -1883,7 +1892,6 @@ fn apply_session_aces(
     )?;
     if !desired.is_empty() {
         report.walk(h.raw(), path, Walk::Deny(&desired));
-        report.check_since(0)?;
     }
     Ok(written)
 }

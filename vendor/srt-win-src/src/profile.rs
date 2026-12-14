@@ -502,6 +502,60 @@ fn write_boundary(attrs: u32, dir: bool) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn deny_open_obstacle(e: &anyhow::Error) -> Option<&'static str> {
+    use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    if is_access_denied(e) {
+        return Some("열 수 없는 항목");
+    }
+    let code = e
+        .root_cause()
+        .downcast_ref::<windows::core::Error>()?
+        .code();
+    (code == ERROR_SHARING_VIOLATION.into() || code == ERROR_LOCK_VIOLATION.into())
+        .then_some("다른 프로세스가 잠근 항목")
+}
+
+// Check before recording a new deny. An unreachable target must not
+// leave a fictitious holder or overwrite a previous recovery record.
+// A direct file, including a hard link, is stamped on the file itself.
+pub(crate) fn deny_obstacle(path: &str, tree: bool) -> Result<Option<&'static str>> {
+    let why = match open_no_follow(path, ACCESS_STAMP) {
+        Ok(o) => {
+            if let Some(reason) = write_boundary(o.attrs, o.is_dir) {
+                reason
+            } else if tree && o.is_dir {
+                match open_no_follow(path, ACCESS_STAMP | FILE_LIST_DIRECTORY) {
+                    Ok(_) => return Ok(None),
+                    Err(e) if is_access_denied(&e) => "하위 목록을 읽을 수 없는 폴더",
+                    Err(e) => return Err(e),
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+        Err(e) if is_access_denied(&e) => {
+            if open_bare(path, READ_CONTROL).is_ok() {
+                "권한 목록을 바꿀 권리가 없는 항목"
+            } else {
+                "권한 목록을 읽을 수 없는 항목"
+            }
+        }
+        Err(e) => match deny_open_obstacle(&e) {
+            Some(why) => why,
+            None => return Err(e),
+        },
+    };
+    Ok(Some(why))
+}
+
+pub(crate) fn deny_target_available(path: &str, tree: bool) -> Result<bool> {
+    if let Some(reason) = deny_obstacle(path, tree)? {
+        crate::persist::deny_warning(reason, path);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 pub(crate) fn open_write_child(
     parent: HANDLE,
     entry: &RawEntry,

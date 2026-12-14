@@ -611,8 +611,8 @@ export interface WindowsSandboxParams {
    * `(D;OICI;FA;;;<sb-SID>)` ACE under the `srt-win exec`
    * process's own PID and released after the child exits. Same
    * disk-first chokepoint as the session-level
-   * {@link stampWindowsAcl}; same fail-closed semantics (exec
-   * fails if any path cannot be stamped).
+   * {@link stampWindowsAcl}. Unreachable deny targets generate
+   * warnings. Invalid inputs and failed cleanup still surface errors.
    *
    * Normalized concrete paths — globs expanded by the caller via
    * {@link expandWindowsFsPaths}, the same as session-level.
@@ -3215,8 +3215,8 @@ export interface WindowsAclStampOptions {
  * rejects globs). Callers that accept globs should pre-expand via
  * {@link expandWindowsFsPaths}.
  *
- * @throws on exit ≠ 0 — including exit 2 (one or more inputs
- *   skipped). srt-win stamps the resolvable inputs before exiting
+ * @throws on exit ≠ 0 — including exit 2 (invalid inputs).
+ *   An inaccessible ACL is a warning. srt-win stamps valid inputs before exiting
  *   2, so on throw the caller should call {@link restoreWindowsAcl}
  *   to release whatever WAS stamped.
  */

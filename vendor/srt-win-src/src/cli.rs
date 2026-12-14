@@ -90,7 +90,11 @@ where
             sub: AclCmd::Forget { json: true, .. }
         }
     );
-    match run(cli, &args) {
+    let (result, warnings) = srt_win::persist::collect_deny_warnings(|| run(cli, &args));
+    for warning in warnings {
+        eprintln!("srt-win: WARNING: {}", warning.message);
+    }
+    match result {
         Ok(()) => 0,
         Err(e) if e.is::<srt_win::persist::WriteDacDenied>() => {
             eprintln!("srt-win: error: {e:#}");
@@ -968,6 +972,13 @@ fn canonicalize_ace_targets(
                         continue;
                     }
                 }
+            }
+            Err(CanonError::Other(e))
+                if matches!(ace, SbAce::Deny(_))
+                    && let Some(why) = crate::profile::deny_open_obstacle(&e) =>
+            {
+                crate::persist::deny_warning(why, p);
+                continue;
             }
             Err(CanonError::NotFound(e) | CanonError::Other(e)) => {
                 bad_inputs.push((p.clone(), format!("{e:#}")));
@@ -2290,7 +2301,8 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 ..
             } = at;
             let fresh = witnesses.iter().filter(|w| !w.already).count();
-            if let Some(k) = kept {
+            if let Some(mut k) = kept {
+                k.warnings.extend(persist::take_deny_warnings());
                 println!("{}", serde_json::json!({"warnings":k.warnings}));
                 // `DACL write(s)` counts tree walks: 0 once every root is
                 // granted. Object-only writes are counted apart.
