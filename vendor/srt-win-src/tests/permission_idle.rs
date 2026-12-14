@@ -44,84 +44,82 @@ struct Scratch(PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+        if let Err(e) = fs::remove_dir_all(&self.0) {
+            assert!(
+                std::thread::panicking(),
+                "cleanup {}: {e}",
+                self.0.display()
+            );
+        }
     }
 }
 
+// Give individual I/O operations a full second, and use enough files
+// for the Windows inheritance walk to take several such intervals.
+// About 27 s locally including file creation and cleanup.
 #[test]
-fn propagation_and_a_waiting_command_outlive_the_idle_limit() {
+fn stamp_and_restore_finish_while_inheritance_progresses_past_the_idle_limit() {
+    const LIMIT_MS: u64 = 1_000;
+    let started = Instant::now();
     let scratch =
         Scratch(std::env::temp_dir().join(srt_win::persist::new_capability_sid().unwrap()));
     let root = scratch.0.join("parent").join("blocked");
     fs::create_dir_all(&root).unwrap();
-    for i in 0..20 {
+    for i in 0..200 {
         let sub = root.join(i.to_string());
         fs::create_dir(&sub).unwrap();
         for j in 0..1000 {
             fs::File::create(sub.join(j.to_string())).unwrap();
         }
     }
-    let command = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_srt-win"));
-        cmd.env("LOCALAPPDATA", &scratch.0).arg("acl");
-        cmd
-    };
     let sid = "S-1-5-21-8-4-1-1002";
-    let leaf = root.join("19").join("999");
-    let before = srt_win::acl::read_aces(leaf.to_str().unwrap()).unwrap();
+    let leaf = root.join("199").join("999");
+    let leaf = leaf.to_str().unwrap();
+    let before = srt_win::acl::read_aces(leaf).unwrap();
+    let body = serde_json::json!({"denyWrite": [root]}).to_string();
+    eprintln!("prepare 200,000 files: {:?}", started.elapsed());
     for action in ["stamp", "restore"] {
-        let start = Instant::now();
-        let mut child = command()
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_srt-win"));
+        cmd.env("LOCALAPPDATA", &scratch.0)
             .args([
+                "acl",
                 action,
                 "--holder-pid",
                 &std::process::id().to_string(),
                 "--sandbox-user-sid",
                 sid,
                 "--idle-timeout-ms",
-                "120",
+                &LIMIT_MS.to_string(),
             ])
             .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        if action == "stamp" {
-            let body = serde_json::json!({"denyWrite": [root]});
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(body.to_string().as_bytes())
-                .unwrap();
-        }
-        // Observe propagation without assuming the root is written first.
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::Threading::{GetProcessIoCounters, IO_COUNTERS};
-        while child.try_wait().unwrap().is_none() {
-            let mut io = IO_COUNTERS::default();
-            unsafe { GetProcessIoCounters(HANDLE(child.as_raw_handle()), &mut io) }.unwrap();
-            if io.OtherOperationCount > 10_000 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let waiting = Instant::now();
-        let mut waiter = command()
-            .args(["recover", "--idle-timeout-ms", "100"])
-            .spawn()
-            .unwrap();
-        assert!(child.wait().unwrap().success());
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let start = Instant::now();
+        let sent = child.stdin.take().unwrap().write_all(if action == "stamp" {
+            body.as_bytes()
+        } else {
+            &[]
+        });
+        let output = child.wait_with_output().unwrap();
         let elapsed = start.elapsed();
-        assert!(waiter.wait().unwrap().success());
-        let waited = waiting.elapsed();
-        eprintln!("{action}: {elapsed:?}, waiter {waited:?}");
-        assert!(elapsed > Duration::from_millis(120));
-        assert!(waited > Duration::from_millis(100));
-        let actual = srt_win::acl::read_aces(leaf.to_str().unwrap()).unwrap();
+        eprintln!("{action}: {elapsed:?}");
+        assert!(
+            output.status.success(),
+            "{action}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        sent.unwrap();
+        assert!(
+            elapsed > Duration::from_millis(LIMIT_MS),
+            "{action} took only {elapsed:?}. Increase the file count to exceed the {LIMIT_MS}ms idle limit."
+        );
+        let actual = srt_win::acl::read_aces(leaf).unwrap();
         if action == "stamp" {
             assert!(actual.iter().any(|a| a.inherited && a.deny && a.sid == sid));
         } else {
             assert_eq!(actual, before);
         }
     }
+    drop(scratch);
+    eprintln!("including preparation and cleanup: {:?}", started.elapsed());
 }

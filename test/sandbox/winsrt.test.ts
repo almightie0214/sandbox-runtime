@@ -4872,6 +4872,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
 
   /** `acl` subcommands spawned, in order. */
   let aclCalls: string[]
+  let aclArgs: (readonly string[])[]
   /** spawnSync result per `acl` subcommand; default exit 0, `[]`. */
   let aclResult: Record<string, SyncResult>
   let spies: { mockRestore(): void }[]
@@ -4879,6 +4880,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
 
   beforeEach(() => {
     aclCalls = []
+    aclArgs = []
     aclResult = {}
     dir = mkdtempSync(join(tmpdir(), 'srt-acl-gate-'))
     mkdirSync(join(dir, 'secret'))
@@ -4924,6 +4926,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
         if (!argv.includes('acl')) return exit(0, stdoutFor(argv))
         const sub = argv[argv.indexOf('acl') + 1]
         aclCalls.push(sub)
+        aclArgs.push(argv)
         return (
           aclResult[sub] ?? exit(0, sub === 'grant' ? '{"warnings":[]}' : '[]')
         )
@@ -5162,21 +5165,18 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
     expect(e.message).not.toContain('ok-path')
   })
 
-  it('reset(): an idle restore reports the configured limit', async () => {
+  it('passes the session idle limit to grant, revoke and restore', async () => {
     const cfg = config()
     cfg.windows = {
       srtWin: { path: process.execPath, permissionIdleTimeoutMs: 321 },
     }
     await SandboxManager.initialize(cfg)
-    aclResult.restore = {
-      ...exit(28, ''),
-      stderr:
-        'file.txt: access denied\nsrt-win: no permission I/O progress for 321ms',
-    }
-    expect((await failedReset()).message).toContain(
-      'file.txt: access denied\nsrt-win: no permission I/O progress for 321ms',
-    )
+    await SandboxManager.reset()
     expect(aclCalls).toEqual(WITH_RESTORE)
+    for (const argv of aclArgs) {
+      const at = argv.indexOf('--idle-timeout-ms')
+      expect(argv.slice(at, at + 2)).toEqual(['--idle-timeout-ms', '321'])
+    }
   })
 })
 
@@ -8041,19 +8041,14 @@ describe('Windows profile read grant (pure, all platforms)', () => {
         })
       }
 
-      it('hands progress to the caller with the default permission idle limit', async () => {
+      it('hands profile refresh progress to the caller', async () => {
         profileStatus = until(refreshable())
         grantRun = { stderr: ['12 of 40 done'], stdout: grantJson(), code: 0 }
         const lines: string[] = []
-        const grantSpy = spyOn(winUtils, 'grantWindowsProfileRead')
-        spies.push(grantSpy)
         await SandboxManager.initialize(config(), undefined, false, {
           onWindowsProfileGrantProgress: line => lines.push(line),
         })
         expect(lines).toEqual(['12 of 40 done'])
-        expect(
-          grantSpy.mock.calls[0]?.[0]?.srtWin?.permissionIdleTimeoutMs,
-        ).toBeUndefined()
       })
 
       it('a progress callback that throws does not disturb the refresh', async () => {

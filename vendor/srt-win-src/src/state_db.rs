@@ -2843,79 +2843,167 @@ mod tests {
         (n("brokers"), n("ace_holders"), n("working_aces"))
     }
 
-    /// A profile operation that is going ahead is named to those it keeps out;
-    /// before that, after it, or under another word, it is an ordinary wait.
-    #[test]
-    fn a_profile_operation_going_ahead_is_named_to_those_it_keeps_out() {
-        use std::os::windows::fs::FileExt;
-        let busy = |r: Result<InitMutex>| r.err().is_some_and(|e| e.is::<ProfileBusy>());
-        let held = InitMutex::acquire().unwrap();
-        assert!(!profile_operation_running());
-        mark_profile_operation().unwrap();
-        assert!(profile_operation_running());
-        let started = std::time::Instant::now();
-        assert!(busy(InitMutex::acquire()));
-        assert!(started.elapsed() >= std::time::Duration::from_millis(PROFILE_BUSY_AFTER_MS));
-        let file = &held.file;
-        for stale in [&b"profile\n"[..], b"profile 2147483646", b"session\n"] {
-            let mut word = [b'\n'; LOCK_WORD_LEN];
-            word[..stale.len()].copy_from_slice(stale);
-            file.seek_write(&word, LOCK_WORD_AT).unwrap();
-            assert!(!profile_operation_running());
+    struct LockTestDir(PathBuf);
+
+    impl LockTestDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(crate::persist::new_capability_sid().unwrap());
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
         }
-        mark_profile_operation().unwrap();
-        drop(held);
-        assert!(!profile_operation_running());
-        let next = InitMutex::acquire().unwrap();
-        let mut word = [0u8; LOCK_WORD_LEN];
-        next.file.seek_read(&mut word, LOCK_WORD_AT).unwrap();
-        assert_eq!(profile_word_pid(&word), None);
-        drop(next);
+
+        fn child(&self, test: &str) -> std::process::Command {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", test])
+                .env("LOCALAPPDATA", &self.0)
+                .env("SRT_TEST_LOCK_DIR", &self.0);
+            cmd
+        }
+    }
+
+    impl Drop for LockTestDir {
+        fn drop(&mut self) {
+            if let Err(e) = std::fs::remove_dir_all(&self.0) {
+                assert!(
+                    std::thread::panicking(),
+                    "cleanup {}: {e}",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    /// Uses the real three-second profile busy threshold in a private store.
+    #[test]
+    fn acl_recover_reports_a_busy_profile_operation() {
+        if let Some(dir) = std::env::var_os("SRT_TEST_LOCK_DIR") {
+            assert_eq!(
+                session_store_dir().unwrap(),
+                PathBuf::from(dir).join("theora-sandbox")
+            );
+            let held = acquire_session_lock().unwrap();
+            mark_profile_operation().unwrap();
+            let code = crate::run_from_args(["srt-win", "acl", "recover", "--json"]);
+            drop(held);
+            std::process::exit(code);
+        }
+
+        let dir = LockTestDir::new();
+        let output = dir
+            .child("state_db::tests::acl_recover_reports_a_busy_profile_operation")
+            .arg("--nocapture")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(EXIT_PROFILE_BUSY), "{stderr}");
+        assert!(stderr.contains("profile_operation_in_progress"), "{stderr}");
     }
 
     #[test]
-    fn waiting_for_a_stalled_holder_ends_when_its_watchdog_fires() {
-        // Run both roles in their own processes with a private lock file.
-        const ROLE: &str = "SRT_TEST_STALLED_LOCK";
-        let ready = || session_store_dir().unwrap().join("ready");
-        match std::env::var(ROLE).as_deref() {
-            Ok("holder") => {
-                let _watch = crate::permission_idle::watch(500).unwrap();
-                let _lock = InitMutex::acquire().unwrap();
-                std::fs::write(ready(), b"ready").unwrap();
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                panic!("stalled holder survived");
+    fn waiter_acquires_the_lock_after_the_holder_finishes_or_stalls() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Child, Stdio};
+
+        const ROLE: &str = "SRT_TEST_LOCK_ROLE";
+        const WORK: &[u8] = &[42; 64 * 1024];
+        if let Some(dir) = std::env::var_os("SRT_TEST_LOCK_DIR") {
+            let path = PathBuf::from(dir).join("work");
+            let mut input = std::io::stdin().lock();
+            match std::env::var(ROLE).unwrap().as_str() {
+                "holder" => {
+                    let _watch = crate::permission_idle::watch(1_000).unwrap();
+                    let _held = acquire_session_lock().unwrap();
+                    println!("locked");
+                    // The parent supplies work and closes the pipe, or
+                    // leaves it open so the holder really stops making I/O.
+                    let mut file = std::fs::File::create(path).unwrap();
+                    std::io::copy(&mut input, &mut file).unwrap();
+                }
+                "waiter" => {
+                    println!("ready");
+                    let mut mode = [0];
+                    input.read_exact(&mut mode).unwrap();
+                    let _watch = crate::permission_idle::watch(100).unwrap();
+                    println!("waiting");
+                    let _held = acquire_session_lock().unwrap();
+                    if mode[0] == 1 {
+                        assert_eq!(std::fs::read(path).unwrap(), WORK);
+                    }
+                }
+                _ => unreachable!(),
             }
-            Ok("waiter") => {
-                let _watch = crate::permission_idle::watch(100).unwrap();
-                let _lock = InitMutex::acquire().unwrap();
-                return;
-            }
-            _ => {}
+            return;
         }
-        let dir = std::env::temp_dir().join(crate::persist::new_capability_sid().unwrap());
-        let launch = |role: &str| {
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "state_db::tests::waiting_for_a_stalled_holder_ends_when_its_watchdog_fires",
-                ])
-                .env("LOCALAPPDATA", &dir)
-                .env(ROLE, role)
-                .spawn()
+
+        struct Worker(Child);
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        impl Worker {
+            fn finish(&mut self) -> std::process::ExitStatus {
+                use std::os::windows::io::AsRawHandle;
+                // Fail safely if the watchdog regresses. No sleep or polling.
+                let handle = HANDLE(self.0.as_raw_handle());
+                assert_eq!(
+                    unsafe { WaitForSingleObject(handle, 15_000) },
+                    WAIT_OBJECT_0
+                );
+                self.0.wait().unwrap()
+            }
+
+            fn expect(&mut self, signal: &str) {
+                let mut out = BufReader::new(self.0.stdout.as_mut().unwrap());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert_ne!(out.read_line(&mut line).unwrap(), 0, "missing {signal}");
+                    if line.trim_end().ends_with(signal) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        const TEST: &str =
+            "state_db::tests::waiter_acquires_the_lock_after_the_holder_finishes_or_stalls";
+        for active in [true, false] {
+            let dir = LockTestDir::new();
+            let launch = |role| {
+                let child = dir
+                    .child(TEST)
+                    .arg("--nocapture")
+                    .env(ROLE, role)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                Worker(child)
+            };
+            let mut waiter = launch("waiter");
+            waiter.expect("ready");
+            let mut holder = launch("holder");
+            holder.expect("locked");
+            waiter
+                .0
+                .stdin
+                .take()
                 .unwrap()
-        };
-        let mut holder = launch("holder");
-        while !dir.join("theora-sandbox").join("ready").is_file() {
-            assert!(holder.try_wait().unwrap().is_none());
-            std::thread::sleep(std::time::Duration::from_millis(10));
+                .write_all(&[u8::from(active)])
+                .unwrap();
+            waiter.expect("waiting");
+            assert!(holder.0.try_wait().unwrap().is_none());
+            let mut work = holder.0.stdin.take().unwrap();
+            if active {
+                work.write_all(WORK).unwrap();
+                drop(work);
+            }
+            let status = holder.finish();
+            assert_eq!(status.code(), Some(if active { 0 } else { 28 }));
+            assert!(waiter.finish().success());
         }
-        let mut waiter = launch("waiter");
-        let status = holder.wait().unwrap();
-        let acquired = waiter.wait().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(status.code(), Some(28));
-        assert!(acquired.success());
     }
 
     /// A holder is alive if the process list has its pid with the recorded

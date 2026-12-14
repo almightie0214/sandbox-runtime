@@ -491,11 +491,14 @@ try {
     $out = & $Exe acl restore --holder-pid $h33.Id `
              --sandbox-user-sid $sbSid --json 2>$null
     $code = $LASTEXITCODE
-    $st = @(($out | ConvertFrom-Json) | ForEach-Object { $_.status } |
-            Sort-Object -Unique)
+    $entries = $out | ConvertFrom-Json
+    $st = @($entries | ForEach-Object { $_.status } | Sort-Object -Unique)
     if ($code -eq 0 -or ($st -join ',') -ne 'grantPending') {
       throw ("A33: restore with a grant recorded: exit=$code " +
              "statuses=$($st -join ',') (want non-zero, grantPending)")
+    }
+    if (@($entries | Where-Object { $_.pending -isnot [bool] -or !$_.pending }).Count) {
+      throw "A33: every refused restore must report pending=true. raw: $out"
     }
     if (-not (Has-SbAce $f33)) {
       throw 'A33: deny ACE removed by a refused restore'
