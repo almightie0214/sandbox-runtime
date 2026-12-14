@@ -4990,7 +4990,16 @@ mod tests {
     /// back as DACLs.
     #[test]
     fn grant_refresh_and_forget_on_a_profile_tree() {
+        for legacy in [false, true] {
+            check_profile_tree(legacy);
+        }
+    }
+
+    fn check_profile_tree(legacy: bool) {
         let base = scratch("grant");
+        if legacy {
+            acl::legacy_parent(base.to_str().unwrap());
+        }
         let prof = base.join("profile");
         let outside = base.join("outside");
         for f in [

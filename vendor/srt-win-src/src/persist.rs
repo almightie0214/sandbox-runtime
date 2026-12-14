@@ -878,8 +878,14 @@ fn converge_checked(
     } else {
         target
     };
-    let written =
-        acl::write_persistent_checked(target, &t, &want, unfinished || same, on.is_none())?;
+    let mode = if !is_dir {
+        acl::Propagate::Local
+    } else if propagate {
+        acl::Propagate::ByHandle
+    } else {
+        acl::Propagate::System
+    };
+    let written = acl::write_persistent_checked(target, &t, &want, unfinished || same, mode)?;
     let start = report.failures.len();
     if propagate
         && written == acl::Written::Tree
@@ -914,7 +920,7 @@ fn converge_checked(
             .cloned()
             .collect();
         if is_root && !(same && settled) {
-            report.walk(h, canon, Walk::Grant);
+            report.walk(h, canon, Walk::Grant(&want));
         }
         if !denies.is_empty() {
             let first = report.failures.len();
@@ -1357,9 +1363,9 @@ pub(crate) struct Propagation {
     failures: Vec<WriteWarning>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum Walk<'a> {
-    Grant,
+    Grant(&'a [AceView]),
     Deny(&'a [AceView]),
     Remove(&'a [AceView]),
 }
@@ -1470,7 +1476,7 @@ impl Propagation {
         )? {
             WriteChild::Skip(why) => {
                 match action {
-                    Walk::Grant => self.skip(why, path),
+                    Walk::Grant(_) => self.skip(why, path),
                     Walk::Deny(_) => bail!("거부를 보장할 수 없음 · {why}"),
                     Walk::Remove(_) => bail!("남은 권한을 확인할 수 없음 · {why}"),
                 }
@@ -1484,7 +1490,7 @@ impl Propagation {
                 link,
             } => (h, dir, writable, shared, link),
         };
-        if shared && action == Walk::Grant {
+        if shared && matches!(action, Walk::Grant(_)) {
             if self
                 .links
                 .insert(path_id::file_id_from_handle(h.raw())?.as_bytes())
@@ -1496,11 +1502,11 @@ impl Propagation {
         let stored = acl::inheritance_sd(h.raw())?;
         let protected = acl::sd_dacl_protected(&stored)?;
         match action {
-            Walk::Grant if protected => {
+            Walk::Grant(_) if protected => {
                 self.skip("상속 차단 항목", path);
                 return Ok(None);
             }
-            Walk::Grant if !writable => {
+            Walk::Grant(_) if !writable => {
                 let id = path_id::file_id_from_handle(h.raw())?;
                 self.failures.push(WriteWarning {
                     message: format!("{path} · 권한 목록을 바꿀 권리가 없음"),
@@ -1508,7 +1514,7 @@ impl Propagation {
                 });
                 return Ok(None);
             }
-            Walk::Grant => acl::inherit(h.raw(), dir, sd, &stored)?,
+            Walk::Grant(rules) => acl::inherit(h.raw(), dir, sd, &stored, rules)?,
             Walk::Remove(rules) => {
                 acl::remove_inherited(h.raw(), sd, &stored, dir, shared || link, rules)?
             }
@@ -1522,7 +1528,7 @@ impl Propagation {
                         bail!("상속 차단 · 거부를 보장할 수 없음");
                     }
                 } else {
-                    acl::deny_inherited(h.raw(), &stored, dir, rules, access)?;
+                    acl::deny_inherited(h.raw(), sd, &stored, dir, rules, access)?;
                 }
             }
         }
@@ -2663,17 +2669,8 @@ mod tests {
 
     #[test]
     fn create_root_legacy_acl_preserves_stored_descriptors() {
-        use windows::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
         let t = creation_scratch();
-        let sd = crate::util::OwnedSd::from_sddl(&format!(
-            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
-            t.ids.real_user_sid
-        ))
-        .unwrap();
-        let h = acl::open_to_write_dacl(&t.root).unwrap();
-        unsafe {
-            SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, sd.ptr).unwrap();
-        }
+        acl::legacy_parent(&t.root);
         let root = format!(r"{}\root", t.root);
         let old = format!(r"{root}\old");
         let leaf = format!(r"{old}\file");
@@ -3114,18 +3111,37 @@ mod tests {
 
     #[test]
     fn deliberate_boundaries_settle_and_nested_roots_inherit() {
+        for legacy in [false, true] {
+            check_boundaries_and_nested_roots(legacy);
+        }
+    }
+
+    fn check_boundaries_and_nested_roots(legacy: bool) {
         let t = Scratch::new();
+        let repo = format!(r"{}\repo", t.root);
+        if legacy {
+            acl::legacy_parent(&t.root);
+        }
+        std::fs::create_dir(&repo).unwrap();
         let db = crate::state_db::locked_for_tests();
-        let root = std::slice::from_ref(&t.root);
+        let root = std::slice::from_ref(&repo);
         let apply_again = || apply(&db, &t.ids, root, &[], &[]).unwrap().0;
-        let protected = format!(r"{}\private", t.root);
+        let protected = format!(r"{}\private", repo);
         std::fs::create_dir(&protected).unwrap();
         acl::set_path_dacl_from_sddl(&protected, "D:P(A;;0x1301bf;;;S-1-3-4)", "protected child")
             .unwrap();
-        let dir = format!(r"{}\existing", t.root);
+        let dir = format!(r"{}\existing", repo);
         let leaf = format!(r"{dir}\old");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(&leaf, b"old").unwrap();
+        let open_dir = || acl::open_to_write_dacl(&dir).unwrap();
+        let old_sd = acl::inheritance_sd(open_dir().raw()).unwrap();
+        let original = |path: &str| acl::read_aces(path).unwrap();
+        let clean = (original(&repo), original(&dir), original(&leaf));
+        if legacy {
+            assert!(!stored_security(&repo).1);
+            assert!(clean.0.iter().all(|a| a.inherited));
+        }
         let before = stored_security(&protected);
         let first = apply_again();
         assert_eq!(first.writes, 1);
@@ -3133,11 +3149,11 @@ mod tests {
         assert!(first.warnings[0].message.contains(&protected));
         assert!(first.warnings[0].denial.is_none());
         assert!(acl::sd_dacl_protected(&acl::read_file_dacl(&protected).unwrap().0).unwrap());
-        assert_eq!(write_record(db.conn(), &t.root).unwrap().unwrap().2, 1);
+        assert_eq!(write_record(db.conn(), &repo).unwrap().unwrap().2, 1);
         assert_eq!(stored_security(&protected), before);
         // Let Windows itself populate matching new objects. The existing
         // objects must get the same inherited ACEs in the same order.
-        let new_dir = format!(r"{}\new", t.root);
+        let new_dir = format!(r"{}\new", repo);
         let new_leaf = format!(r"{dir}\new");
         std::fs::create_dir(&new_dir).unwrap();
         std::fs::write(&new_leaf, b"new").unwrap();
@@ -3149,22 +3165,30 @@ mod tests {
         assert_eq!((inherited(&dir), inherited(&leaf)), expected);
         assert!(apply_again().warnings.is_empty());
         std::fs::remove_dir(protected).unwrap();
-        mark_write_unfinished(
-            db.conn(),
-            &t.root,
-            path_id::capture_file_id(&t.root).unwrap(),
-        )
-        .unwrap();
+        if legacy {
+            // Simulate a crash after writing the root but before this child.
+            use windows::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
+            unsafe {
+                SetKernelObjectSecurity(open_dir().raw(), DACL_SECURITY_INFORMATION, old_sd.ptr)
+                    .unwrap();
+            }
+        }
+        mark_write_unfinished(db.conn(), &repo, path_id::capture_file_id(&repo).unwrap()).unwrap();
         assert_eq!(apply_again().writes, 1);
         assert_eq!((inherited(&dir), inherited(&leaf)), expected);
         let second = apply_again();
         assert_eq!((second.writes, second.unchanged), (0, 1));
         assert!(second.warnings.is_empty());
         forget(&db, &t.ids, root, false, false).unwrap();
+        // No stale explicit copy or doubled inherited block, even on
+        // objects created while the grant was active.
+        assert_eq!((inherited(&repo), inherited(&dir), inherited(&leaf)), clean);
+        assert_eq!(inherited(&new_dir), clean.1);
+        assert_eq!(inherited(&new_leaf), clean.2);
         // Nested roots inherit even when both were requested together.
-        for pair in [[t.root.clone(), dir.clone()], [dir.clone(), t.root.clone()]] {
+        for pair in [[repo.clone(), dir.clone()], [dir.clone(), repo.clone()]] {
             apply(&db, &t.ids, &pair, &[], &[]).unwrap();
-            let outer = root_row(db.conn(), &t.root).unwrap().unwrap().1;
+            let outer = root_row(db.conn(), &repo).unwrap().unwrap().1;
             let inner = root_row(db.conn(), &dir).unwrap().unwrap().1;
             for p in [&dir, &leaf] {
                 let a = inherited(p);
@@ -3430,6 +3454,54 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("명시적 허용"));
+    }
+
+    #[test]
+    fn denies_reach_new_files_under_legacy_directories_and_are_removed() {
+        let t = Scratch::new();
+        acl::legacy_parent(&t.root);
+        let user = "S-1-5-21-8-4-1-1002";
+        let session = new_session_deny_sid().unwrap();
+        let entries = |file: &str| {
+            acl::stored_aces(acl::open_to_write_dacl(file).unwrap().raw(), file).unwrap()
+        };
+        for sid in [user, session.as_str()] {
+            let root = format!(r"{}\secret-{sid}", t.root);
+            let dir = format!(r"{root}\dir");
+            std::fs::create_dir_all(&dir).unwrap();
+            let original = acl::read_aces(&dir).unwrap();
+            let change = |add: bool| {
+                if sid == user {
+                    acl::apply_sandbox_aces_over(
+                        &root,
+                        user,
+                        acl::SbAceSet {
+                            deny: add.then_some(acl::DenyMask::ReadDeny),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap();
+                } else {
+                    acl::session_entry(&root, sid, "session_write", add).unwrap();
+                }
+            };
+            change(true);
+            let files = [format!(r"{root}\new-{sid}"), format!(r"{dir}\new-{sid}")];
+            for file in &files {
+                std::fs::write(file, b"file").unwrap();
+                assert!(
+                    entries(file)
+                        .iter()
+                        .any(|a| a.sid == sid && a.inherited && a.deny)
+                );
+            }
+            change(false);
+            for file in &files {
+                assert!(!entries(file).iter().any(|a| a.sid == sid));
+            }
+            assert_eq!(acl::read_aces(&dir).unwrap(), original);
+        }
     }
 
     #[test]

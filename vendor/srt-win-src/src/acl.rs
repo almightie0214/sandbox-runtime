@@ -738,7 +738,7 @@ pub(crate) fn inheritance_sd(h: HANDLE) -> Result<OwnedSd> {
 fn with_inheritance<T>(
     dir: bool,
     parent: &OwnedSd,
-    child: &OwnedSd,
+    child: PSECURITY_DESCRIPTOR,
     removed: &[AceView],
     apply: impl FnOnce(PSECURITY_DESCRIPTOR) -> Result<T>,
 ) -> Result<T> {
@@ -760,9 +760,9 @@ fn with_inheritance<T>(
     // SAFETY: the original descriptor backs both SIDs and every kept ACE.
     // The private descriptor is released even on a failed write.
     unsafe {
-        GetSecurityDescriptorOwner(child.ptr, &mut owner, &mut defaulted)?;
-        GetSecurityDescriptorGroup(child.ptr, &mut group, &mut defaulted)?;
-        GetSecurityDescriptorDacl(child.ptr, &mut present, &mut acl, &mut defaulted)?;
+        GetSecurityDescriptorOwner(child, &mut owner, &mut defaulted)?;
+        GetSecurityDescriptorGroup(child, &mut group, &mut defaulted)?;
+        GetSecurityDescriptorDacl(child, &mut present, &mut acl, &mut defaulted)?;
         if acl.is_null() {
             bail!("null DACL");
         }
@@ -798,15 +798,77 @@ fn with_inheritance<T>(
     }
 }
 
-pub(crate) fn inherit(h: HANDLE, dir: bool, parent: &OwnedSd, child: &OwnedSd) -> Result<()> {
-    inherit_without(h, dir, parent, child, &[])
+pub(crate) fn inherit(
+    h: HANDLE,
+    dir: bool,
+    parent: &OwnedSd,
+    child: &OwnedSd,
+    grant: &[AceView],
+) -> Result<()> {
+    with_inheritance_marks(dir, parent, child, grant, |sd| {
+        inherit_without(h, dir, parent, sd, &[])
+    })
+}
+
+fn with_inheritance_marks(
+    dir: bool,
+    parent: &OwnedSd,
+    child: &OwnedSd,
+    additions: &[AceView],
+    apply: impl FnOnce(PSECURITY_DESCRIPTOR) -> Result<()>,
+) -> Result<()> {
+    if sd_dacl_auto_inherited(child)? {
+        return apply(child.ptr);
+    }
+
+    // Legacy ACEs lack INHERITED_ACE. Windows can identify the inherited
+    // block only against the parent without our additions. Derive that
+    // input even on replay, when the parent was stamped in a prior run.
+    // Only the classification uses this list. The actual inheritance is
+    // always calculated from the full, current parent.
+    use windows::Win32::Security::{
+        ConvertToAutoInheritPrivateObjectSecurity, DestroyPrivateObjectSecurity,
+    };
+    let mut pending = additions.to_vec();
+    let kept = filter_aces(descriptor_acl(parent.ptr)?, |hdr, bytes| {
+        if let Some(mut a) = ace_view(hdr, bytes) {
+            // At depth > 1 the parent's copy is itself inherited.
+            a.inherited = false;
+            if a.flags != 0
+                && let Some(i) = pending.iter().position(|g| *g == a)
+            {
+                pending.swap_remove(i);
+                return false;
+            }
+        }
+        true
+    })?;
+    let baseline = rebuild_acl_seq(kept.2, &[AclPart::Kept(&kept)])?;
+    let mut sd = SECURITY_DESCRIPTOR::default();
+    let before = PSECURITY_DESCRIPTOR((&raw mut sd).cast());
+    let mut converted = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        InitializeSecurityDescriptor(before, SECURITY_DESCRIPTOR_REVISION)?;
+        SetSecurityDescriptorDacl(before, true, Some(baseline.as_ptr()), false)?;
+        ConvertToAutoInheritPrivateObjectSecurity(
+            Some(before),
+            child.ptr,
+            &mut converted,
+            None,
+            dir,
+            &file_mapping(),
+        )?;
+        let result = apply(converted);
+        DestroyPrivateObjectSecurity(&raw mut converted)?;
+        result
+    }
 }
 
 fn inherit_without(
     h: HANDLE,
     dir: bool,
     parent: &OwnedSd,
-    child: &OwnedSd,
+    child: PSECURITY_DESCRIPTOR,
     removed: &[AceView],
 ) -> Result<()> {
     with_inheritance(dir, parent, child, removed, |new| unsafe {
@@ -888,14 +950,19 @@ impl SandboxAccess {
     // those rights from consideration. An allow to an unknown or possible
     // group is conservatively treated as accessible. Ignore inherit-only
     // entries here; descendants are visited separately.
-    fn may_access(&self, sd: &OwnedSd, rules: &[AceView], protected: bool) -> Result<bool> {
+    fn may_access(
+        &self,
+        sd: PSECURITY_DESCRIPTOR,
+        rules: &[AceView],
+        protected: bool,
+    ) -> Result<bool> {
         let mut remaining = if protected {
             Mask::FILE_ALL.bits()
         } else {
             rules.iter().fold(0, |bits, r| bits | r.mask)
         };
         let mut open = false;
-        filter_aces(descriptor_acl(sd.ptr)?, |hdr, bytes| {
+        filter_aces(descriptor_acl(sd)?, |hdr, bytes| {
             if remaining == 0
                 || open
                 || hdr.AceFlags & 0x08 != 0
@@ -930,7 +997,7 @@ impl SandboxAccess {
         sd: &OwnedSd,
         rules: &[AceView],
     ) -> Result<bool> {
-        Ok(!self.may_match(&handle_owner(h)?) && !self.may_access(sd, rules, true)?)
+        Ok(!self.may_match(&handle_owner(h)?) && !self.may_access(sd.ptr, rules, true)?)
     }
 }
 
@@ -949,12 +1016,38 @@ fn file_mapping() -> windows::Win32::Security::GENERIC_MAPPING {
 // for later removal. Never replace an unrelated explicit group deny.
 pub(crate) fn deny_inherited(
     h: HANDLE,
-    sd: &OwnedSd,
+    parent: &OwnedSd,
+    child: &OwnedSd,
     dir: bool,
     rules: &[AceView],
     access: &SandboxAccess,
 ) -> Result<()> {
-    let acl = descriptor_acl(sd.ptr)?;
+    // Only directories pass the deny on to new objects. A file may
+    // have another name elsewhere; never infer its ACL from this parent.
+    if dir {
+        return with_inheritance_marks(dir, parent, child, rules, |sd| {
+            insert_deny(h, sd, true, true, rules, access)
+        });
+    }
+    insert_deny(
+        h,
+        child.ptr,
+        false,
+        sd_dacl_auto_inherited(child)?,
+        rules,
+        access,
+    )
+}
+
+fn insert_deny(
+    h: HANDLE,
+    sd: PSECURITY_DESCRIPTOR,
+    dir: bool,
+    auto: bool,
+    rules: &[AceView],
+    access: &SandboxAccess,
+) -> Result<()> {
+    let acl = descriptor_acl(sd)?;
     let direct = access.may_access(sd, rules, false)?;
     if direct
         && !rules
@@ -1025,7 +1118,7 @@ pub(crate) fn deny_inherited(
             AclPart::Kept(&kept),
         ],
     )?;
-    set_local_acl(h, &new, false, sd_dacl_auto_inherited(sd)?, None)
+    set_local_acl(h, &new, false, auto, None)
 }
 
 // Use the same Windows calculation as a grant on ordinary descendants.
@@ -1060,14 +1153,16 @@ pub(crate) fn remove_inherited(
     if has_cap && !protected && !isolated {
         // A previously protected copy can be explicit even after
         // inheritance is re-enabled. Omit that unique SID in the input.
-        return inherit_without(h, dir, parent, child, rules);
+        return inherit_without(h, dir, parent, child.ptr, rules);
     }
 
     // A grant may have subsumed a narrower inherited right (e.g.
     // WRITE_DAC). A separate full-control ACE does not justify keeping
     // the grant as well. Match whole ACEs, consuming each copy once.
     let mut original = if has_cap && !protected {
-        with_inheritance(dir, parent, child, &[], |sd| ace_views(descriptor_acl(sd)?))?
+        with_inheritance(dir, parent, child.ptr, &[], |sd| {
+            ace_views(descriptor_acl(sd)?)
+        })?
     } else {
         Vec::new()
     };
@@ -1115,21 +1210,28 @@ pub(crate) fn remove_inherited(
     set_local_acl(h, &new, protected, sd_dacl_auto_inherited(child)?, None)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Propagate {
+    System,
+    ByHandle,
+    Local,
+}
+
 /// Walk only when inheritance changes or a walk was requested explicitly.
 /// A failed local edit must not widen into a propagating write.
 fn commit_dacl(
     target: DaclTarget<'_>,
     how: Commit,
-    compose: impl FnOnce(*const ACL) -> Result<BuiltAcl>,
+    compose: impl Fn(*const ACL) -> Result<BuiltAcl>,
 ) -> Result<Written> {
-    commit_checked(target, how, false, compose)
+    commit_checked(target, how, Propagate::System, compose)
 }
 
 fn commit_checked(
     target: DaclTarget<'_>,
     how: Commit,
-    walk_by_handle: bool,
-    compose: impl FnOnce(*const ACL) -> Result<BuiltAcl>,
+    propagate: Propagate,
+    compose: impl Fn(*const ACL) -> Result<BuiltAcl>,
 ) -> Result<Written> {
     let opened;
     let h = match target {
@@ -1147,11 +1249,22 @@ fn commit_checked(
     if how == Commit::IfChanged && before == after {
         return Ok(Written::Unchanged);
     }
-    let walk = how == Commit::Walk || !same_inheritable(&before, &after);
-    if walk && !walk_by_handle {
+    let walk = propagate != Propagate::Local
+        && (how == Commit::Walk || !same_inheritable(&before, &after));
+    // Only a tree write switches legacy ACLs to automatic inheritance.
+    // The file provider can identify copies of the parent's ACEs before
+    // we change the list. Never submit those again as explicit ACEs.
+    let auto = sd_dacl_auto_inherited(&sd)?;
+    let (_backing, old, new) = if walk && !auto && !protected {
+        let (view, acl) = read_handle_dacl(h, target.label())?;
+        (view, acl, compose(acl)?)
+    } else {
+        (sd, old, new)
+    };
+    if walk && propagate == Propagate::System {
         return write_tree(target, &new, protected);
     }
-    let auto = sd_dacl_auto_inherited(&sd)?;
+    let auto = auto || walk;
     write_dacl_on_object(h, old, &new, protected, auto)?;
     let (now, _) = handle_dacl(h, target.label(), SE_KERNEL_OBJECT)?;
     if sd_dacl_auto_inherited(&now)? != auto || sd_dacl_protected(&now)? != protected {
@@ -1723,14 +1836,14 @@ fn apply_session_aces(
     target: DaclTarget<'_>,
     sid: &str,
     set: SbAceSet,
-    compose: impl FnOnce(*const ACL) -> Result<BuiltAcl>,
+    compose: impl Fn(*const ACL) -> Result<BuiltAcl>,
 ) -> Result<Written> {
     use crate::persist::{Propagation, Walk};
     let path = target.label();
-    let (expected, links, dir) = crate::path_id::capture_id_and_links(path)?;
+    let (expected, _, dir) = crate::path_id::capture_id_and_links(path)?;
     if !dir {
         // A file has no children. Its own ACL is shared by every name.
-        return commit_checked(target, Commit::IfChanged, links > 1, compose);
+        return commit_checked(target, Commit::IfChanged, Propagate::Local, compose);
     }
     let prior: Vec<_> = read_aces_at(target)?
         .into_iter()
@@ -1765,7 +1878,7 @@ fn apply_session_aces(
     let written = commit_checked(
         DaclTarget::Handle(h.raw(), path),
         Commit::IfChanged,
-        true,
+        Propagate::ByHandle,
         compose,
     )?;
     if !desired.is_empty() {
@@ -2258,19 +2371,6 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
     } else {
         (open_to_write_dacl(path)?, false)
     };
-    let (sd, old) = handle_dacl(h.raw(), path, SE_KERNEL_OBJECT)?;
-    if old.is_null() {
-        bail!("null DACL on '{path}'");
-    }
-    let kept = filter_aces(old, |hdr, body| {
-        hdr.AceFlags & INHERITED_ACE == 0
-            && !ace_view(hdr, body).is_some_and(|a| {
-                a.sid == sid
-                    && a.deny == deny
-                    && a.mask == mask
-                    && (kind == "session_write" || a.flags == 0)
-            })
-    })?;
     let mut head = Vec::new();
     let mut tail = Vec::new();
     if add && deny {
@@ -2279,16 +2379,26 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
     if add && !deny {
         tail.push(NewAce::Allow(trustee.as_psid(), mask, flags));
     }
-    let new = rebuild_acl(kept.2, &head, &kept, &tail)?;
-    if walk || explicit_raw(old)? != explicit_raw(new.as_ptr())? {
-        write_dacl_on_object(
-            h.raw(),
-            old,
-            &new,
-            sd_dacl_protected(&sd)?,
-            sd_dacl_auto_inherited(&sd)?,
-        )?;
-    }
+    let (how, mode) = if walk {
+        (Commit::Walk, Propagate::ByHandle)
+    } else {
+        (Commit::IfChanged, Propagate::Local)
+    };
+    commit_checked(DaclTarget::Handle(h.raw(), path), how, mode, |old| {
+        if old.is_null() {
+            bail!("null DACL on '{path}'");
+        }
+        let kept = filter_aces(old, |hdr, body| {
+            hdr.AceFlags & INHERITED_ACE == 0
+                && !ace_view(hdr, body).is_some_and(|a| {
+                    a.sid == sid
+                        && a.deny == deny
+                        && a.mask == mask
+                        && (kind == "session_write" || a.flags == 0)
+                })
+        })?;
+        rebuild_acl(kept.2, &head, &kept, &tail)
+    })?;
     if walk {
         use crate::persist::{Propagation, Walk};
         let mut report = Propagation::default();
@@ -2302,7 +2412,6 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
                 Walk::Remove(&rules)
             },
         );
-        WRITES.with(|w| w.set((w.get().0 + 1, w.get().1)));
         report.check_since(0)?;
     }
     Ok(())
@@ -2326,7 +2435,7 @@ pub fn write_persistent_aces_at(
     want: &[AceView],
     finish_walk: bool,
 ) -> Result<Written> {
-    write_persistent_checked(target, t, want, finish_walk, false)
+    write_persistent_checked(target, t, want, finish_walk, Propagate::System)
 }
 
 pub(crate) fn write_persistent_checked(
@@ -2334,7 +2443,7 @@ pub(crate) fn write_persistent_checked(
     t: &PersistentTrustees<'_>,
     want: &[AceView],
     finish_walk: bool,
-    walk_by_handle: bool,
+    propagate: Propagate,
 ) -> Result<Written> {
     let label = target.label();
     let stays = |hdr: &ACE_HEADER, body: &[u8]| {
@@ -2374,7 +2483,7 @@ pub(crate) fn write_persistent_checked(
     } else {
         Commit::Write
     };
-    commit_checked(target, how, walk_by_handle, compose)
+    commit_checked(target, how, propagate, compose)
         .with_context(|| format!("persistent ACEs '{label}'"))
 }
 
@@ -2401,6 +2510,25 @@ pub fn persistent_layout_ok(aces: &[AceView], t: &PersistentTrustees<'_>) -> boo
 }
 
 const INHERITED_ACE: u8 = 0x10;
+
+// Reproduce a TEMP directory with inheritable ACEs but no automatic
+// inheritance bit. The file provider would set it during setup.
+#[cfg(test)]
+pub(crate) fn legacy_parent(path: &str) {
+    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
+    let sd = crate::util::OwnedSd::from_sddl(&format!(
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
+        crate::sid::current_user_sid().unwrap()
+    ))
+    .unwrap();
+    let h = open_to_write_dacl(path).unwrap();
+    unsafe {
+        SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, sd.ptr).unwrap();
+    }
+    let (sd, _) = handle_dacl(h.raw(), path, SE_KERNEL_OBJECT).unwrap();
+    assert!(!sd_dacl_auto_inherited(&sd).unwrap());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2716,6 +2844,12 @@ mod tests {
     /// The persistent ACEs through the real DACL write and read.
     #[test]
     fn persistent_aces_round_trip_on_disk() {
+        for legacy in [false, true] {
+            check_persistent_aces(legacy);
+        }
+    }
+
+    fn check_persistent_aces(legacy: bool) {
         // Guests stands in for the sandbox group.
         const GROUP: &str = "S-1-5-32-546";
         let real = crate::sid::current_user_sid().unwrap();
@@ -2727,7 +2861,12 @@ mod tests {
             sandbox_user_sid: None,
             recorded_denies: None,
         };
-        let dir = std::env::temp_dir().join(format!("srtwin-persist-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("srtwin-persist-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        if legacy {
+            legacy_parent(base.to_str().unwrap());
+        }
+        let dir = base.join("root");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub").join("f.txt"), b"x").unwrap();
         let path = dir.to_str().unwrap();
@@ -2778,7 +2917,8 @@ mod tests {
         let below = read_aces(file.to_str().unwrap()).unwrap();
         assert!(!below.iter().any(|a| a.sid == cap || a.sid == GROUP));
 
-        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(after, before);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// What the profile read grant writes, per kind of path: one
