@@ -656,8 +656,10 @@ pub(crate) fn open_to_write_dacl(path: &str) -> Result<crate::util::OwnedHandle>
     Ok(crate::util::OwnedHandle(h))
 }
 
-/// Write `explicit` plus `old`'s inherited entries on the object alone. The
-/// auto-inherited mark survives only if the descriptor also carries
+/// Write `explicit` plus `old`'s inherited entries on the object alone.
+/// A noncanonical mix is normalized to explicit entries first, followed
+/// by inherited entries in their original order.
+/// The auto-inherited mark survives only if the descriptor also carries
 /// `SE_DACL_AUTO_INHERIT_REQ`; without it the system clears the mark.
 fn write_dacl_on_object(
     h: HANDLE,

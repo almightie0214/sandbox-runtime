@@ -12,10 +12,10 @@ A lightweight sandboxing tool for enforcing filesystem and network restrictions 
 
 ## Installation
 
-[배포 파일](https://github.com/almightie0214/sandbox-runtime/releases/download/v0.0.83-theora.3/almightie0214-sandbox-runtime-0.0.83-theora.3.tgz)을 내려받은 폴더에서 실행합니다.
+[배포 파일](https://github.com/almightie0214/sandbox-runtime/releases/download/v0.0.83-theora.4/almightie0214-sandbox-runtime-0.0.83-theora.4.tgz)을 내려받은 폴더에서 실행합니다.
 
 ```bash
-npm install -g ./almightie0214-sandbox-runtime-0.0.83-theora.3.tgz
+npm install -g ./almightie0214-sandbox-runtime-0.0.83-theora.4.tgz
 ```
 
 ## Basic Usage
