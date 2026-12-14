@@ -5163,8 +5163,8 @@ describe.if(isWindows)('Windows sandbox: srt-win helpers', () => {
     expect(r.user.inSandboxGroup).toBe(true)
     expect(r.user.credPresent).toBe(true)
     // Keep in sync with SETUP_VERSION (vendor/srt-win-src/src/install.rs).
-    expect(r.user.markerVersion).toBe(3)
-    expect(r.user.setupVersion).toBe(3)
+    expect(r.user.markerVersion).toBe(4)
+    expect(r.user.setupVersion).toBe(4)
     expect(r.wfp.userSid).toBe(r.user.sid)
     // Combined `srt-win status` returns the same objects the two
     // per-noun calls do (one spawn instead of two).

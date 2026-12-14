@@ -1371,6 +1371,9 @@ impl DenyMask {
             // belt-and-braces (it survives a constant change).
             DenyMask::WriteDeny => Mask::FILE_GENERIC_WRITE
                 .with(Mask::DELETE)
+                // Protect the contents of the denied directory, including
+                // against DELETE_CHILD inherited from a writable ancestor.
+                .with(Mask::FILE_DELETE_CHILD)
                 .with(Mask::FILE_WRITE_ATTRIBUTES)
                 .without(Mask::SYNCHRONIZE)
                 .without(Mask::READ_CONTROL)
@@ -1798,6 +1801,10 @@ pub enum ProfileAce {
     File,
 }
 
+pub(crate) fn inheritable_profile_read(group: &str) -> AceView {
+    AceView::explicit(false, group, Mask::FILE_READ_EXEC.bits(), OICI)
+}
+
 /// Whether `a` is an entry this product manages on a persistent path. A
 /// group or capability DENY the record does not list is FOREIGN: never
 /// counted, never removed (a deny only narrows the sandbox account).
@@ -1889,7 +1896,7 @@ pub fn persistent_aces(w: &PersistentWant<'_>) -> Vec<AceView> {
         let rx = Mask::FILE_READ_EXEC.bits();
         v.push(match p {
             ProfileAce::Container => AceView::explicit(false, g, Mask::DIR_LIST.bits(), NO_INHERIT),
-            ProfileAce::Granted => AceView::explicit(false, g, rx, OICI),
+            ProfileAce::Granted => inheritable_profile_read(g),
             ProfileAce::File => AceView::explicit(false, g, rx, NO_INHERIT),
         });
     }
@@ -2106,8 +2113,15 @@ pub(crate) fn session_entry(path: &str, sid: &str, kind: &str, add: bool) -> Res
                 && !ace_view(hdr, body).is_some_and(|a| {
                     a.sid == sid
                         && a.deny == deny
-                        && a.mask == mask
-                        && (kind == "session_write" || a.flags == 0)
+                        // Both the current write deny and the narrower one
+                        // left by earlier builds have DELETE. Match that bit
+                        // to remove either while keeping this SID's parent
+                        // guard, which denies only FILE_DELETE_CHILD.
+                        && if kind == "session_write" {
+                            a.mask & Mask::DELETE.bits() != 0
+                        } else {
+                            a.mask == mask && a.flags == 0
+                        }
                 })
         })?;
         rebuild_acl(kept.2, &head, &kept, &tail)
@@ -3637,7 +3651,47 @@ mod tests {
     }
 
     #[test]
+    fn narrower_write_deny_is_detected_and_replaced_without_removing_the_parent_guard() {
+        let dir = std::env::temp_dir().join(crate::persist::new_capability_sid().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let p = dir.to_str().unwrap();
+        let user = crate::sid::current_user_sid().unwrap();
+        let sid = crate::persist::new_session_deny_sid().unwrap();
+        let old = format!("D:P(D;OICI;0x10116;;;{sid})(A;OICI;FA;;;{user})");
+        set_path_dacl_from_sddl(p, &old, "narrow deny").unwrap();
+        assert!(!sandbox_deny_present(p, &sid).unwrap());
+        apply_sandbox_aces(
+            p,
+            &sid,
+            SbAceSet {
+                deny: Some(DenyMask::WriteDeny),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(sandbox_deny_present(p, &sid).unwrap());
+        set_path_dacl_from_sddl(p, &old, "session deny").unwrap();
+        session_entry(p, &sid, "session_fdc", true).unwrap();
+        session_entry(p, &sid, "session_write", true).unwrap();
+        assert!(sandbox_deny_present(p, &sid).unwrap());
+        session_entry(p, &sid, "session_write", false).unwrap();
+        let masks = || {
+            read_aces(p)
+                .unwrap()
+                .into_iter()
+                .filter(|a| a.sid == sid)
+                .map(|a| a.mask)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(masks(), [Mask::FILE_DELETE_CHILD.bits()]);
+        session_entry(p, &sid, "session_fdc", false).unwrap();
+        assert!(masks().is_empty());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn mask_consts_regression() {
+        assert_eq!(DenyMask::WriteDeny.bits(), 0x10156);
         let m = Mask::MODIFY_NO_FDC;
         assert_eq!(m.bits(), 0x0013_01bf);
         assert_ne!(m.bits() & Mask::DELETE.bits(), 0, "must carry DELETE");

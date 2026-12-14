@@ -18,6 +18,8 @@ A lightweight sandboxing tool for enforcing filesystem and network restrictions 
 
 ## Installation
 
+**Windows에서 이 판으로 올린 뒤에는 `theora-srt windows-install`을 한 번 다시 실행해야 합니다.** 관리자 승인이 필요합니다. 설치할 때 적용하는 쓰기 금지에 폴더 안의 항목을 삭제하지 못하도록 하는 권한이 추가됐습니다.
+
 Theora의 자동 검사와 설치 안내가 이 판을 참조하기 전에 아래 배포 파일을 먼저 공개해야 합니다. Windows에서 저장소의 하위 항목에만 쓰기 제한이 있으면 나머지 범위로 시작합니다. `acl grant --persistent`가 성공하면 표준 출력에 `warnings` 배열을 반환합니다. 쓰기 허용에서 제외한 항목은 실제로 부여할 때만 원인별로 묶어 알립니다. 부여 뒤 이름이 늘어난 파일도 회수할 때 검사합니다. 권한 부족이나 일시 오류가 있을 때만 다음 부여에서 다시 시도합니다. 맨 위 대상의 권한 변경 권리가 부족하면 종료 코드 27과 함께 표준 출력에 `denials`와 `problems`를 반환합니다.
 
 포크 저장소 맨 위에서 다음 명령을 실행합니다. [패키지 판 번호](package.json)로 [배포 목록](https://github.com/almightie0214/sandbox-runtime/releases)에서 해당 파일을 내려받은 뒤 설치합니다.
@@ -779,7 +781,7 @@ After install, `SandboxManager.initialize()` and the `theora-srt` CLI work as on
 
 Programmatic install/uninstall are exported as `installWindowsSandbox()` / `uninstallWindowsSandbox()`.
 
-**Upgrading from an earlier release: run `windows-install` once more** (one UAC prompt). It upgrades the existing install in place; nothing has to be uninstalled first, and this is the only reinstall this release asks for. The install records a setup version, and this release raises it (2 → 3) because it keeps write grants on project directories between sessions (see [the child token and kept grants](#the-child-token-and-kept-write-grants)). Until the install is re-run, `initialize()` and `checkDependencies()` report that the sandbox was set up by a different release and say to re-run the install, and nothing is granted or run. Once it has been re-run, an older release on the same machine refuses to start its sandbox, instead of running commands under a token that the kept grants were not made for. Its message also says to re-run the install; with the older release that is a downgrade, so read the next paragraph first.
+**Upgrading from setup version 3 or earlier requires one more `theora-srt windows-install` with administrator approval.** Setup version 4 updates the installed write denies to include `FILE_DELETE_CHILD`. The command upgrades the existing installation in place. Until then, `initialize()` and `checkDependencies()` report a setup version mismatch. Older builds that check the setup version will also refuse to run after this upgrade.
 
 **Going back to an earlier release:** run `windows-uninstall` with this release first (or `srt-win acl forget --all` as each user who ran sandboxed sessions), then install the older one. An older release's install does not know about the kept grants and does not remove them, and under its token they would let any sandboxed command write those directories. `srt-win user status` lists the directories that still carry one (`persistent_grants.roots`).
 

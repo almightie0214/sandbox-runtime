@@ -1223,27 +1223,32 @@ try {
   }
   Write-Host 'G6 ok: revoke + restore remove all sb-user ACEs; child loses access'
 
-  # G7: Users still has full control here, with no sandbox grant on the
-  # tree. Use an empty directory so rmdir cannot fail just for being full.
-  $empty = Join-Path $g3bDir 'empty'
-  $blockedDir = Join-Path $g3bDir 'blocked'
-  $other = Join-Path $g3bDir 'other'
-  New-Item -ItemType Directory -Path $empty,$blockedDir,$other | Out-Null
-  $inner = Join-Path $blockedDir 'inner.txt'
-  $otherFile = Join-Path $other 'other.txt'
-  'INNER' | Set-Content $inner
-  'OTHER' | Set-Content $otherFile
-  $before = (Get-Acl $g3bDir).Sddl
-  $untouched = (Get-Acl $other).Sddl, (Get-Acl $otherFile).Sddl
-  $body = @{ denyRead = @($g3bFile,$empty,$blockedDir) } | ConvertTo-Json -Compress
-  Stdin @('acl','stamp','--holder-pid',$PID,'--sandbox-user-sid',$sbSid) $body
-  if ((Get-Acl $other).Sddl -ne $untouched[0] -or
-      (Get-Acl $otherFile).Sddl -ne $untouched[1]) {
-    throw 'G7: parent deny changed a sibling subtree'
-  }
-  # Call Delete directly. cmd's del can fail while enumerating the
-  # directory, before it even attempts to delete the named inner file.
-  $probe = @'
+  # G7: the parent inherits Users full control from g3bDir. An empty
+  # directory ensures Delete cannot fail just because it has contents.
+  foreach ($policy in 'denyRead','denyWrite') {
+    $parent = Join-Path $g3bDir $policy
+    $empty = Join-Path $parent 'empty'
+    $blockedDir = Join-Path $parent 'blocked'
+    $other = Join-Path $parent 'other'
+    New-Item -ItemType Directory -Path $parent,$empty,$blockedDir,$other | Out-Null
+    $file = Join-Path $parent 'sec.txt'
+    $inner = Join-Path $blockedDir 'inner.txt'
+    $take = Join-Path $blockedDir 'take.txt'
+    $otherFile = Join-Path $other 'other.txt'
+    $file,$inner,$take,$otherFile | ForEach-Object { 'data' | Set-Content $_ }
+    $original = @{}
+    foreach ($path in $parent,$file,$empty,$blockedDir,$inner,$take,$other,$otherFile) {
+      $original[$path] = (Get-Acl $path).Sddl
+    }
+    $body = @{ $policy = @($file,$empty,$blockedDir) } | ConvertTo-Json -Compress
+    Stdin @('acl','stamp','--holder-pid',$PID,'--sandbox-user-sid',$sbSid) $body
+    foreach ($path in $other,$otherFile) {
+      if ((Get-Acl $path).Sddl -ne $original[$path]) {
+        throw "G7: $policy changed sibling permissions on $path"
+      }
+    }
+    # Use direct file calls. cmd's del can fail just enumerating the parent.
+    $probe = @'
 $ErrorActionPreference = 'Stop'
 $p = $env:G7_ROOT
 $deny = $env:G7_MODE -eq 'deny'
@@ -1254,7 +1259,8 @@ foreach ($op in @(
   { [IO.File]::Delete("$p\$file") },
   { [IO.Directory]::Move("$p\empty", "$p\moved") },
   { [IO.Directory]::Delete("$p\$dir") },
-  { [IO.File]::Delete("$p\blocked\inner.txt") }
+  { [IO.File]::Delete("$p\blocked\inner.txt") },
+  { [IO.File]::Move("$p\blocked\take.txt", "$p\outside.txt") }
 )) {
   if (!$deny) { & $op; continue }
   # Windows PowerShell can report access denied as IOException for directories.
@@ -1264,23 +1270,27 @@ foreach ($op in @(
 }
 "G7 $env:G7_MODE"
 '@
-  $probeArgs = @('--env', "G7_ROOT=$g3bDir", '--', $pwsh, '-NoProfile',
-                 '-NonInteractive', '-Command', $probe)
-  $r = RExec (@('--env','G7_MODE=deny') + $probeArgs)
-  if ($r.exit -ne 0 -or $r.out -notmatch 'G7 deny' -or
-      !(Test-Path $g3bFile) -or !(Test-Path $empty) -or !(Test-Path $inner)) {
-    throw "G7: expected five access denials. raw: $($r.raw)"
+    $probeArgs = @('--env', "G7_ROOT=$parent", '--', $pwsh, '-NoProfile',
+                   '-NonInteractive', '-Command', $probe)
+    $r = RExec (@('--env','G7_MODE=deny') + $probeArgs)
+    if ($r.exit -ne 0 -or $r.out -notmatch 'G7 deny' -or
+        !(Test-Path $file) -or !(Test-Path $empty) -or !(Test-Path $inner) -or
+        !(Test-Path $take) -or (Test-Path "$parent\outside.txt")) {
+      throw "G7: expected six access denials for $policy. raw: $($r.raw)"
+    }
+    Run @('acl','restore','--holder-pid',$PID,'--sandbox-user-sid',$sbSid)
+    foreach ($path in $original.Keys) {
+      if ((Get-Acl $path).Sddl -ne $original[$path]) {
+        throw "G7: $policy restore changed permissions on $path"
+      }
+    }
+    $r = RExec (@('--env','G7_MODE=allow') + $probeArgs)
+    if ($r.exit -ne 0 -or $r.out -notmatch 'G7 allow' -or !(Test-Path "$parent\outside.txt") -or
+        (Test-Path @($file,"$parent\moved.txt",$empty,"$parent\moved",$inner,$take) | Where-Object { $_ })) {
+      throw "G7: $policy control operations failed after restore. raw: $($r.raw)"
+    }
+    Write-Host "G7 ok: $policy protected targets and contents, siblings unchanged, permissions restored"
   }
-  Run @('acl','restore','--holder-pid',$PID,'--sandbox-user-sid',$sbSid)
-  if ((Get-Acl $g3bDir).Sddl -ne $before) {
-    throw 'G7: restore changed the parent DACL'
-  }
-  $r = RExec (@('--env','G7_MODE=allow') + $probeArgs)
-  if ($r.exit -ne 0 -or $r.out -notmatch 'G7 allow' -or
-      (Test-Path @($g3bFile,"$g3bDir\moved.txt",$empty,"$g3bDir\moved",$inner) | Where-Object { $_ })) {
-    throw "G7: control operations failed after restore. raw: $($r.raw)"
-  }
-  Write-Host 'G7 ok: file and directory protected, siblings unchanged, parent restored'
 } finally {
   # Best-effort: don't leak ACEs/stamps if a G-row threw mid-way.
   & $Exe acl revoke  --holder-pid $PID `
@@ -1840,4 +1850,4 @@ if ($null -ne (Get-LoopbackMode $Sublayer)) {
   throw "post-uninstall: the sublayer's loopback mode is still recorded: '$(Get-LoopbackMode $Sublayer)'"
 }
 $slRows = if ($slSkipped) { 'S4; S1-S3 SKIPPED' } else { 'S1-S4' }
-Write-Host "smoke-exec: PASS (R0b, V1/V1b/V1c/V1d, R1-R7c, R5g-R5j, R9/R9b, R11, R12, R13, R14, G1-G6/G3b, L0-L10, $slRows)"
+Write-Host "smoke-exec: PASS (R0b, V1/V1b/V1c/V1d, R1-R7c, R5g-R5j, R9/R9b, R11, R12, R13, R14, G1-G7/G3b, L0-L10, $slRows)"

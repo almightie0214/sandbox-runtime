@@ -156,7 +156,8 @@ CREATE TABLE IF NOT EXISTS persistent_denies (
   PRIMARY KEY (canonical_path, kind)
 );
 -- One row per path whose persistent ACEs were written: `spec` is the
--- ACE list the write was for, `done` is 0 from before the DACL write
+-- intended ACE list plus any previous entries until completion, so
+-- replay knows what may still be inherited. `done` is 0 before the write
 -- until it returned. A session start skips the write only on a row
 -- with `done = 1` for the same list and file id; crash recovery
 -- replays a row left at 0. A partial propagation (2) is retried at

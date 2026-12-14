@@ -829,8 +829,8 @@ fn converge_checked(
     let listed = recorded_denies(&want, record.as_ref().map(|r| r.1.as_str()));
     let t = ids.trustees_for(listed.as_deref());
     // The same entries, with no explicit deny behind one of our allows.
-    let same = acl::persistent_on_disk(&aces, &t, is_dir) == acl::comparable(&want, is_dir)
-        && acl::persistent_layout_ok(&aces, &t);
+    let current = acl::persistent_on_disk(&aces, &t, is_dir);
+    let same = current == acl::comparable(&want, is_dir) && acl::persistent_layout_ok(&aces, &t);
     // Settled: no write is outstanding for this path, and (with ACEs
     // wanted) a write of exactly this list completed on this object.
     let settled = is_settled(record.as_ref(), want.is_empty(), &spec, &cur.as_bytes());
@@ -843,16 +843,6 @@ fn converge_checked(
         }
         return Ok(false);
     }
-    conn.execute(
-        "INSERT INTO persistent_writes (canonical_path, file_id, spec, done) \
-         VALUES (?1, ?2, ?3, 0) \
-         ON CONFLICT(canonical_path) DO UPDATE SET \
-           file_id = excluded.file_id, spec = excluded.spec, done = 0",
-        params![canon, cur.as_bytes().as_slice(), spec],
-    )
-    .context("record persistent write intent")?;
-    // The walk is spared only where nothing handed down changes, and
-    // never where the record cannot vouch that an earlier write finished.
     let unfinished = matches!(&record, Some((_, _, done)) if *done != 1);
     // Only repository capabilities need our pinned walk. Denies, profile
     // entries and their removal use the Windows file security provider.
@@ -861,12 +851,23 @@ fn converge_checked(
         .as_ref()
         .map(|r| entries_of_spec(&r.1))
         .unwrap_or_default();
-    let current = acl::persistent_on_disk(&aces, &t, is_dir);
     for a in &current {
         if !previous.contains(a) {
             previous.push(a.clone());
         }
     }
+    // A directory can already show the new list while its children still
+    // carry the old one. Keep both in the existing intent until success,
+    // including entries from an earlier interrupted attempt. The writer
+    // independently compares the actual inheritable entries on every edit.
+    let mut intent = want.clone();
+    for a in &previous {
+        if !intent.contains(a) {
+            intent.push(a.clone());
+        }
+    }
+    let finish_walk = is_dir && (unfinished || same) && intent.iter().any(|a| a.flags & 3 != 0);
+    record_intent(conn, canon, cur, &intent)?;
     let retiring = previous
         .iter()
         .any(|a| !a.deny && is_capability_sid(&a.sid) && !want.contains(a));
@@ -874,7 +875,7 @@ fn converge_checked(
         .iter()
         .filter(|a| !a.deny)
         .ne(want.iter().filter(|a| !a.deny));
-    let grant = is_root && (grants_changed || unfinished || same);
+    let grant = is_root && (grants_changed || finish_walk);
     let start = report.failures.len();
     let written = if is_dir && on.is_none() && (grant || retiring) {
         if is_root && std::path::Path::new(canon).parent().is_none() {
@@ -910,13 +911,8 @@ fn converge_checked(
         } else {
             &want
         };
-        let written = acl::write_persistent_checked(
-            pinned,
-            &t,
-            edit,
-            unfinished || same,
-            acl::Propagate::ByHandle,
-        )?;
+        let written =
+            acl::write_persistent_checked(pinned, &t, edit, finish_walk, acl::Propagate::ByHandle)?;
         if retiring {
             previous.retain(|a| !a.deny && a.flags != 0 && !want.contains(a));
             report.walk(h, canon, Walk::Remove(&previous));
@@ -933,14 +929,6 @@ fn converge_checked(
         }
         written
     } else {
-        // Forget marks every path unfinished before the transaction. If
-        // we're removing only local denies still present on disk and the
-        // record also contains no inheritable entry, there is no walk to
-        // finish. Keep the forced walk for replaying an interrupted write.
-        let removing_local_denies = want.is_empty()
-            && !current.is_empty()
-            && previous.iter().all(|a| a.deny && a.flags == 0);
-        let finish_walk = (unfinished || same) && !removing_local_denies;
         acl::write_persistent_aces_at(target, &t, &want, finish_walk)?
     };
     // 0 is a crashed write (replayed by any DB opener). 2 is a completed
@@ -962,8 +950,8 @@ fn converge_checked(
         )
     } else {
         conn.execute(
-            "UPDATE persistent_writes SET done = ?2 WHERE canonical_path = ?1",
-            params![canon, done],
+            "UPDATE persistent_writes SET done = ?2, spec = ?3 WHERE canonical_path = ?1",
+            params![canon, done, if done == 1 { spec } else { spec_of(&intent) }],
         )
     }
     .context("record persistent write completion")?;
@@ -1023,15 +1011,32 @@ pub(crate) fn carries_wanted(
     )
 }
 
-/// Put on record that the write on `canon` did not reach everything
-/// beneath it: the next converge walks the tree again, whatever the
-/// object itself carries.
-pub(crate) fn mark_write_unfinished(conn: &Connection, canon: &str, id: FileId) -> Result<()> {
+/// Keep what may still be inherited even when the directory itself is clean.
+pub(crate) fn mark_write_unfinished(
+    conn: &Connection,
+    canon: &str,
+    id: FileId,
+    remaining: impl IntoIterator<Item = AceView>,
+) -> Result<()> {
+    let mut intent = write_record(conn, canon)?
+        .filter(|r| r.0 == id.as_bytes())
+        .map(|r| entries_of_spec(&r.1))
+        .unwrap_or_default();
+    for entry in remaining {
+        if !intent.contains(&entry) {
+            intent.push(entry);
+        }
+    }
+    record_intent(conn, canon, id, &intent)
+}
+
+fn record_intent(conn: &Connection, canon: &str, id: FileId, intent: &[AceView]) -> Result<()> {
     conn.execute(
         "INSERT INTO persistent_writes (canonical_path, file_id, spec, done) \
-         VALUES (?1, ?2, '', 0) \
-         ON CONFLICT(canonical_path) DO UPDATE SET file_id = excluded.file_id, done = 0",
-        params![canon, id.as_bytes().as_slice()],
+         VALUES (?1, ?2, ?3, 0) \
+         ON CONFLICT(canonical_path) DO UPDATE SET \
+           file_id = excluded.file_id, spec = excluded.spec, done = 0",
+        params![canon, id.as_bytes().as_slice(), spec_of(intent)],
     )
     .context("record the write as unfinished")?;
     Ok(())
@@ -1049,15 +1054,16 @@ pub(crate) fn settled_on_object(
     if !carries_wanted(conn, ids, canon, on)? {
         return Ok(false);
     }
-    if wanted(conn, ids, canon, on.id)?.is_empty() {
+    let want = wanted(conn, ids, canon, on.id)?;
+    if want.is_empty() {
         conn.execute(
             "DELETE FROM persistent_writes WHERE canonical_path = ?1",
             params![canon],
         )?;
     } else {
         conn.execute(
-            "UPDATE persistent_writes SET done = 1 WHERE canonical_path = ?1",
-            params![canon],
+            "UPDATE persistent_writes SET done = 1, spec = ?2 WHERE canonical_path = ?1",
+            params![canon, spec_of(&want)],
         )?;
     }
     Ok(true)
@@ -2585,7 +2591,7 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         record_root(&t.conn, &t.ids, &path).unwrap();
         let id = path_id::capture_file_id(&path).unwrap();
-        mark_write_unfinished(&t.conn, &path, id).unwrap();
+        mark_write_unfinished(&t.conn, &path, id, []).unwrap();
         let moved = format!(r"{}\renamed", t.root);
         std::fs::rename(&path, &moved).unwrap();
         prune_gone(&t.conn).unwrap();
@@ -2598,7 +2604,8 @@ mod tests {
         assert_eq!(acl::read_aces(&path).unwrap(), replacement);
         t.assert_empty();
         record_root(&t.conn, &t.ids, &path).unwrap();
-        mark_write_unfinished(&t.conn, &path, path_id::capture_file_id(&path).unwrap()).unwrap();
+        mark_write_unfinished(&t.conn, &path, path_id::capture_file_id(&path).unwrap(), [])
+            .unwrap();
         std::fs::remove_dir(&path).unwrap();
         assert_eq!(
             forget_one(&t.conn, &t.ids, &path, false).unwrap(),
@@ -3085,6 +3092,7 @@ mod tests {
                         db.conn(),
                         &root,
                         path_id::capture_file_id(&root).unwrap(),
+                        [],
                     )
                     .unwrap();
                     apply(&db, &t.ids, roots, &[], &denies).unwrap();
@@ -3273,7 +3281,13 @@ mod tests {
                     .unwrap();
             }
         }
-        mark_write_unfinished(db.conn(), &repo, path_id::capture_file_id(&repo).unwrap()).unwrap();
+        mark_write_unfinished(
+            db.conn(),
+            &repo,
+            path_id::capture_file_id(&repo).unwrap(),
+            [],
+        )
+        .unwrap();
         assert_eq!(apply_again().writes, 1);
         assert_eq!((inherited(&dir), inherited(&leaf)), expected);
         let second = apply_again();
@@ -3397,7 +3411,7 @@ mod tests {
         let deny = SbAce::Deny(acl::DenyMask::WriteDeny);
         record_deny(&t.conn, &child, deny, "older", None).unwrap();
         let id = path_id::capture_file_id(&t.root).unwrap();
-        mark_write_unfinished(&t.conn, &t.root, id).unwrap();
+        mark_write_unfinished(&t.conn, &t.root, id, []).unwrap();
         let prior = write_record(&t.conn, &t.root).unwrap().unwrap();
         check_write_dac(&t.root, "allowWrite").unwrap();
         t.lock_root("");
@@ -3484,6 +3498,139 @@ mod tests {
         );
         marker_clear_ever_if_unused(&t.conn).unwrap();
         t.assert_empty();
+    }
+
+    #[test]
+    fn local_parent_replay_missing_record_and_already_removed_need_no_walk() {
+        let t = Scratch::new();
+        let db = &t.conn;
+        let parent = &t.root;
+        let sub = format!(r"{parent}\sub");
+        std::fs::create_dir(&sub).unwrap();
+        let before = stored_security(&sub);
+        let walks = acl::write_counts().0;
+        record_deny(db, parent, SbAce::DenyFdc, &sub, None).unwrap();
+        converge(db, &t.ids, parent).unwrap();
+        let id = path_id::capture_file_id(parent).unwrap();
+        mark_write_unfinished(db, parent, id, []).unwrap();
+        converge(db, &t.ids, parent).unwrap();
+        assert_eq!(write_record(db, parent).unwrap().unwrap().2, 1);
+        assert_eq!(acl::write_counts().0, walks);
+        db.execute("DELETE FROM persistent_writes", []).unwrap();
+        converge(db, &t.ids, parent).unwrap();
+        assert_eq!(acl::write_counts().0, walks);
+        // A failed forget rolls the rows back, but not the local edit.
+        mark_strip_begun(db, &sub).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        tx.execute("DELETE FROM persistent_denies", []).unwrap();
+        converge(&tx, &t.ids, parent).unwrap();
+        drop(tx);
+        converge(db, &t.ids, parent).unwrap();
+        assert_eq!(write_record(db, parent).unwrap().unwrap().2, 1);
+        assert_eq!(acl::write_counts().0, walks);
+        mark_strip_begun(db, &sub).unwrap();
+        db.execute("DELETE FROM persistent_denies", []).unwrap();
+        acl::write_persistent_aces(parent, &t.ids.trustees(), &[]).unwrap();
+        converge(db, &t.ids, parent).unwrap();
+        assert_eq!(acl::write_counts().0, walks);
+        assert_eq!(stored_security(&sub), before);
+        t.assert_empty();
+    }
+
+    #[test]
+    fn matching_inheritable_deny_without_a_write_record_needs_one_walk() {
+        let t = Scratch::new();
+        let db = &t.conn;
+        record_deny(
+            db,
+            &t.root,
+            SbAce::Deny(acl::DenyMask::ReadDeny),
+            &t.root,
+            None,
+        )
+        .unwrap();
+        converge(db, &t.ids, &t.root).unwrap();
+        db.execute("DELETE FROM persistent_writes", []).unwrap();
+        let walks = acl::write_counts().0;
+        converge(db, &t.ids, &t.root).unwrap();
+        assert_eq!(acl::write_counts().0, walks + 1);
+        assert!(!converge(db, &t.ids, &t.root).unwrap());
+        db.execute("DELETE FROM persistent_denies", []).unwrap();
+        converge(db, &t.ids, &t.root).unwrap();
+        t.assert_empty();
+    }
+
+    #[test]
+    fn inherited_parent_guard_is_removed_even_after_interrupted_replacement() {
+        for action in ["reuse", "forget", "interrupted"] {
+            let t = Scratch::new();
+            inheriting_parent(&t);
+            let db = &t.conn;
+            let parent = &t.root;
+            let child = format!(r"{parent}\sub");
+            let file = format!(r"{child}\file");
+            std::fs::create_dir(&child).unwrap();
+            std::fs::write(&file, b"x").unwrap();
+            record_deny(db, parent, SbAce::DenyFdc, &child, None).unwrap();
+            let id = path_id::capture_file_id(parent).unwrap();
+            let local = wanted(db, &t.ids, parent, id).unwrap();
+            let mut old = local.clone();
+            old[0].flags = acl::OICI.0 as u8;
+            let trustees = t.ids.trustees();
+            let has_guard = |p: &str| {
+                acl::read_aces(p)
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.sid == old[0].sid && a.deny && a.mask == old[0].mask)
+            };
+            acl::write_persistent_aces(parent, &trustees, &old).unwrap();
+            db.execute(
+                "INSERT INTO persistent_writes VALUES (?1,?2,?3,1)",
+                params![parent, id.as_bytes().as_slice(), spec_of(&old)],
+            )
+            .unwrap();
+            assert!(has_guard(&child) && has_guard(&file));
+            let walks = acl::write_counts().0;
+            if action == "reuse" {
+                converge(db, &t.ids, parent).unwrap();
+                assert_eq!(acl::write_counts().0, walks + 1);
+                assert!(has_guard(parent) && !has_guard(&child) && !has_guard(&file));
+            } else if action == "interrupted" {
+                // Replace only the parent's entry. The children still have
+                // copies, and the next attempt fails before completion.
+                acl::write_persistent_checked(
+                    DaclTarget::Path(parent),
+                    &trustees,
+                    &local,
+                    false,
+                    acl::Propagate::Local,
+                )
+                .unwrap();
+                mark_strip_begun(db, &child).unwrap();
+                let (h, _, _) =
+                    crate::profile::open_grant_object(parent, acl::Mask::READ_CONTROL.bits(), true)
+                        .unwrap();
+                let on = OpenObject {
+                    handle: h.raw(),
+                    id,
+                    is_dir: true,
+                };
+                converge_on(db, &t.ids, parent, Some(&on)).unwrap_err();
+                let (_, intent, done) = write_record(db, parent).unwrap().unwrap();
+                assert_eq!(done, 0);
+                assert!(entries_of_spec(&intent).contains(&old[0]));
+                assert!(has_guard(&file));
+            }
+            mark_strip_begun(db, &child).unwrap();
+            db.execute("DELETE FROM persistent_denies", []).unwrap();
+            converge(db, &t.ids, parent).unwrap();
+            assert_eq!(acl::write_counts().0, walks + 1, "{action}");
+            assert!(
+                !has_guard(parent) && !has_guard(&child) && !has_guard(&file),
+                "{action}"
+            );
+            t.assert_empty();
+        }
     }
 
     /// A strip that was begun stays on record when its transaction is

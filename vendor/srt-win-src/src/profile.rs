@@ -2140,6 +2140,17 @@ fn recorded_object_gone(r: &Recorded) -> bool {
     plan::revoke_action(at, by_id, network, reachable) == RevokeAction::Drop
 }
 
+// copies_beneath looks for grants to the current and previous groups.
+// Record those possible sources when their inherited copies outlive them.
+fn unfinished_read_revoke(conn: &Connection, ids: &Ids, path: &str, id: FileId) -> Result<()> {
+    let grants = ids
+        .group_sid
+        .iter()
+        .chain(&ids.previous_group_sids)
+        .map(|group| acl::inheritable_profile_read(group));
+    persist::mark_write_unfinished(conn, path, id, grants)
+}
+
 /// Open the node without following a link, check it is still what
 /// the plan saw, record it, and converge its ACEs through the handle.
 ///
@@ -2167,7 +2178,7 @@ fn stamp(
     upsert_row(store.conn, path, Some(o.id), node.kind, created)?;
     let obj = o.object();
     let unfinished = |cause: Option<String>, remaining: Vec<String>| -> Result<Stamped> {
-        persist::mark_write_unfinished(store.conn, path, o.id)?;
+        unfinished_read_revoke(store.conn, ids, path, o.id)?;
         Err(UnfinishedRevoke { cause, remaining }.into())
     };
     match persist::converge_on(store.conn, ids, path, Some(&obj)) {
@@ -2228,7 +2239,7 @@ fn converge_revoke(conn: &Connection, ids: &Ids, path: &str, o: &Opened) -> Resu
     if copies_beneath(path, ids).is_empty() {
         return Ok(false);
     }
-    persist::mark_write_unfinished(conn, path, o.id)?;
+    unfinished_read_revoke(conn, ids, path, o.id)?;
     persist::converge_on(conn, ids, path, Some(&obj))
 }
 
@@ -2390,7 +2401,7 @@ fn strip(store: &Store<'_>, ids: &Ids, r: &Recorded) -> Result<Stripped> {
             "DELETE FROM profile_paths WHERE canonical_path = ?1",
             params![r.path],
         )?;
-        persist::mark_write_unfinished(store.conn, p, id)?;
+        unfinished_read_revoke(store.conn, ids, p, id)?;
         return Err(why.into());
     }
     if !deferred {
@@ -5660,11 +5671,31 @@ mod tests {
             params![docs],
         )
         .unwrap();
-        persist::mark_write_unfinished(&conn, &docs, id).unwrap();
+        // The directory and its write record are already clean, but
+        // propagation was interrupted before reaching its children.
+        acl::write_persistent_checked(
+            acl::DaclTarget::Path(&docs),
+            &ids().trustees(),
+            &[],
+            false,
+            acl::Propagate::Local,
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM persistent_writes WHERE canonical_path = ?1",
+            params![docs],
+        )
+        .unwrap();
+        assert!(group_aces(&prof.join("Documents")).is_empty());
+        assert!(!copies_beneath(&docs, &ids()).is_empty());
+        unfinished_read_revoke(&conn, &ids(), &docs, id).unwrap();
+        let walks = acl::write_counts().0;
+        assert!(persist::converge_on(&conn, &ids(), &docs, None).unwrap());
+        assert_eq!(acl::write_counts().0, walks + 1);
+        assert!(copies_beneath(&docs, &ids()).is_empty());
         assert_eq!(recorded_kind(&conn, &docs, id).unwrap(), None);
         let report = grant(&store, &ids(), &layout, dropping_inclusions(), false).unwrap();
         assert!(report.stale_allow.is_empty(), "{report:?}");
-        assert!(report.removed >= 1, "{report:?}");
         assert!(group_aces(&prof.join("Documents")).is_empty());
         assert!(group_aces(&prof.join(r"Documents\deep\er\x.txt")).is_empty());
         assert_eq!(recorded_kind(&conn, &docs, id).unwrap(), None);
