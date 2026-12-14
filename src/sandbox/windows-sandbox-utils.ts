@@ -194,15 +194,23 @@ export type WindowsSandboxErrorCode =
 export class WindowsSandboxError extends Error {
   readonly code: WindowsSandboxErrorCode
   readonly subcommand?: string
+  readonly denials?: {
+    path: string
+    scope: 'allowCreate' | 'allowWrite'
+    ownerSid: string | null
+    ownerMapped: boolean | null
+  }[]
   constructor(
     code: WindowsSandboxErrorCode,
     message: string,
     subcommand?: string,
+    denials?: WindowsSandboxError['denials'],
   ) {
     super(message)
     this.name = 'WindowsSandboxError'
     this.code = code
     this.subcommand = subcommand
+    this.denials = denials
   }
 }
 
@@ -3420,11 +3428,29 @@ export async function grantWindowsAclPersistent(
       `${r.stderr || r.stdout}`,
   )
   if (r.status !== 0) {
+    let detail = r.stderr || r.stdout
+    let denials: WindowsSandboxError['denials']
+    if (r.status === 27) {
+      const last = detail.lastIndexOf('\n') + 1
+      // Cleanup can also exit 27 without a WRITE_DAC diagnosis.
+      if (detail[last] === '{') {
+        const data = JSON.parse(detail.slice(last))
+        if (
+          data.code === 'acl_write_dac_denied' &&
+          Array.isArray(data.denials)
+        ) {
+          denials = data.denials
+          detail = detail.slice(0, last).trimEnd()
+        }
+      }
+    }
     throw new WindowsSandboxError(
       r.status === 27 ? 'acl_write_dac_denied' : 'acl_grant_failed',
       `srt-win acl grant --persistent exited ${r.status} ` +
         (r.status === 2 ? '(partial — some inputs skipped)' : '(failed)') +
-        `: ${r.stderr || r.stdout}`,
+        `: ${detail}`,
+      'acl grant',
+      denials,
     )
   }
 }

@@ -1122,34 +1122,74 @@ fn record_deny(
 
 pub const EXIT_WRITE_DAC_DENIED: i32 = 27;
 
-#[derive(Debug)]
-pub struct WriteDacDenied {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeniedPath {
     path: String,
-    owner: String,
+    owner_sid: Option<String>,
+    owner_mapped: Option<bool>,
+    scope: &'static str,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WriteDacDenied(pub Vec<DeniedPath>);
 
 impl std::fmt::Display for WriteDacDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "'{}' (owner: {}): WRITE_DAC 권리가 없음 (cannot change the access list)",
-            self.path, self.owner
-        )
+        for (i, d) in self.0.iter().enumerate() {
+            if i != 0 {
+                writeln!(f)?;
+            }
+            write!(
+                f,
+                "'{}' (owner: {}): WRITE_DAC 권리가 없음 (cannot change the access list)",
+                d.path,
+                d.owner_sid.as_deref().unwrap_or("unknown")
+            )?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for WriteDacDenied {}
 
-pub(crate) fn check_write_dac(path: &str) -> Result<()> {
+pub(crate) fn check_write_dac(path: &str, scope: &'static str) -> Result<()> {
+    use crate::sid::{SidExistence, sid_account_exists};
     match acl::open_to_write_dacl(path) {
         Ok(_) => Ok(()),
-        Err(e) if crate::profile::is_access_denied(&e) => Err(WriteDacDenied {
-            path: path.to_owned(),
-            owner: acl::owner_sid(path).unwrap_or_else(|e| format!("unknown ({e:#})")),
+        Err(e) if crate::profile::is_access_denied(&e) => {
+            let owner_sid = acl::owner_sid(path).ok();
+            let owner_mapped = match owner_sid.as_deref().map(sid_account_exists) {
+                Some(Ok(SidExistence::Mapped)) => Some(true),
+                Some(Ok(SidExistence::Unmapped)) => Some(false),
+                _ => None,
+            };
+            Err(WriteDacDenied(vec![DeniedPath {
+                path: path.to_owned(),
+                owner_sid,
+                owner_mapped,
+                scope,
+            }])
+            .into())
         }
-        .into()),
         Err(e) => Err(e),
     }
+}
+
+// Check both kinds before recording even the first root.
+pub(crate) fn check_roots(create: &[String], write: &[String]) -> Result<()> {
+    let mut denied = Vec::new();
+    for (paths, scope) in [(create, "allowCreate"), (write, "allowWrite")] {
+        for path in paths {
+            if let Err(e) = check_write_dac(path, scope) {
+                denied.extend(e.downcast::<WriteDacDenied>()?.0);
+            }
+        }
+    }
+    if !denied.is_empty() {
+        return Err(WriteDacDenied(denied).into());
+    }
+    Ok(())
 }
 
 /// Only newly recorded, still uncommitted roots are candidates. Never
@@ -1272,36 +1312,26 @@ pub fn apply(
     db: &Locked,
     ids: &Ids,
     roots: &[String],
+    create: &[String],
     denies: &[(String, SbAce)],
 ) -> Result<(Applied, Vec<(String, SbAce)>)> {
+    crate::create::preflight(db, create, roots)?;
     let persistent: Vec<_> = denies
         .iter()
         .filter(|(_, a)| *a != SbAce::Deny(acl::DenyMask::WriteDeny))
         .cloned()
         .collect();
-    let result = apply_roots(db.conn(), ids, roots, &persistent)?;
-    db.session_writes(denies)?;
-    Ok(result)
-}
-
-fn apply_roots(
-    conn: &Connection,
-    ids: &Ids,
-    roots: &[String],
-    denies: &[(String, SbAce)],
-) -> Result<(Applied, Vec<(String, SbAce)>)> {
+    let conn = db.conn();
     if ids.group_sid.is_none() {
         bail!("no install record: run `srt-win install`");
-    }
-    // Check the entire batch before recording even the first root.
-    for root in roots {
-        check_write_dac(root)?;
     }
     // A kept grant whose volume was absent when it was forgotten: if
     // the volume is back, its ACEs come off now.
     retry_pending(conn, ids, false)?;
     retire_group_writes(conn, ids)?;
-    apply_checked(conn, ids, roots, denies)
+    let result = apply_checked(conn, ids, roots, &persistent)?;
+    db.session_writes(denies)?;
+    Ok(result)
 }
 
 fn apply_checked(
@@ -1418,7 +1448,7 @@ pub enum Forgot {
     /// the volume is back.
     Pending,
     /// Could not be completed; the root stays recorded.
-    Failed(String),
+    Failed(Option<WriteDacDenied>),
     /// `--force` only: the object could not be located; its record is
     /// gone and its ACEs may still be on disk.
     Dropped,
@@ -1542,7 +1572,7 @@ pub(crate) fn forget_one(conn: &Connection, ids: &Ids, canon: &str, force: bool)
 /// anywhere. Without WRITE_DAC, prove absence instead of retrying the
 /// same walk. Any uncertainty keeps the transaction and marker intact.
 fn strip_recorded(conn: &Connection, ids: &Ids, path: &str) -> Result<bool> {
-    let Err(denied) = check_write_dac(path) else {
+    let Err(denied) = check_write_dac(path, "allowWrite") else {
         return converge(conn, ids, path);
     };
     if !denied.is::<WriteDacDenied>() {
@@ -1887,7 +1917,7 @@ pub fn forget(
             Ok(r) => r,
             Err(e) => {
                 eprintln!("srt-win: forget '{t}': {e:#}");
-                Forgot::Failed(format!("{e:#}"))
+                Forgot::Failed(e.downcast::<WriteDacDenied>().ok())
             }
         };
         out.push((t, r));
@@ -2108,7 +2138,7 @@ mod tests {
             .unwrap();
             unsafe { SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, sd.ptr).unwrap() };
             assert!(
-                check_write_dac(&self.root)
+                check_write_dac(&self.root, "allowWrite")
                     .unwrap_err()
                     .is::<WriteDacDenied>()
             );
@@ -2624,7 +2654,26 @@ mod tests {
         let first = format!(r"{}\first", t.root);
         std::fs::create_dir(&first).unwrap();
         t.lock_root("");
-        let e = apply_roots(&t.conn, &t.ids, &[first, t.root.clone()], &[]).unwrap_err();
+        let second = format!(r"{}\second", t.root);
+        std::fs::create_dir(&second).unwrap();
+        acl::set_path_dacl_from_sddl(&second, "D:P(A;;0x1301bf;;;S-1-3-4)", "lock child").unwrap();
+        let db = crate::state_db::locked_for_tests();
+        let e = apply(
+            &db,
+            &t.ids,
+            std::slice::from_ref(&t.root),
+            &[first, second.clone()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(kept_roots(db.conn()).unwrap().is_empty());
+        let data = serde_json::to_value(e.downcast_ref::<WriteDacDenied>().unwrap()).unwrap();
+        assert_eq!(data[0]["path"], second);
+        assert_eq!(data[0]["scope"], "allowCreate");
+        assert_eq!(data[1]["path"], t.root);
+        assert_eq!(data[1]["scope"], "allowWrite");
+        assert_eq!(data[1]["ownerSid"], acl::owner_sid(&t.root).unwrap());
+        assert_eq!(data[1]["ownerMapped"], true);
         assert!(e.is::<WriteDacDenied>());
         let text = e.to_string();
         assert!(
@@ -2641,7 +2690,7 @@ mod tests {
         let t = Scratch::new();
         let child = format!(r"{}\child", t.root);
         std::fs::create_dir(&child).unwrap();
-        check_write_dac(&t.root).unwrap();
+        check_write_dac(&t.root, "allowWrite").unwrap();
         t.lock_root("");
         let e = apply_checked(
             &t.conn,
@@ -2665,7 +2714,7 @@ mod tests {
         let id = path_id::capture_file_id(&t.root).unwrap();
         mark_write_unfinished(&t.conn, &t.root, id).unwrap();
         let prior = write_record(&t.conn, &t.root).unwrap().unwrap();
-        check_write_dac(&t.root).unwrap();
+        check_write_dac(&t.root, "allowWrite").unwrap();
         t.lock_root("");
         apply_checked(
             &t.conn,
@@ -2687,7 +2736,7 @@ mod tests {
     #[test]
     fn write_dac_lost_with_a_partial_entry_keeps_the_record() {
         let t = Scratch::new();
-        check_write_dac(&t.root).unwrap();
+        check_write_dac(&t.root, "allowWrite").unwrap();
         t.lock_root(&format!("(A;;FR;;;{})", t.ids.group_sid.as_ref().unwrap()));
         apply_checked(&t.conn, &t.ids, std::slice::from_ref(&t.root), &[]).unwrap_err();
         assert!(root_row(&t.conn, &t.root).unwrap().is_some());

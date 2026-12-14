@@ -90,6 +90,14 @@ where
                 || e.is::<srt_win::create::CleanupAccessDenied>() =>
         {
             eprintln!("srt-win: error: {e:#}");
+            if let Some(denials) = e.downcast_ref::<srt_win::persist::WriteDacDenied>() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "code": "acl_write_dac_denied", "denials": denials,
+                    })
+                );
+            }
             srt_win::persist::EXIT_WRITE_DAC_DENIED
         }
         // Kept out by a profile grant or forget in progress: its own
@@ -2226,7 +2234,6 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                         .filter(|(_, a)| *a == modify)
                         .map(|(p, _)| p.clone())
                         .collect();
-                    srt_win::create::preflight(db, &create, &roots)?;
                     // A read deny is not carried onto a recorded profile path
                     // that this same call allows more specifically.
                     let allowed: Vec<String> = grants.iter().map(|(p, _)| p.clone()).collect();
@@ -2247,7 +2254,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                         eprintln!("srt-win: skipped: '{p}': {e}");
                     }
                     let (kept, per_session_denies) =
-                        persist::apply(db, &ids, &roots, &denies.targets)?;
+                        persist::apply(db, &ids, &roots, &create, &denies.targets)?;
                     db.grant_ancestors(&grants, &sandbox_user_sid)?;
                     // The session row is taken whether or not a profile
                     // grant is recorded: none is made or changed beside it.
@@ -2437,6 +2444,19 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 println!();
             }
             if failed > 0 {
+                let mut denials = Vec::new();
+                for (_, result) in out {
+                    if let persist::Forgot::Failed(Some(d)) = result {
+                        denials.extend(d.0);
+                    }
+                }
+                if !denials.is_empty() {
+                    return Err(
+                        anyhow::Error::new(persist::WriteDacDenied(denials)).context(format!(
+                            "acl forget: {failed} persistent grant(s) could not be removed"
+                        )),
+                    );
+                }
                 return Err(anyhow!(
                     "acl forget: {failed} persistent grant(s) could not be removed"
                 ));

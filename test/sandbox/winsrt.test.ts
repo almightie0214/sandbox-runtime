@@ -4528,6 +4528,34 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       expect(subs()).toEqual(['grant', 'revoke', 'restore'])
     })
 
+    it('keeps all denied paths independently of the diagnostic text', async () => {
+      const denials: WindowsSandboxError['denials'] = [
+        {
+          path: '\\\\?\\X:\\',
+          scope: 'allowCreate',
+          ownerSid: 'S-1-5-18',
+          ownerMapped: true,
+        },
+        {
+          path: dir,
+          scope: 'allowWrite',
+          ownerSid: 'S-1-5-21-1-2-3-4',
+          ownerMapped: false,
+        },
+      ]
+      aclResult.grant = {
+        ...exit(27),
+        stderr:
+          'permission failure\n' +
+          JSON.stringify({ code: 'acl_write_dac_denied', denials }),
+      }
+      const err = await rejection(config())
+      expect(err.code).toBe('acl_write_dac_denied')
+      expect(err.denials).toEqual(denials)
+      expect(err.message).toContain('permission failure')
+      expect(err.message).not.toContain('ownerSid')
+    })
+
     it('reports the pending creation root and failed path on cleanup access denial', async () => {
       capabilities = [...SRT_WIN_CAPABILITIES, 'allow-create']
       const cfg = config()
