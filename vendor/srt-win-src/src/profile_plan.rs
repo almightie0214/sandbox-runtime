@@ -2060,8 +2060,8 @@ pub fn stale_retry_attempts(bounded: bool, on_network: bool, past_budget: bool) 
 }
 
 /// Whether a retry of stale entries names the lock as a profile
-/// operation, which fails a starting session at once. A bounded retry is
-/// short, so a session that meets it waits for the lock instead.
+/// operation. A session waits for an automatic retry, including any
+/// walk still running when the budget for starting new work expires.
 pub fn stale_retry_marks_operation(bounded: bool) -> bool {
     !bounded
 }
@@ -2190,7 +2190,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bounded_retry_is_rare_short_and_stays_off_the_network() {
+    fn a_bounded_retry_is_rare_starts_no_work_after_budget_and_stays_local() {
         use super::{
             STALE_RETRY_INTERVAL_SECS as I, stale_retry_attempts as attempts,
             stale_retry_due as due, stale_retry_marks_operation as marks,
