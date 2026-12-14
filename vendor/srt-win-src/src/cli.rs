@@ -609,8 +609,8 @@ enum UserCmd {
 enum AclCmd {
     /// Read `{denyRead:[…], denyWrite:[…]}` from stdin and add an
     /// additive `(D;OICI;mask;;;<sid>)` ACE for the sandbox user on
-    /// each target plus a `(D;OICI;FILE_DELETE_CHILD;;;<sid>)` on
-    /// the parent — NO PROTECTED rewrite, no SD snapshot.
+    /// each target plus a `(D;;FILE_DELETE_CHILD;;;<sid>)` on
+    /// the immediate parent only. No PROTECTED rewrite or SD snapshot.
     /// Refcounted per holder; `acl restore` removes the ACE when
     /// the last holder releases. Globs are rejected; directory
     /// targets get an `(OI)(CI)` inheriting ACE covering the

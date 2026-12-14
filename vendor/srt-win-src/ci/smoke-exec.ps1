@@ -1112,8 +1112,8 @@ try {
   Write-Host 'G2 ok: DENY ACE + working-tree grant compose — sibling readable, stamped file denied'
 
   # ── G3: parent-FDC DENY — child cannot del/ren the stamped file ──
-  # The stamp adds (D;OICI;FILE_DELETE_CHILD;;;<sb-SID>) on the
-  # parent; explicit DENY is evaluated first, so even where the
+  # The stamp adds (D;;FILE_DELETE_CHILD;;;<sb-SID>) on the
+  # parent only. Explicit DENY is evaluated first, so even where the
   # parent inherits an allow-FDC the child has no path through it.
   $r = RExec @('--', $cmd, '/c', "del `"$secret`"")
   if (-not (Test-Path $secret) -or
@@ -1222,6 +1222,65 @@ try {
     throw "G6: child still reads after revoke. raw: $($r.raw)"
   }
   Write-Host 'G6 ok: revoke + restore remove all sb-user ACEs; child loses access'
+
+  # G7: Users still has full control here, with no sandbox grant on the
+  # tree. Use an empty directory so rmdir cannot fail just for being full.
+  $empty = Join-Path $g3bDir 'empty'
+  $blockedDir = Join-Path $g3bDir 'blocked'
+  $other = Join-Path $g3bDir 'other'
+  New-Item -ItemType Directory -Path $empty,$blockedDir,$other | Out-Null
+  $inner = Join-Path $blockedDir 'inner.txt'
+  $otherFile = Join-Path $other 'other.txt'
+  'INNER' | Set-Content $inner
+  'OTHER' | Set-Content $otherFile
+  $before = (Get-Acl $g3bDir).Sddl
+  $untouched = (Get-Acl $other).Sddl, (Get-Acl $otherFile).Sddl
+  $body = @{ denyRead = @($g3bFile,$empty,$blockedDir) } | ConvertTo-Json -Compress
+  Stdin @('acl','stamp','--holder-pid',$PID,'--sandbox-user-sid',$sbSid) $body
+  if ((Get-Acl $other).Sddl -ne $untouched[0] -or
+      (Get-Acl $otherFile).Sddl -ne $untouched[1]) {
+    throw 'G7: parent deny changed a sibling subtree'
+  }
+  # Call Delete directly. cmd's del can fail while enumerating the
+  # directory, before it even attempts to delete the named inner file.
+  $probe = @'
+$ErrorActionPreference = 'Stop'
+$p = $env:G7_ROOT
+$deny = $env:G7_MODE -eq 'deny'
+$file = if ($deny) { 'sec.txt' } else { 'moved.txt' }
+$dir = if ($deny) { 'empty' } else { 'moved' }
+foreach ($op in @(
+  { [IO.File]::Move("$p\sec.txt", "$p\moved.txt") },
+  { [IO.File]::Delete("$p\$file") },
+  { [IO.Directory]::Move("$p\empty", "$p\moved") },
+  { [IO.Directory]::Delete("$p\$dir") },
+  { [IO.File]::Delete("$p\blocked\inner.txt") }
+)) {
+  if (!$deny) { & $op; continue }
+  # Windows PowerShell can report access denied as IOException for directories.
+  try { & $op }
+  catch [UnauthorizedAccessException], [IO.IOException] { continue }
+  throw "Unexpected success: $op"
+}
+"G7 $env:G7_MODE"
+'@
+  $probeArgs = @('--env', "G7_ROOT=$g3bDir", '--', $pwsh, '-NoProfile',
+                 '-NonInteractive', '-Command', $probe)
+  $r = RExec (@('--env','G7_MODE=deny') + $probeArgs)
+  if ($r.exit -ne 0 -or $r.out -notmatch 'G7 deny' -or
+      !(Test-Path $g3bFile) -or !(Test-Path $empty) -or !(Test-Path $inner)) {
+    throw "G7: expected five access denials. raw: $($r.raw)"
+  }
+  Run @('acl','restore','--holder-pid',$PID,'--sandbox-user-sid',$sbSid)
+  if ((Get-Acl $g3bDir).Sddl -ne $before) {
+    throw 'G7: restore changed the parent DACL'
+  }
+  $r = RExec (@('--env','G7_MODE=allow') + $probeArgs)
+  if ($r.exit -ne 0 -or $r.out -notmatch 'G7 allow' -or
+      (Test-Path @($g3bFile,"$g3bDir\moved.txt",$empty,"$g3bDir\moved",$inner) | Where-Object { $_ })) {
+    throw "G7: control operations failed after restore. raw: $($r.raw)"
+  }
+  Write-Host 'G7 ok: file and directory protected, siblings unchanged, parent restored'
 } finally {
   # Best-effort: don't leak ACEs/stamps if a G-row threw mid-way.
   & $Exe acl revoke  --holder-pid $PID `

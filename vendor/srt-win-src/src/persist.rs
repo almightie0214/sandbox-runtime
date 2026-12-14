@@ -933,7 +933,15 @@ fn converge_checked(
         }
         written
     } else {
-        acl::write_persistent_aces_at(target, &t, &want, unfinished || same)?
+        // Forget marks every path unfinished before the transaction. If
+        // we're removing only local denies still present on disk and the
+        // record also contains no inheritable entry, there is no walk to
+        // finish. Keep the forced walk for replaying an interrupted write.
+        let removing_local_denies = want.is_empty()
+            && !current.is_empty()
+            && previous.iter().all(|a| a.deny && a.flags == 0);
+        let finish_walk = (unfinished || same) && !removing_local_denies;
+        acl::write_persistent_aces_at(target, &t, &want, finish_walk)?
     };
     // 0 is a crashed write (replayed by any DB opener). 2 is a completed
     // pass with omissions: retry only at the next grant for this root.
@@ -3092,6 +3100,58 @@ mod tests {
             }
             assert_eq!(snapshot(), original, "{pair:?}");
         }
+    }
+
+    #[test]
+    fn parent_delete_guard_is_local_on_stamp_restore_grant_and_forget() {
+        let t = Scratch::new();
+        inheriting_parent(&t);
+        let db = crate::state_db::locked_for_tests();
+        let user = "S-1-5-21-8-4-1-1002";
+        let repo = format!(r"{}\repo", t.root);
+        let sibling = format!(r"{}\sibling", t.root);
+        let file = format!(r"{sibling}\file");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        let below = || (stored_security(&sibling), stored_security(&file));
+        let untouched = below();
+        let parent = stored_security(&t.root);
+        let deny = [(repo.clone(), SbAce::Deny(acl::DenyMask::ReadDeny))];
+        let check = |sid: &str| {
+            assert!(acl::read_aces(&t.root).unwrap().iter().any(|a| {
+                a.sid == sid
+                    && a.deny
+                    && a.mask == acl::Mask::FILE_DELETE_CHILD.bits()
+                    && !a.inherited
+                    && a.flags == 0
+            }));
+            assert_eq!(below(), untouched);
+        };
+        let before = acl::write_counts();
+        assert_eq!(db.apply_aces(user, &deny).unwrap().1, 0);
+        check(user);
+        assert_eq!(
+            db.release_aces(user, crate::state_db::KIND_DENY).unwrap().1,
+            0
+        );
+        assert_eq!(acl::write_counts(), (before.0 + 2, before.1 + 2));
+        assert_eq!(stored_security(&t.root), parent);
+        assert_eq!(below(), untouched);
+
+        // Denying the root itself puts the guard outside the grant walk.
+        let roots = std::slice::from_ref(&repo);
+        let applied = apply(&db, &t.ids, roots, &[], &deny).unwrap().0;
+        assert_eq!(applied.local_writes, 1);
+        check(t.ids.group_sid.as_deref().unwrap());
+        let before = acl::write_counts();
+        assert_eq!(
+            forget_one(db.conn(), &t.ids, &repo, false).unwrap(),
+            Forgot::Removed
+        );
+        assert_eq!(acl::write_counts().1, before.1 + 1);
+        assert_eq!(stored_security(&t.root), parent);
+        assert_eq!(below(), untouched);
     }
 
     #[test]
