@@ -638,10 +638,10 @@ fn wanted(conn: &Connection, ids: &Ids, canon: &str, cur: FileId) -> Result<Vec<
     let cap = root_row(conn, canon)?
         .filter(|(id, _)| *id == cur)
         .map(|(_, sid)| sid);
-    let mut s = conn.prepare_cached(
-        "SELECT kind, mask, file_id FROM persistent_denies WHERE canonical_path = ?1",
-    )?;
-    let rows = s.query_map(params![canon], |r| {
+    let mut s = conn
+        .prepare_cached("SELECT kind, mask, file_id FROM persistent_denies WHERE file_id = ?1")?;
+    // Aliases share a DACL. Keep a deny while any name still requires it.
+    let rows = s.query_map(params![cur.as_bytes().as_slice()], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -655,7 +655,11 @@ fn wanted(conn: &Connection, ids: &Ids, canon: &str, cur: FileId) -> Result<Vec<
             continue;
         }
         match SbAce::parse(&kind, &mask)? {
-            SbAce::Deny(d) => deny = Some(d),
+            SbAce::Deny(d) => {
+                if deny != Some(acl::DenyMask::ReadDeny) {
+                    deny = Some(d);
+                }
+            }
             SbAce::DenyFdc => deny_fdc = true,
             SbAce::DenyDelete => deny_delete = true,
             SbAce::Grant(_) => bail!("persistent_denies holds a grant row for '{canon}'"),
@@ -693,24 +697,34 @@ fn spec_of(want: &[AceView]) -> String {
     want.iter().map(AceView::sddl).collect()
 }
 
-/// The DENY entries of a write record's text ([`spec_of`]): trustee
-/// and mask of each `(D;…)`. An entry that does not read as one is
-/// left out.
-fn denies_of_spec(spec: &str) -> Vec<AceView> {
+// Recover the exact trustees of an interrupted removal even if the
+// root no longer has its explicit entries.
+fn entries_of_spec(spec: &str) -> Vec<AceView> {
     spec.split(')')
         .filter_map(|ace| {
             let mut f = ace.trim_start_matches('(').split(';');
-            let (ty, _flags, mask) = (f.next()?, f.next()?, f.next()?);
+            let (ty, flags, mask) = (f.next()?, f.next()?, f.next()?);
             let sid = f.nth(2)?;
             let mask = u32::from_str_radix(mask.strip_prefix("0x")?, 16).ok()?;
-            (ty == "D").then(|| AceView {
-                deny: true,
+            matches!(ty, "A" | "D").then(|| AceView {
+                deny: ty == "D",
                 inherited: false,
-                flags: 0,
+                flags: if flags.contains("OI") || flags.contains("CI") {
+                    acl::OICI.0 as u8
+                } else {
+                    0
+                },
                 mask,
                 sid: sid.to_owned(),
             })
         })
+        .collect()
+}
+
+fn denies_of_spec(spec: &str) -> Vec<AceView> {
+    entries_of_spec(spec)
+        .into_iter()
+        .filter(|a| a.deny)
         .collect()
 }
 
@@ -820,7 +834,14 @@ fn converge_checked(
     // Settled: no write is outstanding for this path, and (with ACEs
     // wanted) a write of exactly this list completed on this object.
     let settled = is_settled(record.as_ref(), want.is_empty(), &spec, &cur.as_bytes());
-    if same && settled {
+    // A new hard link does not inherit a pre-existing directory deny.
+    // Revalidate denied directories even when the write root is settled.
+    let check_deny = on.is_none()
+        && is_dir
+        && want
+            .iter()
+            .any(|a| a.deny && a.mask == acl::Mask::FILE_ALL.bits());
+    if same && settled && !check_deny {
         if want.is_empty() {
             conn.execute(
                 "DELETE FROM persistent_writes WHERE canonical_path = ?1",
@@ -857,22 +878,48 @@ fn converge_checked(
     } else {
         target
     };
-    let written = acl::write_persistent_checked(target, &t, &want, unfinished || same, propagate)?;
+    let written =
+        acl::write_persistent_checked(target, &t, &want, unfinished || same, on.is_none())?;
     let start = report.failures.len();
     if propagate
         && written == acl::Written::Tree
         && let DaclTarget::Handle(h, _) = target
     {
-        let action = if is_root {
-            Walk::Grant
-        } else if want.is_empty() {
-            Walk::Remove
-        } else {
-            Walk::Deny
-        };
-        report.walk(h, canon, action);
-        if !is_root {
+        let mut previous = record
+            .as_ref()
+            .map(|r| entries_of_spec(&r.1))
+            .unwrap_or_default();
+        for a in aces
+            .iter()
+            .filter(|a| !a.inherited && acl::is_persistent_ace(a, &t))
+        {
+            if !previous.contains(a) {
+                previous.push(a.clone())
+            }
+        }
+        previous.retain(|a| a.flags != 0 && !want.contains(a));
+        if !previous.is_empty() {
+            report.walk(h, canon, Walk::Remove(&previous));
             report.check_since(start)?;
+        }
+        // A read deny can be on the grant root itself. Do not let
+        // the presence of an allow turn a required deny into a warning.
+        let denies: Vec<_> = want
+            .iter()
+            .filter(|a| {
+                a.deny
+                    && a.flags != 0
+                    && (!is_root || a.mask != acl::Mask::FILE_DELETE_CHILD.bits())
+            })
+            .cloned()
+            .collect();
+        if is_root && !(same && settled) {
+            report.walk(h, canon, Walk::Grant);
+        }
+        if !denies.is_empty() {
+            let first = report.failures.len();
+            report.walk(h, canon, Walk::Deny(&denies));
+            report.check_since(first)?;
         }
         if path_id::capture_file_id(canon)? != cur {
             bail!("'{canon}' changed during propagation");
@@ -1101,18 +1148,6 @@ fn record_root(conn: &Connection, ids: &Ids, canon: &str) -> Result<()> {
         .with_context(|| format!("list '{canon}' in the persistent-grant marker"))
 }
 
-/// A kept deny on a multi-link file is refused, as a per-session one
-/// is: the links share one DACL and the rows are keyed by path.
-fn refuse_hardlinked_deny(canon: &str, ace: SbAce, links: u32, is_dir: bool) -> Result<()> {
-    if matches!(ace, SbAce::Deny(_)) && !is_dir && links > 1 {
-        bail!(
-            "deny refused: '{canon}' has {links} hardlink(s); the deny \
-             would be kept or removed through one name only"
-        );
-    }
-    Ok(())
-}
-
 // A nested root can take over a deny from an older root, and the
 // profile grant can already have a write record on the same object.
 struct NewRoot {
@@ -1135,8 +1170,7 @@ fn record_deny(
     root: &str,
     new: Option<&mut NewRoot>,
 ) -> Result<()> {
-    let (id, links, is_dir) = path_id::capture_id_and_links(canon)?;
-    refuse_hardlinked_deny(canon, ace, links, is_dir)?;
+    let id = path_id::capture_file_id(canon)?;
     let prior: Option<(String, Vec<u8>, String)> = conn
         .query_row(
             "SELECT mask, file_id, root FROM persistent_denies \
@@ -1317,18 +1351,23 @@ fn check_roots(create: &[String], write: &[String]) -> Result<()> {
 #[derive(Default)]
 pub(crate) struct Propagation {
     skipped: std::collections::BTreeMap<&'static str, (usize, std::path::PathBuf)>,
+    seen: std::collections::HashSet<String>,
+    links: std::collections::HashSet<[u8; 24]>,
     failures: Vec<WriteWarning>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Walk {
+pub(crate) enum Walk<'a> {
     Grant,
-    Deny,
-    Remove,
+    Deny(&'a [AceView]),
+    Remove(&'a [AceView]),
 }
 
 impl Propagation {
     fn skip(&mut self, why: &'static str, path: &str) {
+        if !self.seen.insert(path.to_owned()) {
+            return;
+        }
         let (count, common) = self.skipped.entry(why).or_insert_with(|| (0, path.into()));
         *count += 1;
         while !common.as_os_str().is_empty() && !std::path::Path::new(path).starts_with(&common) {
@@ -1348,7 +1387,7 @@ impl Propagation {
                 format!(" · {}", base.display())
             };
             warnings.push(WriteWarning {
-                message: format!("{why} {count}개는 쓰기 권한 전파에서 제외함{location}"),
+                message: format!("{why} {count}개는 쓰기 허용에서 제외함{location}"),
                 denial: None,
             });
         }
@@ -1425,36 +1464,68 @@ impl Propagation {
         action: Walk,
     ) -> Result<Option<crate::util::OwnedHandle>> {
         use crate::profile::WriteChild;
-        let (h, dir, writable) = match crate::profile::open_write_child(parent, entry)? {
+        let (h, dir, writable, shared, link) = match crate::profile::open_write_child(
+            parent,
+            entry,
+            matches!(action, Walk::Remove(_)),
+        )? {
             WriteChild::Skip(why) => {
-                self.skip(why, path);
+                match action {
+                    Walk::Grant => self.skip(why, path),
+                    Walk::Deny(_) => bail!("거부를 보장할 수 없음 · {why}"),
+                    Walk::Remove(_) => bail!("남은 권한을 확인할 수 없음 · {why}"),
+                }
                 return Ok(None);
             }
-            WriteChild::Open { h, dir, writable } => (h, dir, writable),
+            WriteChild::Open {
+                h,
+                dir,
+                writable,
+                shared,
+                link,
+            } => (h, dir, writable, shared, link),
         };
-        let stored = acl::inheritance_sd(h.raw())?;
-        if acl::sd_dacl_protected(&stored)? {
-            self.skip("상속 차단 항목", path);
+        if shared && action == Walk::Grant {
+            if self
+                .links
+                .insert(path_id::file_id_from_handle(h.raw())?.as_bytes())
+            {
+                self.skip("하드 링크 파일", path);
+            }
             return Ok(None);
         }
-        if !writable {
-            if action == Walk::Remove
-                && !acl::stored_aces(h.raw(), path)?.iter().any(|a| {
-                    a.inherited && (is_capability_sid(&a.sid) || is_session_deny_sid(&a.sid))
-                })
-            {
-                // An entry skipped during the grant may have nothing to remove.
-                return Ok(None);
+        let stored = acl::inheritance_sd(h.raw())?;
+        if acl::sd_dacl_protected(&stored)? {
+            match action {
+                Walk::Grant => {
+                    self.skip("상속 차단 항목", path);
+                    return Ok(None);
+                }
+                Walk::Deny(_) if dir && acl::private_directory(h.raw(), &stored)? => {
+                    // Still inspect every descendant; it can have its own ACL.
+                    return Ok(Some(h));
+                }
+                Walk::Deny(_) => bail!("상속 차단 · 거부를 보장할 수 없음"),
+                Walk::Remove(_) => {}
             }
+        }
+        if let Walk::Remove(rules) = action {
+            // Even a protected subtree or a newly linked file can still
+            // carry our earlier grant. Change only that grant's entries.
+            acl::edit_inherited(h.raw(), sd, &stored, dir, rules, false)?;
+        } else if !writable {
             let id = path_id::file_id_from_handle(h.raw())?;
             self.failures.push(WriteWarning {
                 message: format!("{path} · 권한 목록을 바꿀 권리가 없음"),
                 denial: Some(denial(path, "allowWrite", h.raw(), id)),
             });
             return Ok(None);
+        } else if let Walk::Deny(rules) = action {
+            acl::edit_inherited(h.raw(), sd, &stored, dir, rules, true)?;
+        } else {
+            acl::inherit(h.raw(), dir, sd, &stored)?;
         }
-        acl::inherit(h.raw(), dir, sd, &stored)?;
-        Ok(dir.then_some(h))
+        Ok((dir && !link).then_some(h))
     }
 }
 
@@ -3050,33 +3121,176 @@ mod tests {
             assert!(inherited(&leaf).iter().any(|e| e.sid == inner));
             forget(&db, &t.ids, std::slice::from_ref(&dir), false, false).unwrap();
         }
-        // A hard link into a deny subtree must never change the external
-        // name, even on release. Regular children must get and lose the deny.
-        let outside = format!(r"{new_dir}\external");
-        std::fs::write(&outside, b"shared").unwrap();
-        std::fs::hard_link(&outside, format!(r"{dir}\linked")).unwrap();
-        let saved = stored_security(&outside);
-        let session = new_session_deny_sid().unwrap();
-        acl::session_entry(&dir, &session, "session_write", true).unwrap();
-        assert!(
-            inherited(&leaf)
-                .iter()
-                .any(|e| e.deny && e.inherited && e.sid == session)
-        );
-        assert_eq!(saved, stored_security(&outside));
-        acl::session_entry(&dir, &session, "session_write", false).unwrap();
-        assert!(!inherited(&leaf).iter().any(|e| e.sid == session));
-        assert_eq!(saved, stored_security(&outside));
-        let inner = std::slice::from_ref(&dir);
-        let first = apply(&db, &t.ids, inner, &[], &[]).unwrap().0;
-        assert_eq!(first.warnings.len(), 1);
-        assert_eq!(stored_security(&outside), saved);
-        let again = apply(&db, &t.ids, inner, &[], &[]).unwrap().0;
-        assert_eq!((again.writes, again.unchanged), (0, 1));
-        assert!(again.warnings.is_empty());
-        forget(&db, &t.ids, inner, false, false).unwrap();
-        assert_eq!(stored_security(&outside), saved);
         assert!(kept_roots(db.conn()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn hard_link_read_deny_is_shared_without_granting_the_outside_file() {
+        let t = Scratch::new();
+        let db = crate::state_db::locked_for_tests();
+        let repo = format!(r"{}\repo", t.root);
+        let secret = format!(r"{repo}\secret");
+        std::fs::create_dir_all(&secret).unwrap();
+        let normal = format!(r"{secret}\plain");
+        let linked = format!(r"{secret}\linked");
+        let outside = format!(r"{}\outside", t.root);
+        std::fs::write(&normal, b"plain").unwrap();
+        std::fs::write(&outside, b"shared").unwrap();
+        std::fs::hard_link(&outside, &linked).unwrap();
+        std::fs::hard_link(&outside, format!(r"{secret}\second-name")).unwrap();
+        let saved = stored_security(&outside);
+        let roots = std::slice::from_ref(&repo);
+        let denies = [(secret, SbAce::Deny(acl::DenyMask::ReadDeny))];
+        let first = apply(&db, &t.ids, roots, &[], &denies).unwrap().0;
+        let cap = root_row(db.conn(), &repo).unwrap().unwrap().1;
+        for p in [&normal, &linked, &outside] {
+            let aces = acl::read_aces(p).unwrap();
+            assert!(
+                aces.iter().any(|a| a.deny
+                    && Some(&a.sid) == t.ids.group_sid.as_ref()
+                    && a.mask == acl::Mask::FILE_ALL.bits()),
+                "{p}: {aces:?}"
+            );
+        }
+        assert!(
+            !acl::read_aces(&outside)
+                .unwrap()
+                .iter()
+                .any(|a| a.sid == cap)
+        );
+        assert_eq!(first.warnings.len(), 1);
+        assert!(first.warnings[0].message.contains("하드 링크 파일 1개"));
+        let late = format!(r"{}\late", t.root);
+        std::fs::write(&late, b"late").unwrap();
+        let late_saved = stored_security(&late);
+        std::fs::hard_link(&late, format!(r"{repo}\secret\late")).unwrap();
+        assert!(
+            apply(&db, &t.ids, roots, &[], &denies)
+                .unwrap()
+                .0
+                .warnings
+                .is_empty()
+        );
+        assert!(
+            acl::read_aces(&late)
+                .unwrap()
+                .iter()
+                .any(|a| a.deny && Some(&a.sid) == t.ids.group_sid.as_ref())
+        );
+        forget(&db, &t.ids, roots, false, false).unwrap();
+        assert_eq!(late_saved, stored_security(&late));
+        assert_eq!(saved, stored_security(&outside));
+    }
+
+    #[test]
+    fn hard_link_created_after_grant_gets_the_session_deny_and_loses_the_grant() {
+        let t = Scratch::new();
+        let db = crate::state_db::locked_for_tests();
+        let repo = format!(r"{}\repo", t.root);
+        let dir = format!(r"{repo}\sub");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = format!(r"{dir}\file");
+        let outside = format!(r"{}\outside", t.root);
+        std::fs::write(&file, b"old").unwrap();
+        let original = stored_security(&file);
+        let roots = std::slice::from_ref(&repo);
+        apply(&db, &t.ids, roots, &[], &[]).unwrap();
+        let cap = root_row(db.conn(), &repo).unwrap().unwrap().1;
+        let granted = stored_security(&file);
+        std::fs::hard_link(&file, &outside).unwrap();
+        for target in [&dir, &file] {
+            let session = new_session_deny_sid().unwrap();
+            acl::session_entry(target, &session, "session_write", true).unwrap();
+            let aces = acl::read_aces(&outside).unwrap();
+            assert!(aces.iter().any(|e| e.deny && e.sid == session));
+            assert!(aces.iter().any(|e| !e.deny && e.sid == cap));
+            acl::session_entry(target, &session, "session_write", false).unwrap();
+            assert_eq!(granted, stored_security(&file));
+        }
+        let result = forget(&db, &t.ids, roots, false, false).unwrap();
+        assert_eq!(result[0].1, Forgot::Removed);
+        assert!(
+            !acl::read_aces(&outside)
+                .unwrap()
+                .iter()
+                .any(|a| a.sid == cap)
+        );
+        assert_eq!(stored_security(&outside), original);
+    }
+
+    #[test]
+    fn protected_copy_of_a_grant_is_revoked_or_kept_for_retry() {
+        use windows::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
+        let t = Scratch::new();
+        let db = crate::state_db::locked_for_tests();
+        let child = format!(r"{}\copy", t.root);
+        std::fs::write(&child, b"old").unwrap();
+        let root = std::slice::from_ref(&t.root);
+        apply(&db, &t.ids, root, &[], &[]).unwrap();
+        let cap = root_row(db.conn(), &t.root).unwrap().unwrap().1;
+        let h = acl::open_to_write_dacl(&child).unwrap();
+        let set = |rights: &str| {
+            let sd = crate::util::OwnedSd::from_sddl(&format!(
+                "D:P(A;;{rights};;;OW)(A;;0x1301bf;;;{cap})"
+            ))
+            .unwrap();
+            unsafe { SetKernelObjectSecurity(h.raw(), DACL_SECURITY_INFORMATION, sd.ptr).unwrap() };
+        };
+        set("0x1301bf");
+        let result = forget(&db, &t.ids, root, false, false).unwrap();
+        assert!(matches!(result[0].1, Forgot::Failed(..)));
+        assert!(root_row(db.conn(), &t.root).unwrap().is_some());
+        set("FA");
+        let result = forget(&db, &t.ids, root, false, false).unwrap();
+        assert_eq!(result[0].1, Forgot::Removed);
+        assert!(
+            !acl::stored_aces(h.raw(), &child)
+                .unwrap()
+                .iter()
+                .any(|a| a.sid == cap)
+        );
+        assert!(acl::sd_dacl_protected(&acl::inheritance_sd(h.raw()).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn protected_descendant_blocks_deny_but_not_grant() {
+        let t = Scratch::new();
+        let db = crate::state_db::locked_for_tests();
+        let denied = format!(r"{}\secret", t.root);
+        let blocked = format!(r"{denied}\protected");
+        std::fs::create_dir_all(&blocked).unwrap();
+        acl::set_path_dacl_from_sddl(&blocked, "D:P(A;;FA;;;OW)", "protected child").unwrap();
+        let saved = stored_security(&blocked);
+        let roots = std::slice::from_ref(&t.root);
+        let error = apply(
+            &db,
+            &t.ids,
+            roots,
+            &[],
+            &[(denied.clone(), SbAce::Deny(acl::DenyMask::ReadDeny))],
+        )
+        .unwrap_err();
+        let msg = format!("{error:#}");
+        assert!(msg.contains(&blocked) && msg.contains("상속 차단"), "{msg}");
+        let user = "S-1-5-21-8-4-1-1002";
+        let e = acl::apply_sandbox_aces_over(
+            &denied,
+            user,
+            acl::SbAceSet {
+                deny: Some(acl::DenyMask::ReadDeny),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains(&blocked));
+        acl::apply_sandbox_aces_over(&denied, user, Default::default(), None).unwrap();
+        let session = new_session_deny_sid().unwrap();
+        let e = acl::session_entry(&denied, &session, "session_write", true).unwrap_err();
+        assert!(format!("{e:#}").contains(&blocked));
+        acl::session_entry(&denied, &session, "session_write", false).unwrap();
+        forget(&db, &t.ids, roots, false, false).unwrap();
+        assert_eq!(stored_security(&blocked), saved);
     }
 
     #[test]
@@ -3176,6 +3390,16 @@ mod tests {
         );
         assert!(root_row(&t.conn, &t.root).unwrap().is_some());
         assert_eq!(read_marker().unwrap().roots.len(), 1);
+        // A copied ACE remains evidence of our grant when the root
+        // cannot be written. Never call this a successful removal.
+        acl::set_path_dacl_from_sddl(
+            &child,
+            &format!("D:P(A;;FA;;;{})(A;;FR;;;{cap})", t.ids.real_user_sid),
+            "copy into protected child",
+        )
+        .unwrap();
+        let err = forget_one(&t.conn, &t.ids, &t.root, false).unwrap_err();
+        assert!(format!("{err:#}").contains(&child));
         std::fs::remove_dir(&child).unwrap();
         assert_eq!(
             forget_one(&t.conn, &t.ids, &t.root, false).unwrap(),
@@ -3294,17 +3518,6 @@ mod tests {
         assert!(format!("{e:#}").contains("could not be located"));
         assert!(unlocatable(r"\\?\X:\gone", true).is_ok());
         assert_eq!(Forgot::Dropped.as_str(), "dropped");
-    }
-
-    #[test]
-    fn a_kept_deny_on_a_hardlinked_file_is_refused() {
-        let deny = SbAce::Deny(acl::DenyMask::WriteDeny);
-        let e = refuse_hardlinked_deny(r"\\?\C:\r\f", deny, 2, false).unwrap_err();
-        assert!(format!("{e:#}").contains("2 hardlink(s)"));
-        assert!(refuse_hardlinked_deny(r"\\?\C:\r\f", deny, 1, false).is_ok());
-        // A directory's link count is not a hard-link count.
-        assert!(refuse_hardlinked_deny(r"\\?\C:\r", deny, 3, true).is_ok());
-        assert!(refuse_hardlinked_deny(r"\\?\C:\r", SbAce::DenyFdc, 3, false).is_ok());
     }
 
     #[test]

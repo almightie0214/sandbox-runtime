@@ -12,7 +12,7 @@ A lightweight sandboxing tool for enforcing filesystem and network restrictions 
 
 ## Installation
 
-Theora의 자동 검사와 설치 안내가 이 판을 참조하기 전에 아래 배포 파일을 먼저 공개해야 합니다. Windows에서 저장소의 하위 항목에만 쓰기 제한이 있으면 나머지 범위로 시작합니다. `acl grant --persistent`가 성공하면 표준 출력에 `warnings` 배열을 반환합니다. 하드 링크와 상속 차단 등으로 건너뛴 항목은 실제 전파 때만 원인별로 묶어 알립니다. 권한 부족이나 일시 오류가 있을 때만 다음 부여에서 다시 시도합니다. 맨 위 대상의 권한 변경 권리가 부족하면 종료 코드 27과 함께 표준 출력에 `denials`와 `problems`를 반환합니다.
+Theora의 자동 검사와 설치 안내가 이 판을 참조하기 전에 아래 배포 파일을 먼저 공개해야 합니다. Windows에서 저장소의 하위 항목에만 쓰기 제한이 있으면 나머지 범위로 시작합니다. `acl grant --persistent`가 성공하면 표준 출력에 `warnings` 배열을 반환합니다. 쓰기 허용에서 제외한 항목은 실제로 부여할 때만 원인별로 묶어 알립니다. 하드 링크에도 거부는 적용하며, 접근 차단을 보장할 수 없으면 시작하지 않습니다. 부여 뒤 이름이 늘어난 파일도 회수할 때 검사합니다. 권한 부족이나 일시 오류가 있을 때만 다음 부여에서 다시 시도합니다. 맨 위 대상의 권한 변경 권리가 부족하면 종료 코드 27과 함께 표준 출력에 `denials`와 `problems`를 반환합니다.
 
 [배포 파일](https://github.com/almightie0214/sandbox-runtime/releases/download/v0.0.83-theora.6/almightie0214-sandbox-runtime-0.0.83-theora.6.tgz)을 내려받은 폴더에서 실행합니다.
 

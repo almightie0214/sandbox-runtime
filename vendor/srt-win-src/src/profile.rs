@@ -487,6 +487,8 @@ pub(crate) enum WriteChild {
         h: OwnedHandle,
         dir: bool,
         writable: bool,
+        shared: bool,
+        link: bool,
     },
 }
 
@@ -500,7 +502,11 @@ fn write_boundary(attrs: u32, dir: bool) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn open_write_child(parent: HANDLE, entry: &RawEntry) -> Result<WriteChild> {
+pub(crate) fn open_write_child(
+    parent: HANDLE,
+    entry: &RawEntry,
+    removing: bool,
+) -> Result<WriteChild> {
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
@@ -509,10 +515,20 @@ pub(crate) fn open_write_child(parent: HANDLE, entry: &RawEntry) -> Result<Write
     }
     let name = &entry.long;
     let dir = entry.attrs & ATTR_DIRECTORY != 0;
-    if let Some(why) = write_boundary(entry.attrs, dir) {
+    // Inspect a reparse point itself on removal, never its destination.
+    if let Some(why) = write_boundary(entry.attrs, dir)
+        && !(removing
+            && entry.attrs & ATTR_REPARSE_POINT != 0
+            && entry.attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) == 0)
+    {
         return Ok(WriteChild::Skip(why));
     }
-    let access = ACCESS_STAMP | if dir { FILE_LIST_DIRECTORY } else { 0 };
+    let access = ACCESS_STAMP
+        | if dir && entry.attrs & ATTR_REPARSE_POINT == 0 {
+            FILE_LIST_DIRECTORY
+        } else {
+            0
+        };
     let open = |mask| open_nt(parent, name, mask);
     let (h, writable) = match open(access) {
         Ok(h) => (h, true),
@@ -521,7 +537,8 @@ pub(crate) fn open_write_child(parent: HANDLE, entry: &RawEntry) -> Result<Write
             match if dir { open(ACCESS_STAMP) } else { Err(e) } {
                 Ok(h) => (h, true),
                 Err(e) if is_access_denied(&e) => (
-                    open(READ_CONTROL | FILE_READ_ATTRIBUTES)
+                    open(access & !WRITE_DAC)
+                        .or_else(|_| open(READ_CONTROL | FILE_READ_ATTRIBUTES))
                         .context("권한 목록을 읽을 수 없음")?,
                     false,
                 ),
@@ -533,16 +550,26 @@ pub(crate) fn open_write_child(parent: HANDLE, entry: &RawEntry) -> Result<Write
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(h.raw(), &mut info) }?;
     let is_dir = info.dwFileAttributes & ATTR_DIRECTORY != 0;
-    if let Some(why) = write_boundary(info.dwFileAttributes, is_dir) {
+    let link = info.dwFileAttributes & ATTR_REPARSE_POINT != 0;
+    if let Some(why) = write_boundary(info.dwFileAttributes, is_dir)
+        && !(removing
+            && link
+            && info.dwFileAttributes
+                & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS)
+                == 0)
+    {
         return Ok(WriteChild::Skip(why));
     }
     if is_dir != dir {
         bail!("항목 종류가 바뀜");
     }
-    if !dir && info.nNumberOfLinks != 1 {
-        return Ok(WriteChild::Skip("하드 링크 파일"));
-    }
-    Ok(WriteChild::Open { h, dir, writable })
+    Ok(WriteChild::Open {
+        h,
+        dir,
+        writable,
+        shared: !dir && info.nNumberOfLinks > 1,
+        link,
+    })
 }
 
 pub(crate) fn open_create_object(
@@ -1957,7 +1984,7 @@ const COPIES_NAMED: usize = 8;
 fn copies_beneath(dir: &str, ids: &Ids) -> Vec<String> {
     scan_copies(
         dir,
-        |a| is_group_sid(ids, &a.sid) && !a.deny,
+        |a| a.inherited && is_group_sid(ids, &a.sid) && !a.deny,
         |a| is_group_sid(ids, &a.sid),
     )
 }
@@ -1967,7 +1994,12 @@ fn copies_beneath(dir: &str, ids: &Ids) -> Vec<String> {
 pub(crate) fn write_copies_beneath(dir: &str, ids: &Ids) -> Vec<String> {
     scan_copies(
         dir,
-        |a| acl::is_persistent_ace(a, &ids.trustees()),
+        // Copying the ACL while disabling inheritance clears INHERITED_ACE
+        // but does not change a product capability's identity.
+        |a| {
+            (a.inherited || persist::is_capability_sid(&a.sid))
+                && acl::is_persistent_ace(a, &ids.trustees())
+        },
         |_| false,
     )
 }
@@ -2004,7 +2036,7 @@ fn scan_copies(
                     ) {
                         pending.push(p.clone());
                     }
-                    aces.iter().any(|a| a.inherited && matches(a))
+                    aces.iter().any(&matches)
                 }
                 Err(e) => !path_id::is_not_found(&e),
             };

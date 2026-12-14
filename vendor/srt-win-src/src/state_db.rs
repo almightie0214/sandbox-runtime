@@ -1140,10 +1140,8 @@ impl Locked {
         };
         let mut seen = std::collections::HashSet::new();
         for (p, _) in writes {
-            let (_, links, dir) = path_id::capture_id_and_links(p)?;
-            if !dir && links > 1 {
-                bail!("denyWrite '{p}' has multiple hard links");
-            }
+            // Each session has its own restricting SID. A hard link
+            // must carry that deny too, regardless of its other names.
             for (path, kind) in [
                 (Some(p.clone()), "session_write"),
                 (path_id::canonical_parent_of(p), "session_fdc"),
@@ -1357,6 +1355,8 @@ impl Locked {
                     Err(e)
                         if ace == SbAce::Deny(crate::acl::DenyMask::ReadDeny)
                             && is_access_denied(&e)
+                            && path_id::capture_id_and_links(canon)
+                                .is_ok_and(|(_, _, dir)| !dir)
                             && crate::profile::closed_to_sandbox(canon) =>
                     {
                         eprintln!(
@@ -1378,7 +1378,7 @@ impl Locked {
             };
             for (canon, ace) in targets {
                 // Skip the parent-FDC ACE when the file's own
-                // Deny failed (e.g. hardlink refuse) — the batch
+                // Deny failed — the batch
                 // is going to roll back anyway (`failed > 0`),
                 // and stamping the parent first just to release
                 // it in the same pass wastes a SetSecurityInfo
@@ -1519,22 +1519,6 @@ impl Locked {
     fn ensure_ace(&self, canon: &str, want: SbAce, sandbox_sid: &str) -> Result<AceWitness> {
         let (cur_id, links, is_dir) = path_id::capture_id_and_links(canon)
             .with_context(|| format!("capture file_id+links '{canon}'"))?;
-        // Hardlink guard: NTFS hardlinks share one SD across
-        // distinct canonical paths, but `ace_holders` is
-        // PATH-keyed. A Deny on one alias is invisible to a holder
-        // of another — `release_one_ace` on the alias sees
-        // remaining=0 and recomposes the SHARED DACL without the
-        // deny while the other holder's child is still running.
-        // Refuse Deny on multi-link files; Grant is fail-open so
-        // an early release is safe, and `DenyFdc` only targets
-        // directories.
-        if matches!(want, SbAce::Deny(_)) && !is_dir && links > 1 {
-            bail!(
-                "deny refused: '{canon}' has {links} hardlink(s); \
-                 ace_holders rows are path-keyed, so releasing an \
-                 alias would prematurely strip the shared deny ACE"
-            );
-        }
         let prior: Option<Vec<u8>> = self
             .conn
             .prepare_cached(
@@ -1745,18 +1729,28 @@ impl Locked {
 /// here so a path with both a grant AND a deny (or a parent that is
 /// both granted and `deny_fdc`'d) is handled consistently.
 fn recompose_at(conn: &Connection, canon: &str, sandbox_sid: &str) -> Result<()> {
+    // Keep the strongest live denial across every name of this file.
+    // A release through a different name must not clear a shared denial.
+    let id = path_id::capture_file_id(canon)?;
     let rows: Vec<(String, String)> = query_vec(
         conn,
-        "SELECT kind, mask FROM working_aces \
-         WHERE canonical_path = ?1",
-        params![canon],
+        "SELECT kind, mask FROM working_aces WHERE file_id = ?1",
+        params![id.as_bytes().as_slice()],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut set = acl::SbAceSet::default();
     for (k, m) in &rows {
         match SbAce::parse(k, m)? {
-            SbAce::Grant(g) => set.grant = Some(g),
-            SbAce::Deny(d) => set.deny = Some(d),
+            SbAce::Grant(g) => {
+                if set.grant != Some(acl::GrantMask::Modify) {
+                    set.grant = Some(g);
+                }
+            }
+            SbAce::Deny(d) => {
+                if set.deny != Some(acl::DenyMask::ReadDeny) {
+                    set.deny = Some(d);
+                }
+            }
             SbAce::DenyFdc => set.deny_fdc = true,
             SbAce::DenyDelete => set.deny_delete = true,
         }
@@ -2596,6 +2590,11 @@ mod tests {
                 .find(|a| a.sid == sid)
                 .unwrap();
             assert_eq!((ace.mask, ace.flags), (0xa0, 0));
+            let alias = dir.join("alias.txt");
+            std::fs::hard_link(&file, &alias).unwrap();
+            let alias = path_id::canonicalize_path(alias.to_str().unwrap())
+                .unwrap()
+                .0;
             let target = [(path.clone(), SbAce::Deny(acl::DenyMask::WriteDeny))];
             let me = db.holder_pid;
             let own = db.session_writes(&target).unwrap().unwrap();
@@ -2606,7 +2605,10 @@ mod tests {
                 .spawn()
                 .unwrap();
             db.holder_pid = HolderPid(other.id());
-            let second = db.session_writes(&target).unwrap().unwrap();
+            let second = db
+                .session_writes(&[(alias.clone(), target[0].1)])
+                .unwrap()
+                .unwrap();
             assert_ne!(own, second);
             let entries = || acl::read_aces(&path).unwrap();
             assert!(!entries().iter().any(|a| a.sid == sid));
@@ -2620,6 +2622,16 @@ mod tests {
             db.holder_pid = me;
             assert_eq!(db.release_aces(sid, KIND_DENY).unwrap().1, 0);
             assert!(!entries().iter().any(|a| a.sid == own));
+            // Per-path rows for the shared sandbox SID must also survive
+            // dropping one of the two names.
+            let deny = SbAce::Deny(acl::DenyMask::ReadDeny);
+            db.register_broker().unwrap();
+            let _ = db.ensure_ace(&path, deny, sid).unwrap();
+            let _ = db.ensure_ace(&alias, deny, sid).unwrap();
+            db.release_one_ace(&alias, deny.kind(), sid).unwrap();
+            assert!(entries().iter().any(|a| a.deny && a.sid == sid));
+            db.release_one_ace(&path, deny.kind(), sid).unwrap();
+            assert!(!entries().iter().any(|a| a.deny && a.sid == sid));
             acl::session_entry(&parent, sid, "traverse", false).unwrap();
             std::fs::remove_dir_all(dir).unwrap();
         });
