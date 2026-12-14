@@ -163,24 +163,19 @@ pub fn preflight(db: &state_db::Locked, create: &[String], write: &[String]) -> 
             pending.push(r.path.clone());
         }
     }
-    for root in pending {
+    pending.retain(|root| {
         let key = root.to_lowercase();
-        if requested
+        requested
             .iter()
             .any(|p| Path::new(p).starts_with(&key) || Path::new(&key).starts_with(p))
-            && !held(conn, &root)?
-        {
-            forget(conn, &root)
-                .with_context(|| format!("allowCreate cleanup pending on '{root}'"))?;
-        }
-    }
+    });
+    retry_roots(conn, pending)?;
     for p in write {
         if create.contains(p) || recorded(conn, p)? {
             bail!("allowCreate and allowWrite cannot share '{p}'");
         }
     }
     for p in create {
-        persist::check_write_dac(p)?;
         if marker.roots.iter().any(|r| !r.create && r.path == *p)
             || conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM persistent_roots WHERE canonical_path=?)",
@@ -252,7 +247,12 @@ pub(crate) fn grant_one(conn: &Connection, ids: &Ids, path: &str) -> Result<()> 
 }
 
 fn clean_new(conn: &Connection, path: &str, root: &Root, real: &str) -> Result<()> {
-    let (h, id) = profile::open_create_object(path, EDIT, true)?;
+    let (h, id) = profile::open_create_object(path, EDIT, true).or_else(|e| {
+        if profile::is_access_denied(&e) {
+            persist::check_write_dac(path, "allowCreate")?;
+        }
+        Err(e)
+    })?;
     if id != root.id {
         bail!("directory identity changed");
     }
@@ -383,15 +383,26 @@ pub(crate) fn retry_unheld(conn: &Connection) -> Result<()> {
 
 pub(crate) fn retry_roots(conn: &Connection, roots: Vec<String>) -> Result<()> {
     let mut failures = Vec::new();
+    let mut report = persist::WriteDacDenied::default();
+    let mut access_denied = false;
     for p in roots {
         if !held(conn, &p)?
             && let Err(e) = forget(conn, &p)
         {
             failures.push(format!("'{p}': {e:#}"));
+            access_denied |= e.is::<CleanupAccessDenied>();
+            report.collect(e);
         }
     }
     if !failures.is_empty() {
-        bail!("allowCreate cleanup pending: {}", failures.join(", "));
+        let error = anyhow!("allowCreate cleanup pending: {}", failures.join(", "));
+        if !report.denials.is_empty() {
+            return Err(error.context(report));
+        }
+        if access_denied {
+            return Err(error.context(CleanupAccessDenied));
+        }
+        return Err(error);
     }
     Ok(())
 }

@@ -90,6 +90,14 @@ where
                 || e.is::<srt_win::create::CleanupAccessDenied>() =>
         {
             eprintln!("srt-win: error: {e:#}");
+            if let Some(denials) = e.downcast_ref::<srt_win::persist::WriteDacDenied>() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "code": "acl_write_dac_denied", "denials": denials.denials, "problems":denials.problems,
+                    })
+                );
+            }
             srt_win::persist::EXIT_WRITE_DAC_DENIED
         }
         // Kept out by a profile grant or forget in progress: its own
@@ -2226,7 +2234,6 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                         .filter(|(_, a)| *a == modify)
                         .map(|(p, _)| p.clone())
                         .collect();
-                    srt_win::create::preflight(db, &create, &roots)?;
                     // A read deny is not carried onto a recorded profile path
                     // that this same call allows more specifically.
                     let allowed: Vec<String> = grants.iter().map(|(p, _)| p.clone()).collect();
@@ -2247,7 +2254,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                         eprintln!("srt-win: skipped: '{p}': {e}");
                     }
                     let (kept, per_session_denies) =
-                        persist::apply(db, &ids, &roots, &denies.targets)?;
+                        persist::apply(db, &ids, &roots, &create, &denies.targets)?;
                     db.grant_ancestors(&grants, &sandbox_user_sid)?;
                     // The session row is taken whether or not a profile
                     // grant is recorded: none is made or changed beside it.
@@ -2277,6 +2284,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             } = at;
             let fresh = witnesses.iter().filter(|w| !w.already).count();
             if let Some(k) = kept {
+                if !k.warnings.is_empty() {
+                    println!("{}", serde_json::json!({"warnings":k.warnings}));
+                }
                 // `DACL write(s)` counts tree walks: 0 once every root is
                 // granted. Object-only writes are counted apart.
                 eprintln!(
@@ -2395,7 +2405,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             })?;
             let failed = out
                 .iter()
-                .filter(|(_, r)| matches!(r, persist::Forgot::Failed(_)))
+                .filter(|(_, r)| matches!(r, persist::Forgot::Failed(..)))
                 .count();
             let pending = out
                 .iter()
@@ -2425,11 +2435,14 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 },
             );
             if json {
-                let entries: Vec<AceReleaseEntry> = out
+                let entries: Vec<_> = out
                     .iter()
-                    .map(|(p, r)| AceReleaseEntry {
-                        path: p.clone(),
-                        status: r.as_str(),
+                    .map(|(path, result)| {
+                        let mut entry = serde_json::json!({"path":path, "status": result.as_str()});
+                        if let persist::Forgot::Failed(reason, _) = result {
+                            entry["reason"] = serde_json::json!(reason);
+                        }
+                        entry
                     })
                     .collect();
                 serde_json::to_writer(std::io::stdout(), &entries)
@@ -2437,6 +2450,18 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 println!();
             }
             if failed > 0 {
+                let mut report = persist::WriteDacDenied::default();
+                for (_, result) in out {
+                    if let persist::Forgot::Failed(_, Some(d)) = result {
+                        report.denials.extend(d.denials);
+                        report.problems.extend(d.problems);
+                    }
+                }
+                if !report.denials.is_empty() {
+                    return Err(anyhow::Error::new(report).context(format!(
+                        "acl forget: {failed} persistent grant(s) could not be removed"
+                    )));
+                }
                 return Err(anyhow!(
                     "acl forget: {failed} persistent grant(s) could not be removed"
                 ));

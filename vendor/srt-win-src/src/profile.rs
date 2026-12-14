@@ -463,11 +463,35 @@ pub(crate) fn create_listing(h: HANDLE) -> Result<Vec<(String, i64, bool)>> {
         .collect()
 }
 
+// Only enumerate plain directories reached by their verified final names.
+// Excluded subtrees and reparse points are not part of a write grant.
+pub(crate) fn write_children(path: &str) -> Result<Vec<String>> {
+    let o = open_no_follow(path, ACCESS_LIST)?;
+    verify_location(&o, path)?;
+    if !o.is_dir || skip_reason(o.attrs, true).is_some() {
+        bail!("cannot inspect write directory '{path}'");
+    }
+    Ok(list_dir(o.h.raw())?
+        .into_iter()
+        .filter(|e| e.skip.is_none())
+        .map(|e| format!(r"{}\{}", path.trim_end_matches('\\'), e.name.long))
+        .collect())
+}
+
 pub(crate) fn open_create_object(
     path: &str,
     access: u32,
     list: bool,
 ) -> Result<(OwnedHandle, FileId)> {
+    let (h, id, _) = open_grant_object(path, access, list)?;
+    Ok((h, id))
+}
+
+pub(crate) fn open_grant_object(
+    path: &str,
+    access: u32,
+    list: bool,
+) -> Result<(OwnedHandle, FileId, bool)> {
     let o = open_no_follow(
         path,
         access | FILE_READ_ATTRIBUTES | if list { FILE_LIST_DIRECTORY } else { 0 },
@@ -479,7 +503,7 @@ pub(crate) fn open_create_object(
     if let Some(reason) = skip_reason(o.attrs, o.is_dir) {
         bail!("cannot process '{path}': {reason}");
     }
-    Ok((o.h, o.id))
+    Ok((o.h, o.id, o.is_dir))
 }
 
 /// The profile on disk, for [`plan::plan`]. A directory is listed
@@ -1302,6 +1326,7 @@ pub const CAPABILITIES: &[&str] = &[
     "exec-holder",
     "profile-retry-stale",
     "allow-create",
+    "structured-write-dac",
 ];
 
 /// The recorded paths that carry an allow of their own, for working
