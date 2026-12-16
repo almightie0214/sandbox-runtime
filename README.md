@@ -16,9 +16,15 @@ A lightweight sandboxing tool for enforcing filesystem and network restrictions 
 
 포크는 저장소 쓰기 권한을 부여하고 회수할 때만 하위를 직접 순회합니다. 영구 읽기 금지와 세션 쓰기 금지·읽기 금지의 적용, 해제와 복구에는 Windows 자체 함수를 씁니다. 직접 지정한 파일은 그 파일의 권한 목록에 쓰므로 하드 링크로 연결된 이름도 같은 권한을 공유합니다. 금지 대상 맨 위에 적용할 수 없으면 명령이 실패합니다. 금지가 닿지 않는 하위 항목은 따로 찾거나 경고하지 않습니다.
 
+## Windows 세션 시작과 종료
+
+`0.0.83-theora.9`부터는 라이브러리와 같은 판에 들어 있는 `srt-win`을 사용합니다. `SandboxManager.initialize()`는 `srt-win start`를 한 번 실행해 사용자, 네트워크 필터와 프로필 상태를 받습니다. 라이브러리가 설정과 경로를 확인한 뒤 같은 도우미에 권한 부여를 요청합니다. 도우미는 권한 작업의 잠금을 풀고 실제 명령과 같은 제한으로 통신을 시험합니다. 검증에 실패하면 시작을 거부합니다. 같은 프로세스에서 새 세션을 열어도 다시 검증합니다.
+
+`SandboxManager.reset()`은 `srt-win acl release`를 한 번 실행합니다. 도우미는 같은 잠금 안에서 세션의 허용 권한을 먼저 회수하고, 회수가 모두 끝났을 때만 거부 권한을 해제합니다. 저장소에 유지하는 쓰기 권한의 수명은 그대로입니다.
+
 ## Installation
 
-**Windows에서 이 판으로 올린 뒤에는 `theora-srt windows-install`을 한 번 다시 실행해야 합니다.** 관리자 승인이 필요합니다. 설치할 때 적용하는 쓰기 금지에 폴더 안의 항목을 삭제하지 못하도록 하는 권한이 추가됐습니다.
+**Windows 등록 판이 3 이하이면 `theora-srt windows-install`을 한 번 다시 실행해야 합니다.** 관리자 승인이 필요합니다. 등록 판 4에서 쓰기 금지에 폴더 안의 항목을 삭제하지 못하도록 하는 권한이 추가됐습니다. 이미 등록 판 4를 사용한다면 이번 변경 때문에 다시 등록할 필요는 없습니다.
 
 Theora의 자동 검사와 설치 안내가 이 판을 참조하기 전에 아래 배포 파일을 먼저 공개해야 합니다. Windows에서 저장소의 하위 항목에만 쓰기 제한이 있으면 나머지 범위로 시작합니다. `acl grant --persistent`가 성공하면 표준 출력에 `warnings` 배열을 반환합니다. 쓰기 허용에서 제외한 항목은 실제로 부여할 때만 원인별로 묶어 알립니다. 부여 뒤 이름이 늘어난 파일도 회수할 때 검사합니다. 권한 부족이나 일시 오류가 있을 때만 다음 부여에서 다시 시도합니다. 맨 위 대상의 권한 변경 권리가 부족하면 종료 코드 27과 함께 표준 출력에 `denials`와 `problems`를 반환합니다.
 
@@ -857,7 +863,7 @@ There is no workaround for these inside the sandbox: run such a tool outside it.
 
 The library always passes `--write-restricted-token` to `srt-win exec`: there is no setting that runs a sandboxed command under the sandbox account's ordinary token. `srt-win` itself still accepts a call without the flag, and refuses it while a kept grant exists or its absence cannot be established.
 
-`initialize()` verifies the egress fence under the write-restricted token and fails if the probe is not blocked; a passed check is remembered for the rest of the process, until the sandbox account changes (a re-install) or a session asks for the other loopback mode (`network.allowLocalBinding`). If the token cannot be created, or a command fails under it, the failure is reported: nothing retries under another token.
+Each new session verifies the egress fence under its own write-restricted token. The `start` helper sends one JSON line with user, WFP and profile status. It waits without holding the permission lock while the host checks the configuration and binds the probe listener. Closing the input without a request cancels startup. A successful grant produces a line of write warnings, followed by the probe report. A missing report or failed probe stops startup and triggers session cleanup. If the token cannot be created, or a command fails under it, the failure is reported without retrying under another token.
 
 ### Reading your user profile
 

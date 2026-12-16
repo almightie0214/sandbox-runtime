@@ -83,8 +83,8 @@ import {
   expandWindowsWriteGrants,
   expandWindowsReadGrants,
   rankWindowsFsAccess,
-  restoreWindowsAcl,
-  grantWindowsAclPersistent,
+  openWindowsStart,
+  grantAndVerifyWindowsSession,
   WINDOWS_INSTALL_COMMAND,
   windowsSetupVersionMismatch,
   windowsSrtWinOutdatedError,
@@ -99,10 +99,8 @@ import {
   retryWindowsProfileStale,
   windowsProfileGrantRefreshable,
   windowsProfileExclusionConflicts,
-  revokeWindowsAcl,
-  getWindowsSandboxUserStatusAsync,
+  releaseWindowsSession,
   ensurePersistentWindowsCa,
-  verifyWindowsWfpEgress,
   resolveSrtWin,
   WindowsSandboxError,
   type SrtWinSpawn,
@@ -223,7 +221,7 @@ let javaAgentJarPath: string | undefined
 let proxyAuthToken: string | undefined
 // Windows: the config's resolved access set that was actually applied
 // at initialize(). `undefined` means no stamp/grant was applied
-// (gates running `acl restore`/`acl revoke` at reset()).
+// (gates running `acl release` at reset()).
 let windowsFsStampedSet: WindowsFsAccessSet | undefined
 // The sandbox user SID captured at initialize(). reset() uses this
 // so a config change between init and reset can't strand ACEs
@@ -233,15 +231,7 @@ let windowsFsSbUserSid: string | undefined
 // updateConfig() compares these (not the resolved set) so it never
 // re-expands globs — see `sameWindowsStampSet`.
 let windowsFsRawInputs: ReturnType<typeof rawWindowsFsInputs> | undefined
-// `verifyWindowsWfpEgress()` is once per PROCESS (it spawns a
-// CreateProcessWithLogonW runner; first call may create the sandbox
-// user's profile). The WFP fence is install-scoped, not config- or
-// session-scoped — reset() does NOT clear this, so updateConfig()'s
-// reset+reinit and the test suite's per-test reset() don't re-verify.
-// Re-check if a reinstall changed the account or the proxy permit.
-let windowsWfpVerifiedFor: string | undefined
-// And the loopback mode (`network.allowLocalBinding`) it was run with: a
-// session configured with the other is checked, and refused, again.
+// Only the active session may wrap commands with this loopback mode.
 let windowsWfpVerifiedLoopback: boolean | undefined
 // The `srt-win` builds, by identity, that reported every capability the
 // library relies on. Only a yes is remembered.
@@ -503,8 +493,7 @@ function releaseWindowsSessionAcls(
   const opts = { sandboxUserSid, srtWin }
   // A grant may remain on disk after an incomplete revoke. The shared
   // account must keep its denies until every grant is released.
-  revokeWindowsAcl(opts)
-  for (const outcome of restoreWindowsAcl(opts)) {
+  for (const outcome of releaseWindowsSession(opts)) {
     if (outcome.status === 'mismatch') {
       logForDebugging(
         `[Sandbox Windows] deny target replaced or gone: ${outcome.path}`,
@@ -1199,6 +1188,11 @@ async function initializeOnce(
     // registered, and the next call makes a CA of its own.
     if (mitmCA) disposeMitmCASync(mitmCA)
     mitmCA = undefined
+    if (getPlatform() === 'windows' && !windowsFsStampedSet) {
+      config = undefined
+      srtWinSpawn = undefined
+      windowsCapableSrtWin.clear()
+    }
     throw error
   }
 }
@@ -1306,21 +1300,22 @@ async function initializeSteps(
       ? createMitmCA(tlsTerminate)
       : undefined
 
-  // Check dependencies
-  let installedPermit: readonly [number, number] | undefined
-  let checkedUser:
-    | Awaited<ReturnType<typeof getWindowsSandboxUserStatusAsync>>
-    | undefined
-  const deps = await checkDependenciesAsync(
-    undefined,
-    {
-      windowsMxcSdk: mxcSdk,
-    },
-    (user, permit) => {
-      checkedUser = user
-      installedPermit = permit
-    },
-  )
+  // This process lives only for the current startup. Early refusal closes
+  // its input without granting anything, including on reset or cancellation.
+  const common =
+    getPlatform() === 'windows' && !mxcSdk
+      ? checkDependenciesCommon()
+      : undefined
+  await using start =
+    common && 'windows' in common
+      ? await openWindowsStart(common.windows)
+      : undefined
+  const installedPermit = start?.permit
+  const deps =
+    start?.deps ??
+    (common && 'done' in common
+      ? common.done
+      : await checkDependenciesAsync(undefined, { windowsMxcSdk: mxcSdk }))
   stopIfReset()
   if (deps.errors.length > 0) {
     if (deps.reinstallRequired) {
@@ -1463,13 +1458,9 @@ async function initializeSteps(
     }
     logForDebugging(`[Sandbox Windows] using ${mxcSdk ? 'mxc' : 'srt-win'}`)
   }
-  if (getPlatform() === 'windows' && !windowsMxcState) {
-    // Resolve once (stats disk); captured module-level for wrap/reset.
-    srtWinSpawn = resolveSrtWin(runtimeConfig.windows?.srtWin)
-    const srtWin = srtWinSpawn
-    const u =
-      checkedUser ?? (await getWindowsSandboxUserStatusAsync({ srtWin }))
-    stopIfReset()
+  if (start) {
+    const { user: u, srtWin } = start
+    srtWinSpawn = srtWin
     if (!u.provisioned || !u.credPresent) {
       config = undefined
       throw new WindowsSandboxError(
@@ -1514,7 +1505,7 @@ async function initializeSteps(
       }
       windowsCapableSrtWin.add(windowsSrtWinIdentity(srtWin))
       if (u.profileGrant) {
-        let grant = await getWindowsProfileReadStatusAsync({ srtWin })
+        let grant = start.profile()
         stopIfReset()
         let refreshed: WindowsProfileGrantResult | undefined
         // Before this session is a holder of anything: the grant is
@@ -1609,16 +1600,6 @@ async function initializeSteps(
       config = undefined
       throw e
     }
-    // Behavioral proof the WFP egress fence is active for the
-    // sandbox user — BFE enumeration (`wfp status`) is admin-gated,
-    // so this is the non-elevated readiness check. Fails closed: a
-    // stale install (user provisioned but filters since removed)
-    // throws here instead of running every exec with full egress.
-    // After the user-status check so the not-provisioned message is
-    // the actionable one. Once per process — the fence is install-
-    // scoped, not session-scoped.
-    // The probe runs below, after the grant: the capability SIDs of
-    // the write roots exist only once the roots are granted.
     // Persistent-CA branch (see the deferral comment above).
     // `ensurePersistentWindowsCa` reconciles the registry thumb
     // itself (so initialize() after uninstall→reinstall repairs
@@ -1640,7 +1621,9 @@ async function initializeSteps(
         throw e
       }
     }
-    // Filesystem grants/denies — additive sandbox-user ACEs.
+    // Keep the rollback SID local until the helper finishes. A concurrent
+    // reset clears session state before the grant and probe can return.
+    let grantingSid: string | undefined
     try {
       let maskedFiles: string[] = []
       try {
@@ -1725,27 +1708,33 @@ async function initializeSteps(
         )
       }
       const sb = u.sid
-      // Record module-level state BEFORE the first acl call so the
-      // catch's best-effort revoke/restore can address whatever
-      // partially landed.
-      windowsFsSbUserSid = sb
       // One call, always made: it also records this process as a
       // session. Write roots are kept at reset(); a failure throws.
-      const warnings = await grantWindowsAclPersistent({
-        sandboxUserSid: sb,
-        read: grantRead,
-        readSpellings: acc.readSpellings,
-        write: acc.grantWrite,
-        create: acc.grantCreate,
-        denyRead: acc.denyRead,
-        denyWrite: acc.denyWrite,
-        allowProfileExclusions: override,
-        srtWin,
-      })
+      const allowLoopback = runtimeConfig.network?.allowLocalBinding === true
+      const warnings = await grantAndVerifyWindowsSession(
+        start,
+        {
+          sandboxUserSid: sb,
+          read: grantRead,
+          readSpellings: acc.readSpellings,
+          write: acc.grantWrite,
+          create: acc.grantCreate,
+          denyRead: acc.denyRead,
+          denyWrite: acc.denyWrite,
+          allowProfileExclusions: override,
+          allowLoopback,
+          sublayerGuid:
+            runtimeConfig.windows?.sublayerGuid ??
+            runtimeConfig.windows?.wfpSublayerGuid,
+          sandboxUser: runtimeConfig.windows?.sandboxUser,
+        },
+        () => {
+          stopIfReset()
+          grantingSid = sb
+        },
+      )
       stopIfReset()
-      // Gates running revoke/restore at reset(): every session is
-      // recorded with srt-win, whatever it was given. Set before the
-      // probe, so that a reset() during it releases what was granted.
+      windowsFsSbUserSid = sb
       windowsFsStampedSet = acc
       logForDebugging(
         `[Sandbox Windows] fs applied: ` +
@@ -1754,36 +1743,13 @@ async function initializeSteps(
           `${acc.denyRead.length} denyRead, ` +
           `${acc.denyWrite.length} denyWrite`,
       )
-      // The egress probe, under the token this session's commands
-      // get; anything but a refused connect throws, and so does an
-      // install whose loopback mode is not this session's. Remembered
-      // per account, installed permit and loopback mode.
-      const verificationKey = `${sb}:${installedPermit?.join('-')}`
-      const allowLoopback = runtimeConfig.network?.allowLocalBinding === true
-      if (
-        windowsWfpVerifiedFor !== verificationKey ||
-        windowsWfpVerifiedLoopback !== allowLoopback
-      ) {
-        await verifyWindowsWfpEgress({
-          proxyPortRange: installedPermit,
-          writeRoots: [...acc.grantWrite, ...(acc.grantCreate ?? [])],
-          allowLoopback,
-          sublayerGuid:
-            runtimeConfig.windows?.sublayerGuid ??
-            runtimeConfig.windows?.wfpSublayerGuid,
-          sandboxUser: runtimeConfig.windows?.sandboxUser,
-          srtWin,
-        })
-        stopIfReset()
-        windowsWfpVerifiedFor = verificationKey
-        windowsWfpVerifiedLoopback = allowLoopback
-      }
+      windowsWfpVerifiedLoopback = allowLoopback
       windowsWriteWarnings = warnings
       windowsFsRawInputs = rawWindowsFsInputs(runtimeConfig)
     } catch (e) {
       try {
-        if (windowsFsSbUserSid) {
-          releaseWindowsSessionAcls(windowsFsSbUserSid, srtWin)
+        if (grantingSid) {
+          releaseWindowsSessionAcls(grantingSid, srtWin)
         }
       } catch (cleanup) {
         throw withCleanupFailure(e, cleanup)
@@ -2049,10 +2015,6 @@ function checkDependencies(
 async function checkDependenciesAsync(
   ripgrepConfig?: RipgrepConfig,
   options?: CheckDependenciesOptions,
-  onUser?: (
-    user: Awaited<ReturnType<typeof getWindowsSandboxUserStatusAsync>>,
-    permit?: readonly [number, number],
-  ) => void,
 ): Promise<SandboxDependencyCheck> {
   const mxc = mxcDependencies(options)
   if (mxc) return mxc
@@ -2064,7 +2026,7 @@ async function checkDependenciesAsync(
   }
   const common = checkDependenciesCommon(ripgrepConfig)
   if ('done' in common) return common.done
-  return checkWindowsDependenciesAsync(common.windows, onUser)
+  return checkWindowsDependenciesAsync(common.windows)
 }
 
 /**
@@ -3790,7 +3752,7 @@ async function resetSession(report?: (error: unknown) => void): Promise<void> {
   // there is no ACL/user state to unwind: only the loaded SDK and the
   // cached fs sets. Processes a caller started stay theirs to dispose.
   windowsMxcState = undefined
-  // windowsWfpVerifiedFor is NOT cleared — per-process, not per-session.
+  windowsWfpVerifiedLoopback = undefined
 
   // Clean up any leftover bwrap mount points. Force past the
   // active-sandbox counter — reset() means the session is over.

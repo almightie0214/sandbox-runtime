@@ -92,7 +92,6 @@ import {
   WINDOWS_ALLOW_LOOPBACK_EFFECT,
   WINDOWS_LOOPBACK_NO_PROXY,
   WINDOWS_LOOPBACK_PROBE_PORT,
-  type WindowsWfpVerifyResult,
   type WindowsAclGrantOptions,
   type WindowsAclStampOptions,
   type WindowsFsAccessSet,
@@ -487,18 +486,71 @@ function bindOutOfRange(): Promise<BoundListener> {
 // passes its existence check on non-Windows hosts.
 /**
  * Whether `argv` is one of the `srt-win` calls a session makes without
- * blocking: `acl grant --persistent`, `acl forget`, `profile forget`,
+ * blocking: `acl forget`, `profile forget`,
  * `profile status`.
  */
 function madeWithoutBlocking(argv: readonly string[]): boolean {
   const own = argv.filter(a => a !== SRT_WIN_DISPATCH_ARG1)
   return (
-    (own[0] === 'acl' &&
-      (own[1] === 'forget' ||
-        (own[1] === 'grant' && own.includes('--persistent')))) ||
+    (own[0] === 'acl' && own[1] === 'forget') ||
     (own[0] === 'profile' &&
       (own[1] === 'forget' || own[1] === 'status' || own[1] === 'retry-stale'))
   )
+}
+
+type SessionRequest = {
+  sandboxUserSid: string
+  grant: {
+    read: string[]
+    write: string[]
+    create?: string[]
+    denyRead: string[]
+    denyWrite: string[]
+  }
+  allowProfileExclusions: string[]
+  target: string
+  allowLoopback: boolean
+}
+const blocked = '{"egress_probe":"blocked"}'
+const success = { status: 0, stdout: '{"warnings":[]}\n' + blocked }
+
+// Deliver status across chunks, then wait for the host's validated request.
+// An early EOF must never reach the grant handler.
+function startChild(
+  status: string,
+  respond: (req: SessionRequest) => {
+    status: number | null
+    stdout: string
+    stderr?: string
+  },
+) {
+  const stream = () =>
+    Object.assign(new EventEmitter(), {
+      setEncoding() {
+        return this
+      },
+    })
+  const child = Object.assign(new EventEmitter(), {
+    stdout: stream(),
+    stderr: stream(),
+    stdin: Object.assign(stream(), {
+      end(input?: string) {
+        setImmediate(() => {
+          const r = input
+            ? respond(JSON.parse(input))
+            : { status: 0, stdout: '' }
+          if (r.stdout) child.stdout.emit('data', r.stdout)
+          if (r.stderr) child.stderr.emit('data', r.stderr)
+          child.emit('close', r.status, null)
+        })
+      },
+    }),
+  })
+  setImmediate(() => {
+    child.stdout.emit('data', status.slice(0, 8))
+    child.stdout.emit('data', status.slice(8) + '\r\n')
+  })
+  return child
 }
 
 /**
@@ -1464,6 +1516,31 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
   let sub: string
   let sub2: string
   let token: string
+  const startup = () => ({
+    deps: { errors: [] as string[], warnings: [] as string[] },
+    srtWin: resolveSrtWin({ path: process.execPath }),
+    permit: [48896, 49151] as [number, number],
+    profile: () => {
+      throw new Error('no profile grant')
+    },
+    request: async () => {
+      throw new Error('unexpected request')
+    },
+    [Symbol.asyncDispose]: async () => {},
+    user: {
+      provisioned: true,
+      sid: 'S-1-5-21-1',
+      groupExists: true,
+      inBuiltinUsers: true,
+      inSandboxGroup: true,
+      hiddenFromLogon: true,
+      credPresent: true,
+      realUserSid: 'S-1-5-21-3',
+      caCertThumb: certThumbprint(readFileSync(CA_CERT, 'utf8')),
+      caCertPem: readFileSync(CA_CERT, 'utf8'),
+      capabilities: SRT_WIN_CAPABILITIES,
+    },
+  })
 
   const configOf = (
     filesystem: Partial<SandboxRuntimeConfig['filesystem']>,
@@ -1506,39 +1583,9 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
     writeFileSync(token, 'token-content')
     spies.push(
       spyOn(platform, 'getPlatform').mockReturnValue('windows'),
-      spyOn(winUtils, 'checkWindowsDependenciesAsync').mockResolvedValue({
-        errors: [],
-        warnings: [],
-      }),
-      spyOn(winUtils, 'getWindowsSandboxUserStatusAsync').mockResolvedValue({
-        provisioned: true,
-        sid: 'S-1-5-21-1',
-        groupExists: true,
-        inBuiltinUsers: true,
-        inSandboxGroup: true,
-        hiddenFromLogon: true,
-        credPresent: true,
-        realUserSid: 'S-1-5-21-3',
-        caCertThumb: certThumbprint(readFileSync(CA_CERT, 'utf8')),
-        caCertPem: readFileSync(CA_CERT, 'utf8'),
-        capabilities: SRT_WIN_CAPABILITIES,
-      }),
-      spyOn(winUtils, 'verifyWindowsWfpEgress').mockResolvedValue({
-        target: '',
-        stderr: '',
-        probes: {
-          plain: 'blocked',
-          anonymous: 'blocked',
-          anonymousLoopback: 'blocked',
-          denyOnly: 'blocked',
-          lowIntegrity: 'blocked',
-          lowIntegrityLoopback: 'blocked',
-          untrustedIntegrity: 'blocked',
-          untrustedIntegrityLoopback: 'blocked',
-        },
-        residuals: [],
-        warnings: [],
-      }),
+      spyOn(winUtils, 'openWindowsStart').mockImplementation(async () =>
+        startup(),
+      ),
       spyOn(winUtils, 'getWindowsProfileReadStatus').mockReturnValue({
         state: 'current',
         sameProfile: true,
@@ -1558,28 +1605,9 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
         env: {},
         paths: [],
       }),
-      spyOn(winUtils, 'getWindowsProfileReadStatusAsync').mockResolvedValue({
-        state: 'current',
-        sameProfile: true,
-        capabilities: SRT_WIN_CAPABILITIES,
-        notGranted: [],
-        selfClosed: [],
-        unverifiable: [],
-        unprotected: [],
-        staleAllow: [],
-        replacedFiles: [],
-        extraExclusions: [],
-        extraInclusions: [],
-        exclusions: [],
-        ungrantedOnly: [],
-        inclusions: [],
-        counts: { containers: 0, granted: 0, files: 0, denied: 0 },
-        env: {},
-        paths: [],
-      }),
       // One call with all four lists, recorded as the grant and stamp it stands for.
-      spyOn(winUtils, 'grantWindowsAclPersistent').mockImplementation(
-        async o => {
+      spyOn(winUtils, 'grantAndVerifyWindowsSession').mockImplementation(
+        async (_, o) => {
           if (o.read.length > 0 || o.write.length > 0) {
             granted = { read: o.read, write: o.write }
           }
@@ -1589,8 +1617,7 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
           return []
         },
       ),
-      spyOn(winUtils, 'revokeWindowsAcl').mockReturnValue([]),
-      spyOn(winUtils, 'restoreWindowsAcl').mockReturnValue([]),
+      spyOn(winUtils, 'releaseWindowsSession').mockReturnValue([]),
     )
   })
 
@@ -1600,22 +1627,6 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
     rmSync(root, { recursive: true, force: true })
   })
 
-  const VERIFY_OK: WindowsWfpVerifyResult = {
-    target: '',
-    stderr: '',
-    probes: {
-      plain: 'blocked',
-      anonymous: 'blocked',
-      anonymousLoopback: 'blocked',
-      denyOnly: 'blocked',
-      lowIntegrity: 'blocked',
-      lowIntegrityLoopback: 'blocked',
-      untrustedIntegrity: 'blocked',
-      untrustedIntegrityLoopback: 'blocked',
-    },
-    residuals: [],
-    warnings: [],
-  }
   const withLoopback = (allowLocalBinding?: boolean): SandboxRuntimeConfig => {
     const base = configOf({})
     return { ...base, network: { ...base.network, allowLocalBinding } }
@@ -1633,16 +1644,16 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
   }
 
   it('allowLocalBinding: the session mode reaches the fence probe and every exec', async () => {
-    const verify = spyOn(winUtils, 'verifyWindowsWfpEgress')
+    const verify = spyOn(winUtils, 'grantAndVerifyWindowsSession')
     spies.push(verify)
     verify.mockClear()
     await SandboxManager.initialize(withLoopback(true))
-    expect(verify.mock.calls.at(-1)?.[0]).toMatchObject({ allowLoopback: true })
+    expect(verify.mock.calls.at(-1)?.[1]).toMatchObject({ allowLoopback: true })
     expect(await opensLoopback()).toBe(true)
   })
 
   it('allowLocalBinding: unset or false, the probe is told loopback is closed and there is no flag', async () => {
-    const verify = spyOn(winUtils, 'verifyWindowsWfpEgress')
+    const verify = spyOn(winUtils, 'grantAndVerifyWindowsSession')
     spies.push(verify)
     for (const off of [undefined, false]) {
       await SandboxManager.reset()
@@ -1650,41 +1661,40 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
       expect(await opensLoopback()).toBe(false)
     }
     for (const call of verify.mock.calls) {
-      expect(call[0]?.allowLoopback).toBe(false)
+      expect(call[1]?.allowLoopback).toBe(false)
     }
   })
 
-  it('allowLocalBinding: the probe runs again when the configured mode changes, not otherwise', async () => {
-    const verify = spyOn(winUtils, 'verifyWindowsWfpEgress')
+  it('allowLocalBinding: each new session probes even when the mode is unchanged', async () => {
+    const verify = spyOn(winUtils, 'grantAndVerifyWindowsSession')
     spies.push(verify)
-    await SandboxManager.initialize(withLoopback(true))
     verify.mockClear()
-    // Same mode: the fence is install-scoped, one probe covers it.
-    await SandboxManager.reset()
-    await SandboxManager.initialize(withLoopback(true))
-    expect(verify.mock.calls.length).toBe(0)
-    // The other mode, and back: each is probed.
-    await SandboxManager.reset()
-    await SandboxManager.initialize(withLoopback())
-    expect(verify.mock.calls.length).toBe(1)
-    expect(verify.mock.calls[0][0]?.allowLoopback).toBe(false)
-    await SandboxManager.reset()
-    await SandboxManager.initialize(withLoopback(true))
-    expect(verify.mock.calls.length).toBe(2)
-    expect(verify.mock.calls[1][0]?.allowLoopback).toBe(true)
+    for (const mode of [true, true, false, true]) {
+      await SandboxManager.reset()
+      await SandboxManager.initialize(withLoopback(mode))
+    }
+    expect(verify.mock.calls.map(c => c[1].allowLoopback)).toEqual([
+      true,
+      true,
+      false,
+      true,
+    ])
   })
 
   it('allowLocalBinding: a mismatch the dependency check finds is the typed error, before anything is probed or granted', async () => {
     const mismatch =
       'WFP filters under sublayer (default) do not match ' +
       'network.allowLocalBinding (installed: loopback closed; configured: open)'
-    const deps = spyOn(winUtils, 'checkWindowsDependenciesAsync')
-    const verify = spyOn(winUtils, 'verifyWindowsWfpEgress')
+    const deps = spyOn(winUtils, 'openWindowsStart')
+    const verify = spyOn(winUtils, 'grantAndVerifyWindowsSession')
     spies.push(deps, verify)
     deps.mockResolvedValueOnce({
-      errors: [mismatch],
-      warnings: [],
-      loopbackMismatch: mismatch,
+      ...startup(),
+      deps: {
+        errors: [mismatch],
+        warnings: [],
+        loopbackMismatch: mismatch,
+      },
     })
     verify.mockClear()
     const err = await SandboxManager.initialize(withLoopback(true)).catch(
@@ -1697,12 +1707,12 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
   })
 
   it('allowLocalBinding: a session whose mode is not the installed one does not start, in either direction', async () => {
-    const verify = spyOn(winUtils, 'verifyWindowsWfpEgress')
+    const verify = spyOn(winUtils, 'grantAndVerifyWindowsSession')
     spies.push(verify)
     for (const open of [true, false]) {
       await SandboxManager.reset()
       // Leave the other mode verified, so this one has to be probed.
-      verify.mockResolvedValue(VERIFY_OK)
+      verify.mockResolvedValue([])
       await SandboxManager.initialize(withLoopback(!open))
       await SandboxManager.reset()
       const refusal = new WindowsSandboxError(
@@ -1720,7 +1730,7 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
       // The refusal is not remembered as a pass: the same mode is
       // probed again once the install has been re-run.
       verify.mockClear()
-      verify.mockResolvedValue(VERIFY_OK)
+      verify.mockResolvedValue([])
       await SandboxManager.initialize(withLoopback(open))
       expect(verify.mock.calls.length).toBe(1)
       expect(await opensLoopback()).toBe(open)
@@ -1923,12 +1933,12 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
   })
 
   it('reset() during a step with no grant: no session, and the next initialize() runs', async () => {
-    const status = await winUtils.getWindowsSandboxUserStatusAsync({})
+    const status = startup()
     let release = (): void => {}
     const gate = new Promise<void>(r => {
       release = r
     })
-    const spy = spyOn(winUtils, 'getWindowsSandboxUserStatusAsync')
+    const spy = spyOn(winUtils, 'openWindowsStart')
     const before = spy.mock.calls.length
     spy.mockImplementationOnce(async () => {
       await gate
@@ -2552,10 +2562,6 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     ])
   })
 
-  const answerAsyncBySync = () =>
-    spawnSpy.mockImplementation(((exe: string, argv: readonly string[]) =>
-      asyncChildAnsweredBySync(exe, argv)) as never)
-
   it('rejects invalid permission idle limits before spawning', () => {
     stubSpawn(() => ({ status: 0, stdout: '[]' }))
     for (const ms of [0, -1, 0.5, NaN]) {
@@ -2599,7 +2605,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
         '750',
       ])
     }
-    const e = await winUtils.grantWindowsAclPersistent(opts).catch(e => e)
+    const e = await winUtils.openWindowsStart(opts).catch(e => e)
     expect(e.code).toBe('srt_win_timeout')
     expect(e.message).toContain('no permission I/O progress for 750ms')
     expect(e.message).not.toContain('timed out after')
@@ -2609,60 +2615,46 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     ])
   })
 
-  it('grantWindowsAclPersistent: one acl grant --persistent with grants and denies on stdin; any non-zero exit throws', async () => {
+  it('start sends no grant until status is checked and refuses a missing probe report', async () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
+    const sent: SessionRequest[] = []
+    spawnSpy = spyOn(child_process, 'spawn').mockImplementation((() =>
+      startChild(RAW_STATUS, req => {
+        sent.push(req)
+        return { status: 0, stdout: '{"warnings":[]}' }
+      })) as never)
+    await using start = await winUtils.openWindowsStart({ srtWin })
+    expect(sent).toHaveLength(0)
     const opts = {
       sandboxUserSid: 'S-1-5-21-1',
-      holderPid: 4242,
       read: ['C:\\bundle'],
       write: ['C:\\work\\repo'],
       denyRead: ['C:\\work\\repo\\.env'],
       denyWrite: ['C:\\work\\repo\\.git\\hooks'],
-      srtWin,
+      allowLoopback: false,
+      allowProfileExclusions: [],
     }
-    stubSpawn(() => ({ status: 0, stdout: '{"warnings":[]}' }))
-    answerAsyncBySync()
-    const pending = winUtils.grantWindowsAclPersistent(opts)
-    expect(pending).toBeInstanceOf(Promise)
-    expect(spawnSyncSpy.mock.calls).toHaveLength(0)
-    await pending
-    expect(spawnSyncSpy.mock.calls).toHaveLength(1)
-    const [, argv, spawnOpts] = spawnSyncSpy.mock.calls[0] as [
-      string,
-      string[],
-      { input: string },
-    ]
-    expect(argv).toEqual([
-      SRT_WIN_DISPATCH_ARG1,
-      'acl',
-      'grant',
-      '--holder-pid',
-      '4242',
-      '--sandbox-user-sid',
-      'S-1-5-21-1',
-      '--persistent',
+    const err = await winUtils
+      .grantAndVerifyWindowsSession(start, opts, () => {})
+      .catch(e => e)
+    expect(err.code).toBe('wfp_verify_unparseable')
+    expect(spawnSpy.mock.calls.map((c: unknown[]) => c[1])).toEqual([
+      [SRT_WIN_DISPATCH_ARG1, 'start', '--holder-pid', String(process.pid)],
     ])
-    expect(JSON.parse(spawnOpts.input)).toEqual({
-      read: opts.read,
-      write: opts.write,
-      denyRead: opts.denyRead,
-      denyWrite: opts.denyWrite,
-    })
-    // 2 = an input was skipped; 1 = a capability SID or DACL step failed.
-    for (const status of [1, 2]) {
-      spawnSyncSpy.mockRestore()
-      spawnSpy.mockRestore()
-      stubSpawn(() => ({ status, stdout: '' }))
-      answerAsyncBySync()
-      let thrown: unknown
-      try {
-        await winUtils.grantWindowsAclPersistent(opts)
-      } catch (e) {
-        thrown = e
-      }
-      expect(thrown).toBeInstanceOf(WindowsSandboxError)
-      expect((thrown as WindowsSandboxError).code).toBe('acl_grant_failed')
-    }
+    expect(sent).toEqual([
+      {
+        sandboxUserSid: opts.sandboxUserSid,
+        allowProfileExclusions: [],
+        allowLoopback: false,
+        target: expect.stringMatching(/^127\.0\.0\.1:\d+$/),
+        grant: {
+          read: opts.read,
+          write: opts.write,
+          denyRead: opts.denyRead,
+          denyWrite: opts.denyWrite,
+        },
+      },
+    ])
   })
 
   it('user status: persistent_grants is surfaced unless it says "none"; an unknown state is not "none"', () => {
@@ -4174,12 +4166,12 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
   let capabilities: string[] | undefined = SRT_WIN_CAPABILITIES
   /** `marker_version` / `setup_version` overrides for `user status`. */
   let setupVersions: { marker_version?: number; setup_version?: number }
-  /** The sandbox account of this test: the fence check is kept per account. */
+  /** The sandbox account of this test: use a distinct account for each test. */
   let sid = SID
   let accounts = 0
   let userStatusCalls = 0
   const stdoutFor = (argv: readonly string[]): string => {
-    if (argv.includes('user') && argv.includes('status')) userStatusCalls++
+    if (argv.includes('start')) userStatusCalls++
     const user = {
       ...RAW_USER,
       user: { ...RAW_USER.user, sid },
@@ -4189,23 +4181,25 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       }),
       ...(capabilities !== undefined && { capabilities }),
     }
-    return argv.includes('profile')
-      ? CURRENT_PROFILE_GRANT
-      : argv.includes('user')
-        ? JSON.stringify(user)
-        : argv.includes('wfp')
-          ? JSON.stringify(RAW_WFP)
-          : argv.includes('status')
-            ? JSON.stringify({ user, wfp: RAW_WFP })
-            : ''
+    return argv.includes('start')
+      ? JSON.stringify({ user, wfp: RAW_WFP })
+      : argv.includes('profile')
+        ? CURRENT_PROFILE_GRANT
+        : argv.includes('user')
+          ? JSON.stringify(user)
+          : argv.includes('wfp')
+            ? JSON.stringify(RAW_WFP)
+            : argv.includes('status')
+              ? JSON.stringify({ user, wfp: RAW_WFP })
+              : ''
   }
-  /** Every `acl` spawn: subcommand, flags after it, parsed stdin. */
+  /** Grant and release stages with their arguments and input. */
   let acl: { sub: string; argv: string[]; stdin: unknown }[]
   /** spawnSync result per `acl` subcommand; default exit 0, `[]`. */
   let aclResult: Record<string, SyncResult>
   /** Arguments of every fence probe. */
-  let verifyCalls: Parameters<typeof winUtils.verifyWindowsWfpEgress>[0][]
-  let verifyResult: () => Promise<unknown>
+  let verifyCalls: { writeRoots: string[]; target: string }[]
+  let verifyResult: string
   let spies: { mockRestore(): void }[]
   let dir: string
 
@@ -4220,47 +4214,27 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
     acl = []
     aclResult = {}
     verifyCalls = []
-    verifyResult = () => Promise.resolve({ outcome: 'blocked' })
+    verifyResult = blocked
     dir = mkdtempSync(join(tmpdir(), 'srt-persist-'))
     mkdirSync(join(dir, 'secret'))
     spies = [
       spyOn(platform, 'getPlatform').mockReturnValue('windows'),
-      spyOn(winUtils, 'verifyWindowsWfpEgress').mockImplementation(((
-        o: Parameters<typeof winUtils.verifyWindowsWfpEgress>[0],
-      ) => {
-        verifyCalls.push(o)
-        return verifyResult()
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      }) as any),
       spyOn(child_process, 'spawn').mockImplementation(((
         _exe: string,
-        argv: readonly string[],
+        argv: string[],
       ) => {
-        if (madeWithoutBlocking(argv))
-          return asyncChildAnsweredBySync(_exe, argv)
-        const mkStream = () => {
-          const s = new EventEmitter() as EventEmitter & {
-            setEncoding(e: string): typeof s
-            end(d?: string): void
-          }
-          s.setEncoding = () => s
-          s.end = () => {}
-          return s
-        }
-        const child = Object.assign(new EventEmitter(), {
-          stdout: mkStream(),
-          stderr: mkStream(),
-          stdin: mkStream(),
-          kill: () => true,
+        expect(argv[1]).toBe('start')
+        return startChild(stdoutFor(argv), req => {
+          acl.push({ sub: 'grant', argv, stdin: req.grant })
+          const grant = aclResult.grant ?? exit(0, '{"warnings":[]}')
+          if (grant.status !== 0) return grant
+          verifyCalls.push({
+            target: req.target,
+            writeRoots: [...req.grant.write, ...(req.grant.create ?? [])],
+          })
+          return exit(0, grant.stdout + '\n' + verifyResult)
         })
-        setImmediate(() => {
-          child.stdout.emit('data', stdoutFor(argv))
-          child.emit('close', 0, null)
-        })
-        return child
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      }) as any),
-      // Sync spawns: every `acl` call.
+      }) as never),
       spyOn(child_process, 'spawnSync').mockImplementation(((
         _exe: string,
         argv: readonly string[],
@@ -4273,10 +4247,7 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
           argv: argv.slice(at + 1),
           stdin: opts.input === undefined ? undefined : JSON.parse(opts.input),
         })
-        return (
-          aclResult[argv[at]] ??
-          exit(0, argv[at] === 'grant' ? '{"warnings":[]}' : '[]')
-        )
+        return exit(0, '[]\n[]')
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
       }) as any),
     ]
@@ -4329,7 +4300,8 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
           delete cfg.network.httpProxyPort
           delete cfg.network.socksProxyPort
           await SandboxManager.initialize(cfg)
-          expect(verifyCalls.at(-1)?.proxyPortRange).toEqual(permit)
+          const target = Number(verifyCalls.at(-1)?.target.split(':')[1])
+          expect(target < permit[0] || target > permit[1]).toBe(true)
           for (const port of [
             SandboxManager.getProxyPort(),
             SandboxManager.getSocksProxyPort(),
@@ -4488,7 +4460,7 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       const { argv } = await SandboxManager.wrapWithSandboxArgv('echo x')
       expect(argv[argv.indexOf('--write-root') + 1]).toBe(input.create[0])
       await SandboxManager.reset()
-      expect(subs()).toEqual(['grant', 'revoke', 'restore'])
+      expect(subs()).toEqual(['grant', 'release'])
     })
 
     it('rejects a creation root on an old helper or beside the same write root', async () => {
@@ -4500,11 +4472,11 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       expect(acl).toHaveLength(0)
     })
 
-    it('one acl grant --persistent carries roots and denies; no per-session grant or stamp; the probe gets the roots; exec gets --write-root', async () => {
+    it('one start request carries roots and denies; no per-session grant or stamp; the probe gets the roots; exec gets --write-root', async () => {
       await SandboxManager.initialize(config())
       expect(userStatusCalls).toBe(1)
       expect(subs()).toEqual(['grant'])
-      expect(acl[0].argv).toContain('--persistent')
+      expect(acl[0].argv).toContain('start')
       const stdin = acl[0].stdin as Record<string, string[]>
       expect(stdin.write).toHaveLength(1)
       expect(stdin.denyRead).toHaveLength(1)
@@ -4532,30 +4504,51 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
     it('reset() releases only what was per-session; nothing forgets the roots', async () => {
       await SandboxManager.initialize(config())
       await SandboxManager.reset()
-      expect(subs()).toEqual(['grant', 'revoke', 'restore'])
+      expect(subs()).toEqual(['grant', 'release'])
       expect(subs()).not.toContain('forget')
     })
 
-    it('the fence is probed once per sandbox account, not on every initialize()', async () => {
+    it('a mode mismatch refuses the session before any grant request', async () => {
+      const cfg = config()
+      cfg.network.allowLocalBinding = true
+      expect((await rejection(cfg)).code).toBe('wfp_loopback_mismatch')
+      expect(subs()).toEqual([])
+      expect(SandboxManager.getConfig()).toBeUndefined()
+    })
+
+    it('reset clears the mode checked for the previous session', async () => {
+      await SandboxManager.initialize(config())
+      await SandboxManager.reset()
+      const cfg = config()
+      cfg.network.allowLocalBinding = true
+      const { argv } = await SandboxManager.wrapWithSandboxArgv(
+        'rem',
+        undefined,
+        {
+          network: cfg.network,
+          windows: cfg.windows,
+        },
+      )
+      expect(argv).toContain('--allow-loopback')
+    })
+
+    it('the fence is probed for each session on the same account too', async () => {
       await SandboxManager.initialize(config())
       await SandboxManager.reset()
       await SandboxManager.initialize(config())
-      expect(verifyCalls).toHaveLength(1)
+      expect(verifyCalls).toHaveLength(2)
       expect(verifyCalls[0]?.writeRoots).toHaveLength(1)
       // Another account (a reinstall) is probed again.
       await SandboxManager.reset()
       sid = `${SID}-other-${accounts}`
       await SandboxManager.initialize(config())
-      expect(verifyCalls).toHaveLength(2)
+      expect(verifyCalls).toHaveLength(3)
     })
 
     it('a probe that is not blocked is not remembered', async () => {
-      verifyResult = () =>
-        Promise.reject(
-          new WindowsSandboxError('wfp_fence_inactive', 'connected'),
-        )
+      verifyResult = '{"egress_probe":"connected"}'
       await rejection(config())
-      verifyResult = () => Promise.resolve({ outcome: 'blocked' })
+      verifyResult = blocked
       await SandboxManager.initialize(config())
       expect(verifyCalls).toHaveLength(2)
     })
@@ -4583,7 +4576,7 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       expect(argv).not.toContain('--write-root')
       expect(argv[argv.indexOf('--held-by') + 1]).toBe(`${process.pid}`)
       await SandboxManager.reset()
-      expect(subs()).toEqual(['grant', 'revoke', 'restore'])
+      expect(subs()).toEqual(['grant', 'release'])
     })
 
     it('reports child warnings without rejecting the session or retaining them on reset', async () => {
@@ -4669,22 +4662,37 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
         )
         expect(subs().filter(s => s === 'grant')).toHaveLength(1)
         expect(subs()).not.toContain('stamp')
-        expect(acl[0].argv).toContain('--persistent')
+        expect(acl[0].argv).toContain('start')
         expect(verifyCalls).toHaveLength(0)
         expect(SandboxManager.getConfig()).toBeUndefined()
       })
     }
 
+    it('reset after the grant request releases the cancelled session once the helper exits', async () => {
+      const original = winUtils.grantAndVerifyWindowsSession
+      const grant = spyOn(
+        winUtils,
+        'grantAndVerifyWindowsSession',
+      ).mockImplementation(async (...args) => {
+        const result = await original(...args)
+        await SandboxManager.reset()
+        return result
+      })
+      spies.push(grant)
+      expect((await rejection(config())).message).toContain(
+        'cancelled by reset',
+      )
+      expect(subs()).toEqual(['grant', 'release'])
+      expect(SandboxManager.getConfig()).toBeUndefined()
+    })
+
     it('the probe is not blocked → initialize() rejects and releases what it granted', async () => {
-      verifyResult = () =>
-        Promise.reject(
-          new WindowsSandboxError('wfp_fence_inactive', 'connected'),
-        )
+      verifyResult = '{"egress_probe":"connected"}'
       const e = await rejection(config())
       expect(e.code).toBe('wfp_fence_inactive')
       expect(SandboxManager.getConfig()).toBeUndefined()
-      expect(subs()).toEqual(['grant', 'revoke', 'restore'])
-      expect(acl[0].argv).toContain('--persistent')
+      expect(subs()).toEqual(['grant', 'release'])
+      expect(acl[0].argv).toContain('start')
       expect(verifyCalls).toHaveLength(1)
     })
 
@@ -4728,20 +4736,6 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       expect(first).toBeInstanceOf(WindowsSandboxError)
       expect(first.code).toBe('reinstall_required')
       stale(first)
-      // initialize() holds on its own reading of the install too.
-      const deps = spyOn(
-        winUtils,
-        'checkWindowsDependenciesAsync',
-      ).mockResolvedValue({ errors: [], warnings: [] })
-      try {
-        const e = await rejection(config())
-        expect(e).toBeInstanceOf(WindowsSandboxError)
-        expect(e.code).toBe('reinstall_required')
-        stale(e)
-        expect(SandboxManager.getConfig()).toBeUndefined()
-      } finally {
-        deps.mockRestore()
-      }
     })
   })
 
@@ -4886,39 +4880,17 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
     mkdirSync(join(dir, 'secret'))
     spies = [
       spyOn(platform, 'getPlatform').mockReturnValue('windows'),
-      // The WFP probe binds a listener and is once-per-process.
-      spyOn(winUtils, 'verifyWindowsWfpEgress').mockResolvedValue({
-        outcome: 'blocked',
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any),
       spyOn(child_process, 'spawn').mockImplementation(((
         _exe: string,
-        argv: readonly string[],
+        argv: string[],
       ) => {
-        if (madeWithoutBlocking(argv))
-          return asyncChildAnsweredBySync(_exe, argv)
-        const mkStream = () => {
-          const s = new EventEmitter() as EventEmitter & {
-            setEncoding(e: string): typeof s
-            end(d?: string): void
-          }
-          s.setEncoding = () => s
-          s.end = () => {}
-          return s
-        }
-        const child = Object.assign(new EventEmitter(), {
-          stdout: mkStream(),
-          stderr: mkStream(),
-          stdin: mkStream(),
-          kill: () => true,
+        expect(argv[1]).toBe('start')
+        return startChild(stdoutFor(['status']), () => {
+          aclCalls.push('grant')
+          aclArgs.push(argv)
+          return aclResult.grant ?? success
         })
-        setImmediate(() => {
-          child.stdout.emit('data', stdoutFor(argv))
-          child.emit('close', 0, null)
-        })
-        return child
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      }) as any),
+      }) as never),
       spyOn(child_process, 'spawnSync').mockImplementation(((
         _exe: string,
         argv: readonly string[],
@@ -4927,9 +4899,20 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
         const sub = argv[argv.indexOf('acl') + 1]
         aclCalls.push(sub)
         aclArgs.push(argv)
-        return (
-          aclResult[sub] ?? exit(0, sub === 'grant' ? '{"warnings":[]}' : '[]')
+        if (sub !== 'release') return aclResult[sub] ?? exit(0, '[]')
+        const revoke = aclResult.revoke ?? exit(0, '[]')
+        if (
+          revoke.status !== 0 ||
+          !revoke.stdout.startsWith('[') ||
+          revoke.stdout.includes('"pending":true')
         )
+          return revoke
+        const restore = aclResult.restore ?? exit(0, '[]')
+        return {
+          ...restore,
+          stdout: revoke.stdout + '\n' + (restore.stdout || 'null'),
+          stderr: 'srt-win: acl restore: starting\n' + restore.stderr,
+        }
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
       }) as any),
     ]
@@ -4994,8 +4977,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
     ["'exit' listener", exitListener],
   ]
 
-  const NO_RESTORE = [...START, 'revoke']
-  const WITH_RESTORE = [...START, 'revoke', 'restore']
+  const RELEASE = [...START, 'release']
 
   async function failedReset(): Promise<WindowsSandboxError> {
     try {
@@ -5008,73 +4990,73 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
   }
 
   for (const [how, result] of INCOMPLETE_REVOKES) {
-    it(`reset(): revoke ${how} → restore is not spawned`, async () => {
+    it(`reset(): revoke ${how} → one release reports failure`, async () => {
       await SandboxManager.initialize(config())
       aclResult.revoke = result()
       expect((await failedReset()).message).toContain('acl revoke')
-      expect(aclCalls).toEqual(NO_RESTORE)
+      expect(aclCalls).toEqual(RELEASE)
       expect(SandboxManager.getProxyPort()).toBeUndefined()
     })
 
-    it(`initialize() failure cleanup: revoke ${how} → restore is not spawned`, async () => {
+    it(`initialize() failure cleanup: revoke ${how} → one release reports failure`, async () => {
       aclResult.revoke = result()
       const e = await failingInitialize()
       // Still rejects with the original failure.
       expect(e.code).toBe(START_FAILED)
       expect(e.message).toContain('cleanup also failed')
-      expect(aclCalls).toEqual(NO_RESTORE)
+      expect(aclCalls).toEqual(RELEASE)
       expect(SandboxManager.getConfig()).toBeUndefined()
     })
 
     for (const [which, handler] of ON_THE_WAY_OUT) {
-      it(`${which}: revoke ${how} → restore is not spawned`, async () => {
+      it(`${which}: revoke ${how} → one release reports failure`, async () => {
         await SandboxManager.initialize(config())
         aclResult.revoke = result()
         const done = handler()()
         // Synchronous: decided before the handler returns.
-        expect(aclCalls).toEqual(NO_RESTORE)
+        expect(aclCalls).toEqual(RELEASE)
         await done
-        expect(aclCalls).toEqual(NO_RESTORE)
+        expect(aclCalls).toEqual(RELEASE)
       })
     }
   }
 
   for (const [how, result] of COMPLETE_REVOKES) {
-    it(`reset(): revoke ${how} → restore runs`, async () => {
+    it(`reset(): revoke ${how} → one release includes restore`, async () => {
       await SandboxManager.initialize(config())
       aclResult.revoke = result()
       await SandboxManager.reset()
-      expect(aclCalls).toEqual(WITH_RESTORE)
+      expect(aclCalls).toEqual(RELEASE)
     })
 
-    it(`initialize() failure cleanup: revoke ${how} → restore runs`, async () => {
+    it(`initialize() failure cleanup: revoke ${how} → one release includes restore`, async () => {
       aclResult.revoke = result()
       const e = await failingInitialize()
       expect(e.code).toBe(START_FAILED)
-      expect(aclCalls).toEqual(WITH_RESTORE)
+      expect(aclCalls).toEqual(RELEASE)
     })
 
     for (const [which, handler] of ON_THE_WAY_OUT) {
-      it(`${which}: revoke ${how} → restore runs`, async () => {
+      it(`${which}: revoke ${how} → one release includes restore`, async () => {
         await SandboxManager.initialize(config())
         aclResult.revoke = result()
         const done = handler()()
-        expect(aclCalls).toEqual(WITH_RESTORE)
+        expect(aclCalls).toEqual(RELEASE)
         await done
       })
     }
   }
 
-  it('reset(): a complete revoke after an incomplete one → restore runs', async () => {
+  it('reset(): a complete revoke after an incomplete one → one release includes restore', async () => {
     await SandboxManager.initialize(config())
     aclResult.revoke = reports('unreadable', true)
     expect((await failedReset()).message).toContain('p: unreadable')
-    expect(aclCalls).toEqual(NO_RESTORE)
+    expect(aclCalls).toEqual(RELEASE)
     aclCalls = []
     aclResult = {}
     await SandboxManager.initialize(config())
     await SandboxManager.reset()
-    expect(aclCalls).toEqual(WITH_RESTORE)
+    expect(aclCalls).toEqual(RELEASE)
   })
 
   it('a replaced deny target remains visible in the result and reset succeeds', async () => {
@@ -5101,7 +5083,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
       expect(write).toHaveBeenCalledWith(
         2,
         expect.stringMatching(
-          /acl restore.*no permission I\/O progress for 1200000ms[\s\S]*acl recover/,
+          /acl restore[\s\S]*no permission I\/O progress for 1200000ms[\s\S]*acl recover/,
         ),
       )
     } finally {
@@ -5139,9 +5121,9 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
     expect(port).toBeGreaterThan(0)
     aclResult.restore = { ...exit(1, ''), stderr: 'access denied' }
     expect((await failedReset()).message).toMatch(
-      /restore.*exited 1.*access denied/,
+      /restore.*exited 1[\s\S]*access denied/,
     )
-    expect(aclCalls).toEqual(WITH_RESTORE)
+    expect(aclCalls).toEqual(RELEASE)
     expect(SandboxManager.getProxyPort()).toBeUndefined()
     expect(SandboxManager.getWindowsBackend?.()).toBeUndefined()
     // The listener itself was closed before rejection.
@@ -5165,14 +5147,14 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
     expect(e.message).not.toContain('ok-path')
   })
 
-  it('passes the session idle limit to grant, revoke and restore', async () => {
+  it('passes the session idle limit to start and release', async () => {
     const cfg = config()
     cfg.windows = {
       srtWin: { path: process.execPath, permissionIdleTimeoutMs: 321 },
     }
     await SandboxManager.initialize(cfg)
     await SandboxManager.reset()
-    expect(aclCalls).toEqual(WITH_RESTORE)
+    expect(aclCalls).toEqual(RELEASE)
     for (const argv of aclArgs) {
       const at = argv.indexOf('--idle-timeout-ms')
       expect(argv.slice(at, at + 2)).toEqual(['--idle-timeout-ms', '321'])
@@ -7504,8 +7486,9 @@ describe('Windows profile read grant (pure, all platforms)', () => {
   let sessionUserSid: string | null
   /** stdout of `profile status`. */
   let profileStatus: Record<string, unknown>
-  /** Every sync `acl` / `profile` spawn, in order. */
+  /** Profile and ACL stages, including those in a start request. */
   let calls: { cmd: string; sub: string; argv: string[]; stdin: unknown }[]
+  let allowedExclusions: string[]
   let syncResult: Record<string, SyncResult>
   /** Every async spawn's argv (after the dispatch sentinel). */
   let asyncCalls: string[][]
@@ -7582,7 +7565,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
   const stdinOf = (name: string) =>
     calls.find(c => `${c.cmd} ${c.sub}` === name)?.stdin as
       | Pick<
-          Parameters<typeof winUtils.grantWindowsAclPersistent>[0],
+          Parameters<typeof winUtils.grantAndVerifyWindowsSession>[1],
           'read' | 'write' | 'denyRead' | 'denyWrite' | 'readSpellings'
         >
       | undefined
@@ -7737,12 +7720,35 @@ describe('Windows profile read grant (pure, all platforms)', () => {
     }
     spies = [
       spyOn(platform, 'getPlatform').mockReturnValue('windows'),
-      spyOn(winUtils, 'verifyWindowsWfpEgress').mockImplementation((() =>
-        Promise.resolve({ outcome: 'blocked' })) as never),
       spyOn(child_process, 'spawn').mockImplementation(((
         _exe: string,
         argv: readonly string[],
       ) => {
+        if (argv.includes('start')) {
+          const status = JSON.parse(stdoutFor(['status']))
+          if (
+            status.user.profile_grant &&
+            status.user.profile_grant.state !== 'none'
+          ) {
+            calls.push({
+              cmd: 'profile',
+              sub: 'status',
+              argv: [],
+              stdin: undefined,
+            })
+            status.profile = profileStatus
+          }
+          return startChild(JSON.stringify(status), req => {
+            calls.push({
+              cmd: 'acl',
+              sub: 'grant',
+              argv: [...argv],
+              stdin: req.grant,
+            })
+            allowedExclusions = req.allowProfileExclusions
+            return syncResult['acl grant'] ?? success
+          })
+        }
         if (madeWithoutBlocking(argv))
           return asyncChildAnsweredBySync(_exe, argv)
         const own = argv.filter(a => a !== SRT_WIN_DISPATCH_ARG1)
@@ -7809,7 +7815,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
           return exit(0, JSON.stringify(profileStatus))
         }
         if (key === 'profile grant') return exit(0, grantJson())
-        if (key === 'acl grant') return exit(0, '{"warnings":[]}')
+        if (key === 'acl release') return exit(0, '[]\n[]')
         return exit(0, cmd === 'acl' ? '[]' : '{}')
       }) as never),
     ]
@@ -7908,7 +7914,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
           read: [join(home, '.ssh')],
           denyRead: [home],
         })
-        expect(calls.at(-1)?.argv).toContain('--persistent')
+        expect(calls.at(-1)?.argv).toContain('start')
         expect(asyncCalls.some(a => a[0] === 'profile')).toBe(false)
         expect(SandboxManager.getWindowsProfileRead()).toBe('absent')
         const { argv } = await SandboxManager.wrapWithSandboxArgv('echo x')
@@ -8344,10 +8350,10 @@ describe('Windows profile read grant (pure, all platforms)', () => {
       })
     }
 
-    it('`profile status` failing → initialize() rejects; nothing granted', async () => {
-      syncResult['profile status'] = exit(1, '', 'boom')
+    it('missing profile status → initialize() rejects; nothing granted', async () => {
+      profileStatus = null as unknown as Record<string, unknown>
       const e = await rejection(config())
-      expect(e.code).toBe('srt_win_nonzero')
+      expect(e.code).toBe('srt_win_bad_json')
       expect(names()).toEqual(['profile status'])
       expect(SandboxManager.getConfig()).toBeUndefined()
     })
@@ -8392,12 +8398,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
     it('denyRead of the profile directory holds for that session only: the next one stamps nothing', async () => {
       await denyRead(home)
       await SandboxManager.reset()
-      expect(names()).toEqual([
-        'profile status',
-        'acl grant',
-        'acl revoke',
-        'acl restore',
-      ])
+      expect(names()).toEqual(['profile status', 'acl grant', 'acl release'])
       calls = []
       await SandboxManager.initialize(config())
       expect(names()).toEqual(['profile status', 'acl grant'])
@@ -8969,19 +8970,14 @@ describe('Windows profile read grant (pure, all platforms)', () => {
         expect(grant?.read).toEqual([canonical(path)])
         if (path === link)
           expect(grant?.readSpellings).toContainEqual([path, canonical(path)])
-        const argv = calls.find(c => c.sub === 'grant')?.argv ?? []
-        expect(
-          argv.slice(argv.indexOf('--allow-profile-exclusion')).slice(0, 2),
-        ).toEqual(['--allow-profile-exclusion', override])
+        expect(allowedExclusions).toEqual([override])
         await SandboxManager.reset()
       }
     })
 
     it('without the override srt-win is given no such flag', async () => {
       await SandboxManager.initialize(allowRead(join(home, 'Documents')))
-      expect(calls.find(c => c.sub === 'grant')?.argv).not.toContain(
-        '--allow-profile-exclusion',
-      )
+      expect(allowedExclusions).toEqual([])
     })
 
     describe('write roots are measured the same way, with no override', () => {
@@ -9206,7 +9202,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
               expect(e).toBeInstanceOf(WindowsSandboxError)
               expect(e.code).toBe('srt_win_outdated')
               expect(e.message).toContain(`'${missing}'`)
-              expect(names()).toEqual([])
+              expect(names().filter(n => n !== 'profile status')).toEqual([])
               expect(SandboxManager.getConfig()).toBeUndefined()
             }
           })
@@ -9333,7 +9329,7 @@ describe('Windows profile read grant (pure, all platforms)', () => {
       await SandboxManager.initialize(cfg)
       expect(SandboxManager.getWindowsProfileRead()).toBe('granted')
       expect(names()).toEqual(['profile status', 'acl grant'])
-      expect(calls[1].argv).toContain('--persistent')
+      expect(calls[1].argv).toContain('start')
       expect(calls[1].argv).toContain(`${process.pid}`)
       expect(stdinOf('acl grant')).toEqual({
         read: [],
@@ -9342,20 +9338,20 @@ describe('Windows profile read grant (pure, all platforms)', () => {
         denyWrite: [],
       })
       await SandboxManager.reset()
-      expect(names().slice(2)).toEqual(['acl revoke', 'acl restore'])
+      expect(names().slice(2)).toEqual(['acl release'])
       calls = []
       profileStatus = { state: 'none' }
       briefGrant = { state: 'none' }
       await SandboxManager.initialize(cfg)
       expect(SandboxManager.getWindowsProfileRead()).toBe('absent')
       expect(names()).toEqual(['acl grant'])
-      expect(calls[0].argv).toContain('--persistent')
+      expect(calls[0].argv).toContain('start')
       const inSession = await SandboxManager.wrapWithSandboxArgv('echo x')
       expect(inSession.argv[inSession.argv.indexOf('--held-by') + 1]).toBe(
         `${process.pid}`,
       )
       await SandboxManager.reset()
-      expect(names()).toEqual(['acl grant', 'acl revoke', 'acl restore'])
+      expect(names()).toEqual(['acl grant', 'acl release'])
       calls = []
       profileStatus = { state: 'none', capabilities: SRT_WIN_CAPABILITIES }
       const alone = await SandboxManager.wrapWithSandboxArgv(

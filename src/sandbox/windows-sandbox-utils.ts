@@ -868,11 +868,17 @@ interface RunOpts {
 const SRT_WIN_EXIT_NO_PROGRESS = 28
 
 function permissionCommand(args: string[]): boolean {
-  return args[0] === 'acl' || (args[0] === 'profile' && args[1] !== 'status')
+  return (
+    args[0] === 'start' ||
+    args[0] === 'acl' ||
+    (args[0] === 'profile' && args[1] !== 'status')
+  )
 }
 
 function commandName(args: string[]): string {
-  return permissionCommand(args) ? args.slice(0, 2).join(' ') : args[0]
+  return args[0] === 'acl' || args[0] === 'profile'
+    ? args.slice(0, 2).join(' ')
+    : args[0]
 }
 
 // srt-win can observe a silent Windows inheritance walk even during
@@ -918,6 +924,9 @@ function runSrtWin(args: string[], opts: RunOpts = {}): RunResult {
   // direct helper caller to pass an explicit path.
   const { exe, argv, timeoutMs } = srtWinCommand(args, opts)
   const r = spawnSync(exe, argv, {
+    // The session release carries both former per-path reports.
+    ...(args[0] === 'acl' &&
+      args[1] === 'release' && { maxBuffer: 2 * 1024 * 1024 }),
     encoding: 'utf8',
     windowsHide: true,
     ...(timeoutMs > 0 && { timeout: timeoutMs }),
@@ -1821,9 +1830,8 @@ export async function listenOutsideWindowsProxyRange(
  * the filter's refusal passes, and the listener is what `srt-win` must
  * be able to reach.
  *
- * `initialize()` calls this once per session, so a stale install
- * (sandbox user provisioned but filters since removed) fails closed
- * at session start instead of running every exec with full egress.
+ * `initialize()` runs the same probe through `srt-win start` for every
+ * session. This standalone call is also available for diagnostics.
  *
  * @param opts.target overrides the probe target (skips the local
  *   listener bind).
@@ -1884,23 +1892,30 @@ export async function verifyWindowsWfpEgress(
     logForDebugging(
       `[Sandbox Windows] wfp verify exit=${r.status}: ${r.stderr || r.stdout}`,
     )
-    // Exit 18 comes with empty stdout: report the typed failure before
-    // the output is parsed.
-    const seclogon = seclogonDisabledFrom(r, 'wfp')
-    if (seclogon) throw seclogon
-    const result = interpretWindowsWfpVerify(r, {
-      sublayerGuid: opts.sublayerGuid,
-      proxyPortRange: opts.proxyPortRange,
-      sandboxUser: opts.sandboxUser,
-      allowLoopback: opts.allowLoopback,
-    })
-    for (const w of result.warnings) {
-      logForDebugging(`[Sandbox Windows] ${w}`, { level: 'warn' })
-    }
-    return result
+    return checkEgressResult(r, opts)
   } finally {
     server?.close()
   }
+}
+
+function checkEgressResult(
+  r: RunResult,
+  opts: WindowsInstallContext,
+): WindowsWfpVerifyResult {
+  // Exit 18 comes with empty stdout: report the typed failure before
+  // the output is parsed.
+  const seclogon = seclogonDisabledFrom(r, 'wfp')
+  if (seclogon) throw seclogon
+  const result = interpretWindowsWfpVerify(r, {
+    sublayerGuid: opts.sublayerGuid,
+    proxyPortRange: opts.proxyPortRange,
+    sandboxUser: opts.sandboxUser,
+    allowLoopback: opts.allowLoopback,
+  })
+  for (const w of result.warnings) {
+    logForDebugging(`[Sandbox Windows] ${w}`, { level: 'warn' })
+  }
+  return result
 }
 
 /**
@@ -3388,41 +3403,183 @@ export function grantWindowsAcl(opts: WindowsAclGrantOptions): void {
   }
 }
 
-/**
- * Session start under the write-restricted token: one `srt-win acl
- * grant --persistent`. Grants on the `write` roots are KEPT at session
- * end; `srt-win acl forget` removes them.
- */
-export async function grantWindowsAclPersistent(
-  opts: WindowsAclGrantOptions & {
+// Single-use handshake. The helper takes no permission lock until the
+// manager has checked the status and sent the complete grant request.
+// Closing stdin without a request cancels a rejected initialization.
+export async function openWindowsStart(
+  opts: WindowsInstallContext & { srtWin: SrtWinSpawn },
+) {
+  const args = ['start', '--holder-pid', String(process.pid)]
+  if (opts.sublayerGuid) args.push('--sublayer-guid', opts.sublayerGuid)
+  const { exe, argv } = srtWinCommand(args, opts)
+  const child = spawn(exe, argv, { windowsHide: true })
+  let stdout = ''
+  let stderr = ''
+  let sent = false
+  child.stdin.on('error', () => {}) // EPIPE: report the helper's exit below.
+  child.stderr.setEncoding('utf8').on('data', d => {
+    stderr += d
+  })
+  const statusLine = new Promise<string>((resolve, reject) => {
+    let received = false
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      stdout += chunk
+      if (received) return
+      const end = stdout.indexOf('\n')
+      if (end < 0) return
+      received = true
+      resolve(stdout.slice(0, end))
+      stdout = stdout.slice(end + 1)
+    })
+    child.once('error', e =>
+      reject(
+        new WindowsSandboxError(
+          'spawn_failed',
+          'srt-win start: spawn failed: ' + e.message,
+          'start',
+        ),
+      ),
+    )
+    child.once('close', (status, signal) => {
+      if (received) return
+      try {
+        checkSrtWinExit(args, { status, signal, stdout, stderr })
+        reject(
+          new WindowsSandboxError(
+            'srt_win_nonzero',
+            `srt-win start: missing user/WFP/profile status (exit ${status}): ${stderr}`,
+            'start',
+          ),
+        )
+      } catch (e) {
+        reject(e)
+      }
+    })
+  })
+  const done = new Promise<RunResult>(resolve => {
+    child.once('close', (status, signal) =>
+      resolve({ status, signal, stdout: stdout.trim(), stderr: stderr.trim() }),
+    )
+  })
+  async function close() {
+    if (!sent) child.stdin.end()
+    await done
+  }
+  try {
+    const raw = parseSrtWinJson<{
+      user: RawUserStatus
+      wfp: RawWfpStatus
+      profile: RawProfileStatus | null
+    }>(args, {
+      status: 0,
+      signal: null,
+      stdout: await statusLine,
+      stderr,
+    })
+    if (!raw?.user?.user || !raw.wfp)
+      throw new WindowsSandboxError(
+        'srt_win_bad_json',
+        'srt-win start: missing user or WFP status',
+        'start',
+      )
+    const user = mapUserStatus(raw.user)
+    const wfp = mapWfpStatus(raw.wfp)
+    const deps = interpretDependencyProbes(
+      opts,
+      { status: 'fulfilled', value: user },
+      () => ({ status: 'fulfilled', value: wfp }),
+    )
+    return {
+      deps,
+      user,
+      permit: wfp.portRange,
+      srtWin: opts.srtWin,
+      profile() {
+        if (!raw.profile)
+          throw new WindowsSandboxError(
+            'srt_win_bad_json',
+            'srt-win start: missing profile status',
+            'start',
+          )
+        return checkedProfileStatus(raw.profile)
+      },
+      async request(body: string) {
+        if (sent) throw new Error('srt-win start: request already sent')
+        sent = true
+        child.stdin.end(body)
+        return checkSrtWinExit(args, await done)
+      },
+      [Symbol.asyncDispose]: close,
+    }
+  } catch (e) {
+    await close()
+    throw e
+  }
+}
+
+type WindowsStart = Awaited<ReturnType<typeof openWindowsStart>>
+
+export async function grantAndVerifyWindowsSession(
+  start: WindowsStart,
+  opts: WindowsInstallContext & {
+    read: readonly string[]
+    write: readonly string[]
     readSpellings?: readonly [string, string][]
     create?: readonly string[]
     denyRead: readonly string[]
     denyWrite: readonly string[]
+    allowProfileExclusions: readonly string[]
+    sandboxUserSid: string
+    allowLoopback: boolean
   },
+  beforeGrant: () => void,
 ): Promise<WindowsWriteWarning[]> {
-  const holder = opts.holderPid ?? process.pid
-  const stdin = JSON.stringify({
-    read: opts.read,
-    write: opts.write,
-    ...(opts.create?.length && { create: opts.create }),
-    ...(opts.readSpellings?.length && { readSpellings: opts.readSpellings }),
-    denyRead: opts.denyRead,
-    denyWrite: opts.denyWrite,
-  })
-  const r = await runSrtWinAsync(
-    [
-      'acl',
-      'grant',
-      '--holder-pid',
-      `${holder}`,
-      '--sandbox-user-sid',
-      opts.sandboxUserSid,
-      '--persistent',
-      ...allowProfileExclusionArgs(opts),
-    ],
-    { stdin, srtWin: opts.srtWin },
-  )
+  if (!start.permit)
+    throw new WindowsSandboxError(
+      'wfp_verify_bind_failed',
+      'Cannot determine the installed proxy port range. Re-run windows-install --force.',
+    )
+  const server = net.createServer(c => c.on('error', () => {}).destroy())
+  const port = await listenOutsideWindowsProxyRange(server, start.permit)
+  try {
+    beforeGrant()
+    const r = await start.request(
+      JSON.stringify({
+        sandboxUserSid: opts.sandboxUserSid,
+        allowProfileExclusions: opts.allowProfileExclusions,
+        grant: {
+          read: opts.read,
+          write: opts.write,
+          ...(opts.create?.length && { create: opts.create }),
+          ...(opts.readSpellings?.length && {
+            readSpellings: opts.readSpellings,
+          }),
+          denyRead: opts.denyRead,
+          denyWrite: opts.denyWrite,
+        },
+        target: '127.0.0.1:' + port,
+        allowLoopback: opts.allowLoopback,
+      }),
+    )
+    // Only a complete grant emits the warnings line. Exit 27 instead
+    // carries a structured WRITE_DAC denial, with no probe.
+    const [grant, ...probe] = r.stdout.split(/\r?\n/)
+    const warnings = checkPersistentGrant({
+      ...r,
+      status: !grant || r.status === 27 ? r.status : 0,
+      stdout: grant,
+    })
+    checkEgressResult(
+      { ...r, stdout: probe.join('\n') },
+      { ...opts, proxyPortRange: start.permit },
+    )
+    return warnings
+  } finally {
+    server.close()
+  }
+}
+
+function checkPersistentGrant(r: RunResult): WindowsWriteWarning[] {
   logForDebugging(
     `[Sandbox Windows] acl grant --persistent exit=${r.status}: ` +
       `${r.stderr || r.stdout}`,
@@ -3488,11 +3645,11 @@ export interface WindowsAclReleaseResult {
   detail?: string
 }
 
-function readWindowsAclRelease(
-  command: 'revoke' | 'restore',
+function runWindowsAclRelease(
+  command: 'revoke' | 'restore' | 'release',
   opts: WindowsAclReleaseOptions,
-): WindowsAclReleaseResult {
-  const r = runSrtWin(
+): RunResult {
+  return runSrtWin(
     [
       'acl',
       command,
@@ -3500,10 +3657,13 @@ function readWindowsAclRelease(
       String(opts.holderPid ?? process.pid),
       '--sandbox-user-sid',
       opts.sandboxUserSid,
-      '--json',
+      ...(command === 'release' ? [] : ['--json']),
     ],
     { srtWin: opts.srtWin },
   )
+}
+
+function readWindowsAclRelease(r: RunResult): WindowsAclReleaseResult {
   // A nonzero exit may still carry useful per-path outcomes.
   let rows: unknown
   try {
@@ -3539,12 +3699,37 @@ function readWindowsAclRelease(
   }
 }
 
-function releaseWindowsAcl(
-  command: 'revoke' | 'restore',
+export function releaseWindowsSession(
   opts: WindowsAclReleaseOptions,
 ): WindowsAclAceOutcome[] {
+  return releaseWindowsAcl('release', opts)
+}
+
+function releaseWindowsAcl(
+  action: 'revoke' | 'restore' | 'release',
+  opts: WindowsAclReleaseOptions,
+): WindowsAclAceOutcome[] {
+  let command = action === 'restore' ? 'restore' : 'revoke'
   try {
-    const result = readWindowsAclRelease(command, opts)
+    let r = runWindowsAclRelease(action, opts)
+    if (action === 'release') {
+      const [revoke, ...restore] = r.stdout.split(/\r?\n/)
+      const first = readWindowsAclRelease({
+        ...r,
+        stdout: revoke,
+        ...(restore.length && { status: 0, signal: null }),
+      })
+      if (!first.complete) {
+        throw new WindowsSandboxError(
+          'acl_release_failed',
+          'srt-win acl revoke failed: ' + first.detail,
+          'acl revoke',
+        )
+      }
+      command = 'restore'
+      r = { ...r, stdout: restore.join('\n') }
+    }
+    const result = readWindowsAclRelease(r)
     if (result.complete && result.outcomes) return result.outcomes
     throw new WindowsSandboxError(
       'acl_release_failed',
@@ -3555,7 +3740,7 @@ function releaseWindowsAcl(
     if (error instanceof Error) {
       const remaining =
         command === 'revoke'
-          ? 'Session grants may remain. Keep the denies until revoke succeeds.'
+          ? 'Session grants may remain. Keep the denies until acl revoke succeeds.'
           : 'Some session denies may remain.'
       error.message += `\n${remaining} Retry revoke then restore for this holder. After the holder exits, the next ACL command or srt-win acl recover retries recorded holds.`
     }
@@ -3783,7 +3968,16 @@ function profileStatusProblem(raw: RawProfileStatus): string | undefined {
   return undefined
 }
 
-function mapProfileStatus(raw: RawProfileStatus): WindowsProfileGrantStatus {
+function checkedProfileStatus(
+  raw: RawProfileStatus,
+): WindowsProfileGrantStatus {
+  if (raw.state === 'in_progress') {
+    throwIfRefusedBesideOthers(
+      ['profile', 'status'],
+      SRT_WIN_EXIT_PROFILE_BUSY,
+      '',
+    )
+  }
   // A state this code does not know is not a usable grant.
   let state = (
     PROFILE_GRANT_STATES.has(raw.state ?? '') ? raw.state : 'unknown'
@@ -3864,10 +4058,7 @@ export function getWindowsProfileReadStatus(
   })
   // Asked while a grant or forget is running: the record is being
   // rewritten, and is not a run that was cut short.
-  if (raw.state === 'in_progress') {
-    throwIfRefusedBesideOthers(args, SRT_WIN_EXIT_PROFILE_BUSY, '')
-  }
-  return mapProfileStatus(raw)
+  return checkedProfileStatus(raw)
 }
 
 /** Async twin of {@link getWindowsProfileReadStatus}: the event loop stays live. */
@@ -3880,10 +4071,7 @@ export async function getWindowsProfileReadStatusAsync(
     timeoutMs: 30_000,
     srtWin: opts.srtWin,
   })
-  if (raw.state === 'in_progress') {
-    throwIfRefusedBesideOthers(args, SRT_WIN_EXIT_PROFILE_BUSY, '')
-  }
-  return mapProfileStatus(raw)
+  return checkedProfileStatus(raw)
 }
 
 export interface WindowsProfileGrantOptions {
