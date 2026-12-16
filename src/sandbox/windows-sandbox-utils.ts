@@ -269,7 +269,7 @@ export const WINDOWS_ALLOW_LOOPBACK_EFFECT =
 /**
  * `cannot-read` is the graceful-degrade state when BFE enumeration
  * is access-denied (it is admin-gated). The non-elevated readiness
- * check is {@link verifyWindowsWfpEgress}, not this enum.
+ * check is the connection probe in `srt-win start`.
  *
  * `loopback-mismatch` (elevated callers only): the filters' loopback
  * mode is not the one the install recorded; re-install.
@@ -298,7 +298,7 @@ export interface WindowsWfpStatusResult {
   /**
    * Populated only on `cannot-read` (BFE enumeration is admin-gated;
    * a non-elevated caller can't read it). The non-elevated readiness
-   * check is {@link verifyWindowsWfpEgress}, not this enum.
+   * check is the connection probe in `srt-win start`.
    */
   hint?: string
 }
@@ -867,16 +867,19 @@ interface RunOpts {
 
 const SRT_WIN_EXIT_NO_PROGRESS = 28
 
-function permissionCommand(args: string[]): boolean {
+function monitorsProgress(args: string[]): boolean {
   return (
     args[0] === 'start' ||
     args[0] === 'acl' ||
-    (args[0] === 'profile' && args[1] !== 'status')
+    args[0] === 'profile' ||
+    args[0] === 'status' ||
+    (args[0] === 'user' && (args[1] === 'status' || args[1] === 'trust-ca')) ||
+    (args[0] === 'wfp' && (args[1] === 'status' || args[1] === 'verify'))
   )
 }
 
 function commandName(args: string[]): string {
-  return args[0] === 'acl' || args[0] === 'profile'
+  return ['acl', 'profile', 'user', 'wfp'].includes(args[0])
     ? args.slice(0, 2).join(' ')
     : args[0]
 }
@@ -888,7 +891,7 @@ function srtWinCommand(args: string[], opts: RunOpts) {
   const { exe, prependArgs, permissionIdleTimeoutMs } =
     opts.srtWin ?? resolveSrtWin()
   const argv = [...prependArgs, ...args]
-  if (permissionCommand(args)) {
+  if (monitorsProgress(args)) {
     // Omit the option to use the helper's single default, including for
     // lock holders started outside the library.
     if (permissionIdleTimeoutMs !== undefined) {
@@ -907,7 +910,7 @@ function srtWinCommand(args: string[], opts: RunOpts) {
 }
 
 function checkSrtWinExit(args: string[], result: RunResult): RunResult {
-  if (permissionCommand(args) && result.status === SRT_WIN_EXIT_NO_PROGRESS) {
+  if (monitorsProgress(args) && result.status === SRT_WIN_EXIT_NO_PROGRESS) {
     throw new WindowsSandboxError(
       'srt_win_timeout',
       `srt-win ${commandName(args)}: ${result.stderr}`,
@@ -924,9 +927,9 @@ function runSrtWin(args: string[], opts: RunOpts = {}): RunResult {
   // direct helper caller to pass an explicit path.
   const { exe, argv, timeoutMs } = srtWinCommand(args, opts)
   const r = spawnSync(exe, argv, {
-    // The session release carries both former per-path reports.
-    ...(args[0] === 'acl' &&
-      args[1] === 'release' && { maxBuffer: 2 * 1024 * 1024 }),
+    // Path lists grow with the session. A full report must not turn
+    // successful cleanup into ENOBUFS, including in the exit handler.
+    maxBuffer: Infinity,
     encoding: 'utf8',
     windowsHide: true,
     ...(timeoutMs > 0 && { timeout: timeoutMs }),
@@ -1506,7 +1509,7 @@ export async function checkWindowsSandboxStatusAsync(
  *
  * BFE enumeration is admin-gated — a non-elevated caller gets
  * `state:"cannot-read"` with a `hint` (not an error). The
- * non-elevated readiness check is {@link verifyWindowsWfpEgress}.
+ * session startup probe in `srt-win start` works without elevation.
  *
  * Prefer {@link getWindowsWfpStatusAsync}; this variant
  * `spawnSync`-blocks the event loop.
@@ -1882,11 +1885,7 @@ export async function verifyWindowsWfpEgress(
   args.push('--write-restricted-token')
   for (const r of opts.writeRoots ?? []) args.push('--write-root', r)
   try {
-    // 30s: first call after install may create the sandbox user's
-    // profile (LOGON_WITH_PROFILE) via CreateProcessWithLogonW, and
-    // the runner bounds each of its connects (probe.rs).
     const r = await runSrtWinAsync(args, {
-      timeoutMs: 30_000,
       srtWin: opts.srtWin,
     })
     logForDebugging(
@@ -1991,10 +1990,7 @@ export function windowsTrustCa(
   caCertPath: string,
   opts: { srtWin?: SrtWinSpawn } = {},
 ): void {
-  // 60s: first call may create the sandbox user's profile
-  // (LOGON_WITH_PROFILE) via the one-shot CreateProcessWithLogonW.
   const r = runSrtWin(['user', 'trust-ca', caCertPath], {
-    timeoutMs: 60_000,
     srtWin: opts.srtWin,
   })
   checkTrustCaResult(caCertPath, r)
@@ -2006,7 +2002,6 @@ export async function windowsTrustCaAsync(
   opts: { srtWin?: SrtWinSpawn } = {},
 ): Promise<void> {
   const r = await runSrtWinAsync(['user', 'trust-ca', caCertPath], {
-    timeoutMs: 60_000,
     srtWin: opts.srtWin,
   })
   checkTrustCaResult(caCertPath, r)
@@ -3412,7 +3407,10 @@ export async function openWindowsStart(
   const args = ['start', '--holder-pid', String(process.pid)]
   if (opts.sublayerGuid) args.push('--sublayer-guid', opts.sublayerGuid)
   const { exe, argv } = srtWinCommand(args, opts)
-  const child = spawn(exe, argv, { windowsHide: true })
+  // Windows can kill a child on host exit in the middle of logon, before
+  // the suspended runner belongs to the helper's kill-on-close job. Let
+  // this one-shot helper finish cleanup. Keep its pipes and await close.
+  const child = spawn(exe, argv, { windowsHide: true, detached: true })
   let stdout = ''
   let stderr = ''
   let sent = false
@@ -4053,7 +4051,6 @@ export function getWindowsProfileReadStatus(
   const args = ['profile', 'status']
   if (opts.paths) args.push('--paths')
   const raw = runSrtWinJson<RawProfileStatus>(args, {
-    timeoutMs: 30_000,
     srtWin: opts.srtWin,
   })
   // Asked while a grant or forget is running: the record is being
@@ -4068,7 +4065,6 @@ export async function getWindowsProfileReadStatusAsync(
   const args = ['profile', 'status']
   if (opts.paths) args.push('--paths')
   const raw = await runSrtWinJsonAsync<RawProfileStatus>(args, {
-    timeoutMs: 30_000,
     srtWin: opts.srtWin,
   })
   return checkedProfileStatus(raw)
@@ -4973,9 +4969,8 @@ function interpretDependencyProbes(
   }
 
   // 3. WFP filters installed under the sublayer. BFE enumeration is
-  // admin-gated; `cannot-read` is informational only — the
-  // BEHAVIORAL check (`verifyWindowsWfpEgress`) runs at
-  // `initialize()` and is what actually fails closed.
+  // admin-gated. The start helper checks actual connections after
+  // granting the session, even when enumeration is unavailable.
   const wfp = getWfp()
   if (wfp.status === 'rejected') {
     errors.push(`srt-win wfp status failed: ${(wfp.reason as Error).message}`)
@@ -5117,10 +5112,6 @@ export function checkWindowsDependencies(
  */
 export async function checkWindowsDependenciesAsync(
   opts: WindowsInstallContext & { srtWin?: SrtWinSpawn } = {},
-  onUser?: (
-    user: WindowsSandboxUserStatus,
-    permit?: readonly [number, number],
-  ) => void,
 ): Promise<SandboxDependencyCheck> {
   let srtWin: SrtWinSpawn
   try {
@@ -5133,10 +5124,5 @@ export async function checkWindowsDependenciesAsync(
     getWindowsSandboxUserStatusAsync({ srtWin }),
     getWindowsWfpStatusAsync({ sublayerGuid: opts.sublayerGuid, srtWin }),
   ])
-  if (user.status === 'fulfilled')
-    onUser?.(
-      user.value,
-      wfp.status === 'fulfilled' ? wfp.value.portRange : undefined,
-    )
   return interpretDependencyProbes(opts, user, () => wfp)
 }

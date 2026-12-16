@@ -2597,9 +2597,15 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       () => winUtils.grantWindowsAcl(opts),
       () => winUtils.revokeWindowsAcl(opts),
       () => winUtils.restoreWindowsAcl(opts),
+      () => winUtils.releaseWindowsSession(opts),
+      () => winUtils.getWindowsProfileReadStatus(opts),
+      () => getWindowsSandboxUserStatus(opts),
+      () => getWindowsWfpStatus(opts),
+      () => winUtils.checkWindowsSandboxStatus(opts),
     ]) {
       expect(run).toThrow('no permission I/O progress for 750ms')
       expect(spawnSyncSpy.mock.calls.at(-1)?.[2].timeout).toBeUndefined()
+      expect(spawnSyncSpy.mock.calls.at(-1)?.[2].maxBuffer).toBe(Infinity)
       expect(spawnSyncSpy.mock.calls.at(-1)?.[1].slice(-2)).toEqual([
         '--idle-timeout-ms',
         '750',
@@ -2615,6 +2621,21 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     ])
   })
 
+  it('reads both release reports even when their output exceeds 2 MiB', () => {
+    const result = winUtils.releaseWindowsSession({
+      sandboxUserSid: 'S-1-5-21-1',
+      srtWin: {
+        exe: process.execPath,
+        prependArgs: [
+          '-e',
+          "const row={path:'folder'.repeat(200),status:'revoked',pending:false}; console.log(JSON.stringify(Array(2048).fill(row)));console.log(JSON.stringify([row]))",
+        ],
+      },
+    })
+    expect(result).toHaveLength(1)
+    expect(result[0]?.path).toBe('folder'.repeat(200))
+  })
+
   it('start sends no grant until status is checked and refuses a missing probe report', async () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const sent: SessionRequest[] = []
@@ -2625,6 +2646,10 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       })) as never)
     await using start = await winUtils.openWindowsStart({ srtWin })
     expect(sent).toHaveLength(0)
+    expect(spawnSpy.mock.calls[0][2]).toMatchObject({
+      detached: true,
+      windowsHide: true,
+    })
     const opts = {
       sandboxUserSid: 'S-1-5-21-1',
       read: ['C:\\bundle'],
@@ -3317,11 +3342,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       20,
       () => inFlight--,
     )
-    let checked = false
-    await checkWindowsDependenciesAsync({ srtWin }, user => {
-      checked = user.provisioned
-    })
-    expect(checked).toBe(true)
+    expect((await checkWindowsDependenciesAsync({ srtWin })).errors).toEqual([])
     expect(maxInFlight).toBe(2)
   })
 
@@ -3920,12 +3941,10 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       status: 0,
       stdout: argv.includes('user') ? RAW_USER : rawWfp(status),
     }))
-    let permit: readonly [number, number] | undefined
-    const checked = await checkWindowsDependenciesAsync({ srtWin }, (_, p) => {
-      permit = p
-    })
-    expect(checked.errors).toEqual([])
-    expect(permit).toEqual([41000, 41255])
+    expect((await checkWindowsDependenciesAsync({ srtWin })).errors).toEqual([])
+    expect((await getWindowsWfpStatusAsync({ srtWin })).portRange).toEqual([
+      41000, 41255,
+    ])
     const check = (proxyPortRange?: [number, number]) =>
       checkWindowsDependencies({ srtWin, proxyPortRange }).errors
     expect(check([41010, 41011])).toEqual([])
@@ -4866,6 +4885,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
 
   /** `acl` subcommands spawned, in order. */
   let aclCalls: string[]
+  let duringProbe: (() => void) | undefined
   let aclArgs: (readonly string[])[]
   /** spawnSync result per `acl` subcommand; default exit 0, `[]`. */
   let aclResult: Record<string, SyncResult>
@@ -4874,6 +4894,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
 
   beforeEach(() => {
     aclCalls = []
+    duringProbe = undefined
     aclArgs = []
     aclResult = {}
     dir = mkdtempSync(join(tmpdir(), 'srt-acl-gate-'))
@@ -4888,6 +4909,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
         return startChild(stdoutFor(['status']), () => {
           aclCalls.push('grant')
           aclArgs.push(argv)
+          duringProbe?.()
           return aclResult.grant ?? success
         })
       }) as never),
@@ -4978,6 +5000,41 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
   ]
 
   const RELEASE = [...START, 'release']
+
+  for (const [which, handler] of ON_THE_WAY_OUT) {
+    it(
+      which + ' releases synchronously before the start helper returns',
+      async () => {
+        let immediately: string[] = []
+        duringProbe = () => {
+          handler()()
+          immediately = [...aclCalls]
+        }
+        const err = await SandboxManager.initialize(config()).catch(e => e)
+        expect(err.message).toContain('cancelled by reset')
+        expect(immediately).toEqual(RELEASE)
+        expect(aclCalls).toEqual(RELEASE)
+        expect(aclArgs[1]).toContain(SID)
+        expect(aclArgs[1]).toContain(String(process.pid))
+      },
+    )
+  }
+
+  it('reports a stalled verification and releases the grant', async () => {
+    aclResult.grant = {
+      ...exit(28, '{"warnings":[]}'),
+      stderr:
+        'srt-win: start: wfp verify: no permission I/O progress for 750ms',
+    }
+    const err = await SandboxManager.initialize(config()).catch(e => e)
+    expect(err.code).toBe('srt_win_timeout')
+    expect(err.message).toContain(
+      'wfp verify: no permission I/O progress for 750ms',
+    )
+    expect(aclCalls).toEqual(RELEASE)
+    expect(SandboxManager.getWindowsBackend?.()).toBeUndefined()
+    expect(SandboxManager.getConfig()).toBeUndefined()
+  })
 
   async function failedReset(): Promise<WindowsSandboxError> {
     try {

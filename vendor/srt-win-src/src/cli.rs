@@ -13,7 +13,7 @@
 //!                                         `theora-sandbox` user account +
 //!                                         user-SID-keyed WFP filters
 //!                                         (one UAC prompt)
-//!   start                              ? session checks, grants and egress probe
+//!   start                              — session checks, grants and egress probe
 //!   status                             — combined `{user, wfp}` JSON
 //!   user   status | read-cred | trust-ca — inspect the sandbox user
 //!   wfp    status | verify | uninstall — inspect/probe/remove WFP filters
@@ -41,6 +41,7 @@
 // crate root (`srt_win::…`) keep resolving now that it's a lib
 // module.
 use crate as srt_win;
+use crate::permission_idle;
 
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
@@ -226,6 +227,8 @@ enum Cmd {
     /// single spawn. The host's readiness check calls
     /// this instead of two separate subprocesses. Exit 0.
     Status {
+        #[command(flatten)]
+        idle: PermissionOptions,
         #[arg(long)]
         sublayer_guid: Option<String>,
     },
@@ -583,6 +586,8 @@ enum ProfileCmd {
     /// sandboxed command. Reads the registry and opens the profile
     /// directory; nothing below it. Exit 0.
     Status {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// Include every recorded path with its kind.
         #[arg(long)]
         paths: bool,
@@ -607,7 +612,7 @@ enum UserCmd {
     /// `seclogon` is the Secondary Logon service every launch depends
     /// on: `"ok"|"disabled"|"missing"|"cannot-read"` (read-only SCM
     /// query — see `logon::seclogon_state`).
-    Status,
+    Status(PermissionOptions),
     /// Print the sandbox user's decrypted password (and only the
     /// password) to stdout. The broker uses this for
     /// `CreateProcessWithLogonW`. Fails when run as the sandbox
@@ -624,6 +629,8 @@ enum UserCmd {
     /// **18** (with the `seclogon_disabled` JSON line on stderr)
     /// when the Secondary Logon service is disabled or absent.
     TrustCa {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// PEM- or DER-encoded CA certificate file.
         #[arg(value_name = "PATH")]
         path: String,
@@ -1277,6 +1284,8 @@ enum WfpCmd {
     /// of the filters is not the one the install recorded. Only an
     /// elevated caller can see it.
     Status {
+        #[command(flatten)]
+        idle: PermissionOptions,
         #[arg(long)]
         sublayer_guid: Option<String>,
     },
@@ -1361,6 +1370,8 @@ enum WfpCmd {
     /// blocked, not that nothing on localhost forwards traffic off
     /// it.
     Verify {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// Probe target (`host:port`). The host binds a local
         /// listener on an ephemeral loopback port OUTSIDE the WFP
         /// permit range and passes it here, so the fence-inactive
@@ -1838,9 +1849,11 @@ impl Release {
         use anyhow::Context;
         use srt_win::state_db;
         if !matches!(self, Release::Denies) {
+            permission_idle::stage("acl revoke");
             stage("revoke", state_db::KIND_GRANT).context("acl revoke")?;
         }
         if !matches!(self, Release::Grants) {
+            permission_idle::stage("acl restore");
             stage("restore", state_db::KIND_DENY).context("acl restore")?;
         }
         Ok(())
@@ -1856,7 +1869,7 @@ fn release_acl(
 ) -> anyhow::Result<()> {
     use anyhow::Context;
     use srt_win::state_db::{self, AceRelease};
-    let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+    let _watch = permission_idle::watch(idle.idle_timeout_ms, "acl release")?;
     // Keep the order and the failure gate inside the lock. Buffer the
     // reports so that a slow reader cannot hold up other sessions.
     let mut rows = Vec::new();
@@ -1909,6 +1922,7 @@ fn release_acl(
             Ok(())
         })
     });
+    permission_idle::stage("acl release: write results");
     for row in rows {
         serde_json::to_writer(std::io::stdout(), &row).context("write ACL release outcomes")?;
         println!();
@@ -2350,20 +2364,24 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             sublayer_guid,
         } => {
             use std::io::{Read, Write};
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "start: user status")?;
             let user = user_status_json().context("user status")?;
+            permission_idle::stage("start: wfp status");
             let sl = resolve_sublayer(&sublayer_guid).context("wfp status")?;
             let wfp = wfp_status(&sl).context("wfp status")?;
+            permission_idle::stage("start: profile status");
             let profile = (user["profile_grant"]["state"] != "none")
                 .then(|| profile_status_json(false, None));
+            permission_idle::stage("start: write status");
             println!("{}", json!({"user":user,"wfp":wfp,"profile":profile}));
             std::io::stdout().flush()?;
 
             // No permission lock while the host checks exclusions, refreshes
             // an outdated profile or binds its probe listener. EOF cancels.
             let mut buf = String::new();
-            std::io::stdin()
-                .read_to_string(&mut buf)
+            permission_idle::waiting(|| std::io::stdin().read_to_string(&mut buf))
                 .context("read start request")?;
+            permission_idle::stage("start: acl grant");
             if buf.is_empty() {
                 return Ok(());
             }
@@ -2375,40 +2393,49 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 .chain(&req.grant.create)
                 .cloned()
                 .collect();
-            {
-                let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
-                eprintln!("srt-win: acl grant --persistent: starting");
-                grant_acl(
-                    holder_pid,
-                    req.sandbox_user_sid,
-                    true,
-                    req.allow_profile_exclusions,
-                    req.grant,
-                )
-                .context("acl grant --persistent")?;
-            }
+            eprintln!("srt-win: acl grant --persistent: starting");
+            grant_acl(
+                holder_pid,
+                req.sandbox_user_sid,
+                true,
+                req.allow_profile_exclusions,
+                req.grant,
+            )
+            .context("acl grant --persistent")?;
+            permission_idle::stage("start: wfp verify");
             // The capability SIDs exist only after the grant. Release its
             // lock before the probe looks them up.
             std::io::stdout().flush()?;
             verify_egress(req.target, req.allow_loopback, None, false, true, roots)
                 .context("wfp verify")?;
         }
-        Cmd::Status { sublayer_guid } => {
+        Cmd::Status {
+            sublayer_guid,
+            idle,
+        } => {
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "status: user status")?;
+            let user = user_status_json()?;
+            permission_idle::stage("status: wfp status");
             let sl = resolve_sublayer(&sublayer_guid)?;
+            let wfp = wfp_status(&sl)?;
+            permission_idle::stage("status: ambient permissions");
+            let ambient = ambient_status_json()?;
+            permission_idle::stage("status: write results");
             println!(
                 "{}",
                 json!({
-                    "user": user_status_json()?,
-                    "wfp": wfp_status(&sl)?,
-                    "ambient": ambient_status_json()?,
+                    "user": user,
+                    "wfp": wfp,
+                    "ambient": ambient,
                 })
             );
         }
 
         // ─── user ──────────────────────────────────────────────────
         Cmd::User {
-            sub: UserCmd::Status,
+            sub: UserCmd::Status(idle),
         } => {
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "user status")?;
             println!("{}", user_status_json()?);
         }
         Cmd::User {
@@ -2420,8 +2447,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             print!("{}", cred.pw);
         }
         Cmd::User {
-            sub: UserCmd::TrustCa { path },
+            sub: UserCmd::TrustCa { path, idle },
         } => {
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "user trust-ca")?;
             use srt_win::install;
             let der = read_ca_der(&path)?;
             let cred = install::read_cred()?;
@@ -2438,8 +2466,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
 
         // ─── wfp ───────────────────────────────────────────────────
         Cmd::Wfp {
-            sub: WfpCmd::Status { sublayer_guid },
+            sub: WfpCmd::Status {
+                sublayer_guid,
+                idle,
+            },
         } => {
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "wfp status")?;
             let sl = resolve_sublayer(&sublayer_guid)?;
             let st = wfp_status(&sl)?;
             println!("{}", serde_json::to_string(&st)?);
@@ -2447,6 +2479,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         Cmd::Wfp {
             sub:
                 WfpCmd::Verify {
+                    idle,
                     target,
                     allow_loopback,
                     anonymous_target,
@@ -2455,6 +2488,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     write_root,
                 },
         } => {
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "wfp verify")?;
             verify_egress(
                 target,
                 allow_loopback,
@@ -2484,7 +2518,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     sandbox_user_sid,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "acl stamp")?;
             // Deny is an additive DENY ACE for the sandbox user
             // (plus parent-FDC DENY) — same lifecycle as
             // `acl grant`, no PROTECTED rewrite.
@@ -2567,7 +2601,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     allow_profile_exclusion,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "acl grant")?;
             let mut buf = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).context("read stdin")?;
             let input =
@@ -2592,7 +2626,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     roots,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "acl forget")?;
             use srt_win::{path_id, persist, state_db};
             if !drop_pending.is_empty() {
                 let holder = state_db::HolderPid(std::process::id());
@@ -2754,7 +2788,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         Cmd::Acl {
             sub: AclCmd::Recover { idle, force, json },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "acl recover")?;
             use srt_win::state_db;
             // recover only runs crash-recovery (holder-agnostic);
             // the holder PID is irrelevant, pass our own.
@@ -2815,7 +2849,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     test_profile,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "profile grant")?;
             use srt_win::{persist, profile, state_db};
             #[cfg(not(feature = "test-hooks"))]
             let test_profile: Option<String> = None;
@@ -2922,7 +2956,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     budget_ms,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "profile retry-stale")?;
             use srt_win::{persist, profile, state_db};
             if let Err(e) = srt_win::install::require_current_setup() {
                 eprintln!("srt-win: error: profile retry-stale: {e:#}");
@@ -2959,7 +2993,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     unless_held_by_others,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "profile forget")?;
             use srt_win::{persist, profile, state_db};
             let ids = persist::Ids::load()?;
             // As the grant, except that the session that asks is not counted.
@@ -3005,6 +3039,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         Cmd::Profile {
             sub:
                 ProfileCmd::Status {
+                    idle,
                     paths,
                     #[cfg(feature = "test-hooks")]
                     test_profile,
@@ -3012,6 +3047,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         } => {
             #[cfg(not(feature = "test-hooks"))]
             let test_profile = None;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "profile status")?;
             let status = profile_status_json(paths, test_profile);
             println!("{status}");
         }
@@ -3777,7 +3813,7 @@ mod tests {
         assert!(matches!(
             with.cmd,
             Cmd::User {
-                sub: UserCmd::Status
+                sub: UserCmd::Status(_)
             }
         ));
         // Standalone shape: no sentinel.
@@ -3786,7 +3822,7 @@ mod tests {
         assert!(matches!(
             without.cmd,
             Cmd::User {
-                sub: UserCmd::Status
+                sub: UserCmd::Status(_)
             }
         ));
         // The sentinel is NOT a clap flag — without the strip, it
@@ -3827,7 +3863,8 @@ mod tests {
         assert!(matches!(
             bare.cmd,
             Cmd::Status {
-                sublayer_guid: None
+                sublayer_guid: None,
+                ..
             }
         ));
         let with_sl = Cli::try_parse_from([
@@ -3840,7 +3877,8 @@ mod tests {
         assert!(matches!(
             with_sl.cmd,
             Cmd::Status {
-                sublayer_guid: Some(_)
+                sublayer_guid: Some(_),
+                ..
             }
         ));
     }

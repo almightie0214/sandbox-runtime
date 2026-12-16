@@ -602,21 +602,6 @@ pub fn spawn_runner(
     // denial is non-elevated-only). Declared after `job` so it
     // drops first: terminate before job-close.
     let child = SpawnedChild::new(pi);
-
-    // Grant `theora-sandbox` on the broker's `WinSta0` (with a non-NULL
-    // `lpDesktop`, seclogon skips its station auto-grant for the new
-    // logon, so the runner can't attach without this) and on the
-    // session `BaseNamedObjects` directory (so the lockdown child —
-    // whose logon SIDs are deny-only — can still create the
-    // named-object subdirectory msys2/cygwin needs). Both persist for
-    // the broker's logon session: revoking on drop would race against
-    // a concurrent `srt-win exec`. See `winsta.rs`.
-    grant_sandbox_on_winsta(sb_sid)?;
-    grant_sandbox_on_session_bno(sb_sid)?;
-    if dbg {
-        eprintln!("srt-win: spawn_runner: WinSta0 + BNO grants applied");
-    }
-
     // Assign before resuming so there is no window where broker
     // death orphans it. ERROR_NOT_SUPPORTED (seclogon's job won't
     // nest) → log + continue; any OTHER error → propagate (the guard
@@ -638,6 +623,22 @@ pub fn spawn_runner(
             return Err(e.context("assign runner to job"));
         }
     }
+    crate::permission_idle::runner(child.process())?;
+
+    // Grant `theora-sandbox` on the broker's `WinSta0` (with a non-NULL
+    // `lpDesktop`, seclogon skips its station auto-grant for the new
+    // logon, so the runner can't attach without this) and on the
+    // session `BaseNamedObjects` directory (so the lockdown child —
+    // whose logon SIDs are deny-only — can still create the
+    // named-object subdirectory msys2/cygwin needs). Both persist for
+    // the broker's logon session: revoking on drop would race against
+    // a concurrent `srt-win exec`. See `winsta.rs`.
+    grant_sandbox_on_winsta(sb_sid)?;
+    grant_sandbox_on_session_bno(sb_sid)?;
+    if dbg {
+        eprintln!("srt-win: spawn_runner: WinSta0 + BNO grants applied");
+    }
+
     if unsafe { ResumeThread(child.thread()) } == u32::MAX {
         return Err(anyhow!(
             "ResumeThread(runner): {}",

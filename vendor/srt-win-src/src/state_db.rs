@@ -422,7 +422,10 @@ impl InitMutex {
                 std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
             }
         })?;
-        let watch = crate::permission_idle::watch(crate::permission_idle::DEFAULT_MS)?;
+        let watch = crate::permission_idle::watch(
+            crate::permission_idle::DEFAULT_MS,
+            "permission lock holder",
+        )?;
         // Clear the profile marker a killed holder may have left behind.
         file.seek_write(&[b'\n'; LOCK_WORD_LEN], LOCK_WORD_AT)
             .context("clear the init lock's word")?;
@@ -2911,7 +2914,8 @@ mod tests {
             let mut input = std::io::stdin().lock();
             match std::env::var(ROLE).unwrap().as_str() {
                 "holder" => {
-                    let _watch = crate::permission_idle::watch(1_000).unwrap();
+                    let _watch =
+                        crate::permission_idle::watch(1_000, "permission lock holder").unwrap();
                     let _held = acquire_session_lock().unwrap();
                     println!("locked");
                     // The parent supplies work and closes the pipe, or
@@ -2923,7 +2927,8 @@ mod tests {
                     println!("ready");
                     let mut mode = [0];
                     input.read_exact(&mut mode).unwrap();
-                    let _watch = crate::permission_idle::watch(100).unwrap();
+                    let _watch =
+                        crate::permission_idle::watch(100, "permission lock holder").unwrap();
                     println!("waiting");
                     let _held = acquire_session_lock().unwrap();
                     if mode[0] == 1 {
