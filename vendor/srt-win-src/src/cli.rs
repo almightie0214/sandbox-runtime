@@ -288,6 +288,8 @@ enum Cmd {
     /// the one `--allow-loopback`, or its absence, names; nothing is
     /// launched — re-run `srt-win install` for this mode).
     Exec {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// This session expects loopback open. Must be given exactly
         /// when `srt-win install --allow-loopback` installed it:
         /// on a difference in either direction nothing is launched
@@ -341,7 +343,7 @@ enum Cmd {
         #[arg(long = "env", value_name = "KEY=VALUE")]
         env: Vec<String>,
         /// Suppress informational stderr (progress lines,
-        /// per-exec-deny summary, seclogon-job note). Actual
+        /// per-exec-deny summary). Actual
         /// errors still print. The host sets this by default so
         /// the sandboxed child's stderr is not polluted with
         /// broker chatter.
@@ -648,6 +650,10 @@ enum AclCmd {
         holder_pid: u32,
         #[arg(long)]
         sandbox_user_sid: String,
+        /// On synchronous host exit, wait for this start process before
+        /// taking the permission lock. It may still be queued to grant.
+        #[arg(long)]
+        after_start: Option<u32>,
     },
     /// Read `{denyRead:[…], denyWrite:[…]}` from stdin and add an
     /// additive `(D;OICI;mask;;;<sid>)` ACE for the sandbox user on
@@ -1459,7 +1465,8 @@ fn verify_egress(
     anonymous_egress: bool,
     write_restricted_token: bool,
     write_root: Vec<String>,
-) -> anyhow::Result<()> {
+    holder: Option<windows::Win32::Foundation::HANDLE>,
+) -> anyhow::Result<i32> {
     use anyhow::{Context, anyhow};
     use serde_json::json;
     use srt_win::wfp;
@@ -1484,21 +1491,19 @@ fn verify_egress(
         Ok(v) => v,
         Err(e) => {
             eprintln!("srt-win: error: wfp verify: {e:#}");
-            std::process::exit(15);
+            return Ok(15);
         }
     };
-    fn finish(doc: serde_json::Value, exit: i32) -> ! {
-        println!("{doc}");
-        // Explicit flush: this arm prints to stdout and then
-        // `process::exit`s instead of returning Ok(()).
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        std::process::exit(exit)
+    fn finish(doc: serde_json::Value, exit: i32) -> anyhow::Result<i32> {
+        use std::io::Write;
+        writeln!(std::io::stdout(), "{doc}")?;
+        Ok(exit)
     }
     // `allow_loopback_mismatch` tells the host that the repair
     // is an install with THIS session's loopback mode.
     if let Err(hint) = install::require_allow_loopback(allow_loopback) {
         eprintln!("srt-win: error: wfp verify: {hint}");
-        finish(
+        return finish(
             json!({
                 "egress_probe": "not-run",
                 "target": target,
@@ -1562,13 +1567,20 @@ fn verify_egress(
             allow_loopback,
         }
     };
-    let code = logon::spawn_runner(&cred.user, &cred.pw, &sb_sid, None, &cmd, false, None)
-        .map_err(exit_if_seclogon_disabled)
-        .context("spawn runner for egress probe")?;
+    let code = match logon::spawn_runner(&cred.user, &cred.pw, &sb_sid, None, &cmd, holder, None) {
+        Ok(code) => code,
+        Err(e) => {
+            if let Some(j) = seclogon_error_json(&e) {
+                eprintln!("{j}");
+                return Ok(EXIT_SECLOGON_DISABLED);
+            }
+            return Err(e.context("spawn runner for egress probe"));
+        }
+    };
     let Some(report) = probe::Report::decode(code) else {
         // Not a report: exit 1 is the runner's own `Err` path, and
         // anything else is an unmapped runner state.
-        finish(
+        return finish(
             json!({
                 "egress_probe": "error",
                 "anonymous_probe": "error",
@@ -1650,16 +1662,17 @@ fn verify_egress(
         doc["allow_loopback_mismatch"] = json!(true);
         doc["hint"] = json!(hint);
     }
-    finish(doc, verdict.exit);
+    finish(doc, verdict.exit)
 }
 
 fn grant_acl(
     holder_pid: u32,
+    owner: Option<windows::Win32::Foundation::HANDLE>,
     sandbox_user_sid: String,
     persistent: bool,
     allow_profile_exclusion: Vec<String>,
     input: AclGrantInput,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<i32> {
     use anyhow::anyhow;
     use srt_win::{acl, persist, state_db};
     let holder = state_db::HolderPid(holder_pid);
@@ -1667,7 +1680,7 @@ fn grant_acl(
     // version; checked before the session database is opened.
     if persistent && let Err(e) = srt_win::install::require_current_setup() {
         eprintln!("srt-win: error: acl grant --persistent: {e:#}");
-        std::process::exit(15);
+        return Ok(15);
     }
     if !persistent && !input.create.is_empty() {
         return Err(anyhow!("allowCreate needs --persistent"));
@@ -1681,6 +1694,9 @@ fn grant_acl(
     }
     let ((at, witnesses, failed, kept), report) =
         state_db::with_grant_lock(holder, persistent, |db| {
+            if let Some(h) = owner {
+                state_db::require_live_holder(h)?;
+            }
             let mut at = canonicalize_ace_targets(
                 db,
                 "grant",
@@ -1787,7 +1803,12 @@ fn grant_acl(
     let fresh = witnesses.iter().filter(|w| !w.already).count();
     if let Some(k) = kept {
         if failed == 0 && bad_inputs.is_empty() {
-            println!("{}", serde_json::json!({"warnings":k.warnings}));
+            use std::io::Write;
+            writeln!(
+                std::io::stdout(),
+                "{}",
+                serde_json::json!({"warnings":k.warnings})
+            )?;
         }
         // `DACL write(s)` counts tree walks: 0 once every root is
         // granted. Object-only writes are counted apart.
@@ -1830,9 +1851,9 @@ fn grant_acl(
                      exiting 2 (partial)",
             bad_inputs.len()
         );
-        std::process::exit(2);
+        return Ok(2);
     }
-    Ok(())
+    Ok(0)
 }
 
 enum Release {
@@ -1858,6 +1879,29 @@ impl Release {
         }
         Ok(())
     }
+}
+
+// The exit hook blocks its own event loop. Wait outside the lock:
+// start already monitors progress and excludes legitimate lock waits.
+fn wait_for_start(pid: u32, holder_pid: u32) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    ensure!(
+        pid != std::process::id() && pid != holder_pid && pid != 0,
+        "invalid start process"
+    );
+    let start = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(h) => srt_win::util::OwnedHandle(h),
+        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
+        Err(e) => return Err(e).context("open start process before release"),
+    };
+    if unsafe { WaitForSingleObject(start.raw(), INFINITE) } != WAIT_OBJECT_0 {
+        return Err(std::io::Error::last_os_error()).context("wait for start before release");
+    }
+    Ok(())
 }
 
 fn release_acl(
@@ -2365,6 +2409,8 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         } => {
             use std::io::{Read, Write};
             let _watch = permission_idle::watch(idle.idle_timeout_ms, "start: user status")?;
+            let holder = srt_win::state_db::open_holder(holder_pid)?;
+            srt_win::state_db::require_live_holder(holder.raw())?;
             let user = user_status_json().context("user status")?;
             permission_idle::stage("start: wfp status");
             let sl = resolve_sublayer(&sublayer_guid).context("wfp status")?;
@@ -2393,21 +2439,45 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 .chain(&req.grant.create)
                 .cloned()
                 .collect();
-            eprintln!("srt-win: acl grant --persistent: starting");
-            grant_acl(
-                holder_pid,
-                req.sandbox_user_sid,
-                true,
-                req.allow_profile_exclusions,
-                req.grant,
-            )
-            .context("acl grant --persistent")?;
-            permission_idle::stage("start: wfp verify");
-            // The capability SIDs exist only after the grant. Release its
-            // lock before the probe looks them up.
-            std::io::stdout().flush()?;
-            verify_egress(req.target, req.allow_loopback, None, false, true, roots)
-                .context("wfp verify")?;
+            let sid = req.sandbox_user_sid;
+            let result = (|| {
+                let code = grant_acl(
+                    holder_pid,
+                    Some(holder.raw()),
+                    sid.clone(),
+                    true,
+                    req.allow_profile_exclusions,
+                    req.grant,
+                )
+                .context("acl grant --persistent")?;
+                if code != 0 {
+                    return Ok(code);
+                }
+                srt_win::state_db::require_live_holder(holder.raw())?;
+                permission_idle::stage("start: wfp verify");
+                std::io::stdout().flush()?;
+                verify_egress(
+                    req.target,
+                    req.allow_loopback,
+                    None,
+                    false,
+                    true,
+                    roots,
+                    Some(holder.raw()),
+                )
+                .context("wfp verify")
+            })();
+            // A live host takes over only after this command closes. If it
+            // died while we held the lock or ran the probe, unwind here.
+            if let Err(gone) = srt_win::state_db::require_live_holder(holder.raw()) {
+                release_acl(idle, holder_pid, &sid, Release::Session, false)
+                    .context("release after session holder exit")?;
+                return Err(gone);
+            }
+            let code = result?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Cmd::Status {
             sublayer_guid,
@@ -2489,14 +2559,18 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 },
         } => {
             let _watch = permission_idle::watch(idle.idle_timeout_ms, "wfp verify")?;
-            verify_egress(
+            let code = verify_egress(
                 target,
                 allow_loopback,
                 anonymous_target,
                 anonymous_egress,
                 write_restricted_token,
                 write_root,
+                None,
             )?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Cmd::Wfp {
             sub: WfpCmd::Uninstall { sublayer_guid },
@@ -2606,13 +2680,17 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).context("read stdin")?;
             let input =
                 serde_json::from_str(&buf).context("parse stdin JSON {read:[…], write:[…]}")?;
-            grant_acl(
+            let code = grant_acl(
                 holder_pid,
+                None,
                 sandbox_user_sid,
                 persistent,
                 allow_profile_exclusion,
                 input,
             )?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Cmd::Acl {
             sub:
@@ -2759,8 +2837,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     idle,
                     holder_pid,
                     sandbox_user_sid,
+                    after_start,
                 },
         } => {
+            if let Some(pid) = after_start {
+                wait_for_start(pid, holder_pid)?;
+            }
             release_acl(idle, holder_pid, &sandbox_user_sid, Release::Session, true)?;
         }
         Cmd::Acl {
@@ -3099,6 +3181,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
 
         // ─── exec ──────────────────────────────────────────────────
         Cmd::Exec {
+            idle,
             allow_loopback,
             deny_read,
             deny_read_except,
@@ -3332,8 +3415,8 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     write_restricted_token,
                     capability_sids,
                 }),
-                quiet,
                 session.as_ref().map(|(h, _)| h.raw()),
+                Some(idle.idle_timeout_ms),
             ) {
                 Ok(c) => c,
                 // The session ended first: the tree is gone. What this
@@ -3854,6 +3937,12 @@ mod tests {
         );
         assert!(seclogon_error_json(&anyhow::anyhow!("CreateProcessWithLogonW: other")).is_none());
         assert_eq!(EXIT_SECLOGON_DISABLED, 18);
+    }
+
+    #[test]
+    fn release_cannot_wait_on_its_own_holder() {
+        assert!(wait_for_start(42, 42).is_err());
+        assert!(wait_for_start(std::process::id(), 42).is_err());
     }
 
     /// Top-level `status` parses with and without `--sublayer-guid`.

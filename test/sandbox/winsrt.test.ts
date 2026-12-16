@@ -531,9 +531,13 @@ function startChild(
       },
     })
   const child = Object.assign(new EventEmitter(), {
+    pid: 4242,
+    exitCode: null,
+    signalCode: null,
     stdout: stream(),
     stderr: stream(),
     stdin: Object.assign(stream(), {
+      writableFinished: true,
       end(input?: string) {
         setImmediate(() => {
           const r = input
@@ -1517,6 +1521,7 @@ describe.if(!isWindows)('what srt-win is handed (platform spy)', () => {
   let sub2: string
   let token: string
   const startup = () => ({
+    pendingPidOnExit: () => undefined,
     deps: { errors: [] as string[], warnings: [] as string[] },
     srtWin: resolveSrtWin({ path: process.execPath }),
     permit: [48896, 49151] as [number, number],
@@ -2646,10 +2651,7 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       })) as never)
     await using start = await winUtils.openWindowsStart({ srtWin })
     expect(sent).toHaveLength(0)
-    expect(spawnSpy.mock.calls[0][2]).toMatchObject({
-      detached: true,
-      windowsHide: true,
-    })
+    expect(spawnSpy.mock.calls[0][2]).toEqual({ windowsHide: true })
     const opts = {
       sandboxUserSid: 'S-1-5-21-1',
       read: ['C:\\bundle'],
@@ -4609,6 +4611,33 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       expect(SandboxManager.getWindowsWriteWarnings()).toEqual([])
     })
 
+    it('clears public session state when proxy binding fails after verification', async () => {
+      const busy = await bindFirstFree(
+        Array.from({ length: 256 }, (_, i) => 48896 + i),
+      )
+      try {
+        const cfg = config()
+        delete cfg.network.httpProxyPort
+        delete cfg.network.socksProxyPort
+        cfg.windows!.proxyPortRange = [busy.port, busy.port]
+        aclResult.grant = exit(
+          0,
+          JSON.stringify({
+            warnings: [{ message: 'not inherited', denial: null }],
+          }),
+        )
+        expect((await rejection(cfg)).message).toContain('No free port')
+        expect(verifyCalls).toHaveLength(1)
+        expect(subs()).toEqual(['grant', 'release'])
+        expect(SandboxManager.getWindowsBackend?.()).toBeUndefined()
+        expect(SandboxManager.getWindowsWriteWarnings()).toEqual([])
+        expect(SandboxManager.getWindowsProfileRead()).toBeUndefined()
+        expect(SandboxManager.getConfig()).toBeUndefined()
+      } finally {
+        await busy.close()
+      }
+    })
+
     it('keeps all denied paths independently of the diagnostic text', async () => {
       const denials: WindowsSandboxError['denials'] = [
         {
@@ -4885,6 +4914,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
 
   /** `acl` subcommands spawned, in order. */
   let aclCalls: string[]
+  let whileQueued: (() => void) | undefined
   let duringProbe: (() => void) | undefined
   let aclArgs: (readonly string[])[]
   /** spawnSync result per `acl` subcommand; default exit 0, `[]`. */
@@ -4894,6 +4924,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
 
   beforeEach(() => {
     aclCalls = []
+    whileQueued = undefined
     duringProbe = undefined
     aclArgs = []
     aclResult = {}
@@ -4907,6 +4938,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
       ) => {
         expect(argv[1]).toBe('start')
         return startChild(stdoutFor(['status']), () => {
+          whileQueued?.()
           aclCalls.push('grant')
           aclArgs.push(argv)
           duringProbe?.()
@@ -5001,24 +5033,30 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
 
   const RELEASE = [...START, 'release']
 
-  for (const [which, handler] of ON_THE_WAY_OUT) {
-    it(
-      which + ' releases synchronously before the start helper returns',
-      async () => {
-        let immediately: string[] = []
-        duringProbe = () => {
-          handler()()
-          immediately = [...aclCalls]
-        }
-        const err = await SandboxManager.initialize(config()).catch(e => e)
-        expect(err.message).toContain('cancelled by reset')
-        expect(immediately).toEqual(RELEASE)
-        expect(aclCalls).toEqual(RELEASE)
-        expect(aclArgs[1]).toContain(SID)
-        expect(aclArgs[1]).toContain(String(process.pid))
-      },
-    )
-  }
+  it('a signal defers release until the queued grant and verification finish', async () => {
+    let immediately: string[] | undefined
+    whileQueued = () => {
+      signalHandler()()
+      immediately = [...aclCalls]
+    }
+    const err = await SandboxManager.initialize(config()).catch(e => e)
+    expect(err.message).toContain('cancelled by reset')
+    expect(immediately).toEqual([])
+    expect(aclCalls).toEqual(RELEASE)
+    expect(aclArgs[1]).not.toContain('--after-start')
+  })
+
+  it('process exit orders native release after the outstanding start process', async () => {
+    duringProbe = () => {
+      exitListener()()
+    }
+    const err = await SandboxManager.initialize(config()).catch(e => e)
+    expect(err.message).toContain('cancelled by reset')
+    expect(aclCalls).toEqual(RELEASE)
+    expect(aclArgs[1].slice(-2)).toEqual(['--after-start', '4242'])
+    expect(aclArgs[1]).toContain(SID)
+    expect(aclArgs[1]).toContain(String(process.pid))
+  })
 
   it('reports a stalled verification and releases the grant', async () => {
     aclResult.grant = {
@@ -5204,15 +5242,16 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
     expect(e.message).not.toContain('ok-path')
   })
 
-  it('passes the session idle limit to start and release', async () => {
+  it('passes the session idle limit to start, exec launch and release', async () => {
     const cfg = config()
     cfg.windows = {
       srtWin: { path: process.execPath, permissionIdleTimeoutMs: 321 },
     }
     await SandboxManager.initialize(cfg)
+    const { argv: execArgs } = await SandboxManager.wrapWithSandboxArgv('rem')
     await SandboxManager.reset()
     expect(aclCalls).toEqual(RELEASE)
-    for (const argv of aclArgs) {
+    for (const argv of [...aclArgs, execArgs]) {
       const at = argv.indexOf('--idle-timeout-ms')
       expect(argv.slice(at, at + 2)).toEqual(['--idle-timeout-ms', '321'])
     }
@@ -6458,10 +6497,8 @@ describe.if(isWindows)(
       // never arrives; the nonce in its cmdline lets us find OUR
       // instance via CIM regardless of what else is on the runner.
       const nonce = `SrtKc${process.pid}x${Date.now()}`
-      // quiet:false — the seclogon-job note in logon.rs is the
-      // breadcrumb for the documented `AssignProcessToJobObject →
-      // ERROR_NOT_SUPPORTED` degrade path; without it a flake here
-      // has zero diagnostic.
+      // Include launch progress in the diagnostic if the child never
+      // appears. A failed runner job assignment now stops the launch.
       const { argv, env } = wrapCommandWithSandboxWindows({
         command: `waitfor /t 30 ${nonce}`,
         quiet: false,

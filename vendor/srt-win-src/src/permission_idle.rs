@@ -25,6 +25,7 @@ enum Event {
     Stage(&'static str),
     Waiting(bool),
     Runner(OwnedHandle),
+    Logon,
 }
 
 // A command and its nested permission locks share one monitor. The
@@ -62,11 +63,16 @@ pub(crate) fn waiting<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
+/// Keep monitoring the broker until a runner handle exists.
+pub(crate) fn logon() {
+    notify(Event::Logon);
+}
+
 /// The broker can be silent while Windows runs the probe under the
 /// sandbox account. Own a duplicate so sampling cannot race handle reuse.
 pub(crate) fn runner(process: HANDLE) -> Result<()> {
     if ACTIVE.with_borrow(Option::is_some) {
-        // SAFETY: spawn_runner owns the suspended child through this call.
+        // SAFETY: The caller owns the process handle through this call.
         let handle = unsafe { BorrowedHandle::borrow_raw(process.0) };
         notify(Event::Runner(
             handle.try_clone_to_owned().context("monitor runner")?,
@@ -97,6 +103,7 @@ pub(crate) fn watch(ms: u64, mut stage: &'static str) -> Result<Option<Watch>> {
         .spawn(move || {
             let mut runner = None;
             let mut paused = false;
+            let mut logging_on = false;
             loop {
                 let remaining = limit.saturating_sub(last_change.elapsed());
                 let event = if paused {
@@ -107,9 +114,16 @@ pub(crate) fn watch(ms: u64, mut stage: &'static str) -> Result<Option<Watch>> {
                 let changed = event.is_ok();
                 match event {
                     Err(RecvTimeoutError::Disconnected) => return,
-                    Ok(Event::Stage(name)) => stage = name,
+                    Ok(Event::Stage(name)) => {
+                        stage = name;
+                        logging_on = false;
+                    }
                     Ok(Event::Waiting(waiting)) => paused = waiting,
-                    Ok(Event::Runner(handle)) => runner = Some(handle),
+                    Ok(Event::Logon) => logging_on = true,
+                    Ok(Event::Runner(handle)) => {
+                        logging_on = false;
+                        runner = Some(handle);
+                    }
                     Err(RecvTimeoutError::Timeout) => {}
                 }
                 let current = counts(runner.as_ref()).unwrap_or_else(|e| {
@@ -120,7 +134,12 @@ pub(crate) fn watch(ms: u64, mut stage: &'static str) -> Result<Option<Watch>> {
                     previous = current;
                     last_change = Instant::now();
                 } else if last_change.elapsed() >= limit {
-                    eprintln!("srt-win: {stage}: no permission I/O progress for {ms}ms");
+                    let operation = if logging_on {
+                        " (CreateProcessWithLogonW)"
+                    } else {
+                        ""
+                    };
+                    eprintln!("srt-win: {stage}{operation}: no permission I/O progress for {ms}ms");
                     std::process::exit(28)
                 }
             }

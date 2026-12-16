@@ -687,7 +687,7 @@ export interface WindowsSandboxParams {
   caCertPath?: string
   /**
    * Suppress srt-win's informational stderr (progress lines,
-   * per-exec-deny summary, seclogon-job note). Actual errors still
+   * per-exec-deny summary). Actual errors still
    * print. Default `true` — the host surfaces sandbox diagnostics
    * via its own debug log, not the child's stderr stream.
    */
@@ -3407,10 +3407,9 @@ export async function openWindowsStart(
   const args = ['start', '--holder-pid', String(process.pid)]
   if (opts.sublayerGuid) args.push('--sublayer-guid', opts.sublayerGuid)
   const { exe, argv } = srtWinCommand(args, opts)
-  // Windows can kill a child on host exit in the middle of logon, before
-  // the suspended runner belongs to the helper's kill-on-close job. Let
-  // this one-shot helper finish cleanup. Keep its pipes and await close.
-  const child = spawn(exe, argv, { windowsHide: true, detached: true })
+  // The runner can exit on pipe EOF even if this helper is killed
+  // during logon. Keep start in the host's normal child process group.
+  const child = spawn(exe, argv, { windowsHide: true })
   let stdout = ''
   let stderr = ''
   let sent = false
@@ -3490,6 +3489,15 @@ export async function openWindowsStart(
     return {
       deps,
       user,
+      // Only the synchronous exit hook needs a barrier. If the host is
+      // still writing, the request may be incomplete and cannot drain
+      // on a stopped event loop. End the child before waiting in that case.
+      pendingPidOnExit() {
+        if (!sent || child.exitCode !== null || child.signalCode !== null)
+          return
+        if (!child.stdin.writableFinished) child.kill()
+        return child.pid
+      },
       permit: wfp.portRange,
       srtWin: opts.srtWin,
       profile() {
@@ -3646,6 +3654,7 @@ export interface WindowsAclReleaseResult {
 function runWindowsAclRelease(
   command: 'revoke' | 'restore' | 'release',
   opts: WindowsAclReleaseOptions,
+  afterStart?: number,
 ): RunResult {
   return runSrtWin(
     [
@@ -3656,6 +3665,9 @@ function runWindowsAclRelease(
       '--sandbox-user-sid',
       opts.sandboxUserSid,
       ...(command === 'release' ? [] : ['--json']),
+      ...(afterStart === undefined
+        ? []
+        : ['--after-start', String(afterStart)]),
     ],
     { srtWin: opts.srtWin },
   )
@@ -3699,17 +3711,19 @@ function readWindowsAclRelease(r: RunResult): WindowsAclReleaseResult {
 
 export function releaseWindowsSession(
   opts: WindowsAclReleaseOptions,
+  afterStart?: number,
 ): WindowsAclAceOutcome[] {
-  return releaseWindowsAcl('release', opts)
+  return releaseWindowsAcl('release', opts, afterStart)
 }
 
 function releaseWindowsAcl(
   action: 'revoke' | 'restore' | 'release',
   opts: WindowsAclReleaseOptions,
+  afterStart?: number,
 ): WindowsAclAceOutcome[] {
   let command = action === 'restore' ? 'restore' : 'revoke'
   try {
-    let r = runWindowsAclRelease(action, opts)
+    let r = runWindowsAclRelease(action, opts, afterStart)
     if (action === 'release') {
       const [revoke, ...restore] = r.stdout.split(/\r?\n/)
       const first = readWindowsAclRelease({
@@ -4655,7 +4669,8 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
   argv: string[]
   env: NodeJS.ProcessEnv
 } {
-  const { exe, prependArgs } = p.srtWin ?? resolveSrtWin()
+  const { exe, prependArgs, permissionIdleTimeoutMs } =
+    p.srtWin ?? resolveSrtWin()
   // Generated proxy + CA-trust env. Single-sourced here so the
   // same object feeds (a) the spawn env merge below and (b) the
   // explicit `--env` overlay for the runner.
@@ -4717,6 +4732,8 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
 
   const argv: string[] = [exe, ...prependArgs, 'exec']
   if (p.quiet !== false) argv.push('--quiet')
+  if (permissionIdleTimeoutMs !== undefined)
+    argv.push('--idle-timeout-ms', String(permissionIdleTimeoutMs))
   if (p.heldBy !== undefined) argv.push('--held-by', `${p.heldBy}`)
   argv.push('--write-restricted-token')
   for (const r of p.writeRoots ?? []) argv.push('--write-root', r)

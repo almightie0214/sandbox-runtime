@@ -221,10 +221,14 @@ let javaAgentJarPath: string | undefined
 let proxyAuthToken: string | undefined
 // Only expose the applied set to wrap after the probe has passed.
 let windowsFsStampedSet: WindowsFsAccessSet | undefined
-// Exit needs the exact helper and SID even while start is still probing.
-// A reset may already have cleared config and the active helper by then.
+// Release only after start has finished. A synchronous process exit
+// cannot await the JS promise, so the native helper enforces that order.
 let windowsSessionAcl:
-  | { sandboxUserSid: string; srtWin: SrtWinSpawn }
+  | {
+      sandboxUserSid: string
+      srtWin: SrtWinSpawn
+      pendingPidOnExit?: () => number | undefined
+    }
   | undefined
 // The RAW config inputs that produced `windowsFsStampedSet`.
 // updateConfig() compares these (not the resolved set) so it never
@@ -461,6 +465,15 @@ function registerCleanup(): void {
   }
   const cleanupHandler = () => resetSession(report).catch(report)
   process.once('exit', () => {
+    // A real exit will kill our attached child. Keep this process alive
+    // through the ordered handoff, even if initialization is still queued.
+    if (windowsSessionAcl?.pendingPidOnExit) {
+      try {
+        releaseWindowsSessionAcls(windowsSessionAcl.pendingPidOnExit())
+      } catch (error) {
+        report(error)
+      }
+    }
     void cleanupHandler()
     // On 'exit' reset() gets as far as its first await, so what it takes out
     // of the temp directory later than that goes here. After it, because on
@@ -485,13 +498,13 @@ function registerCleanup(): void {
   cleanupRegistered = true
 }
 
-function releaseWindowsSessionAcls(): void {
+function releaseWindowsSessionAcls(afterStart?: number): void {
   const opts = windowsSessionAcl
   if (!opts) return
   windowsSessionAcl = undefined
   // A grant may remain on disk after an incomplete revoke. The shared
   // account must keep its denies until every grant is released.
-  for (const outcome of releaseWindowsSession(opts)) {
+  for (const outcome of releaseWindowsSession(opts, afterStart)) {
     if (outcome.status === 'mismatch') {
       logForDebugging(
         `[Sandbox Windows] deny target replaced or gone: ${outcome.path}`,
@@ -1185,7 +1198,7 @@ async function initializeOnce(
     try {
       if (getPlatform() === 'windows') {
         config = undefined
-        windowsProfileRead = undefined
+        clearWindowsSessionState()
         releaseWindowsSessionAcls()
       }
     } catch (cleanup) {
@@ -1714,7 +1727,11 @@ async function initializeSteps(
       },
       () => {
         stopIfReset()
-        windowsSessionAcl = { sandboxUserSid: sb, srtWin }
+        windowsSessionAcl = {
+          sandboxUserSid: sb,
+          srtWin,
+          pendingPidOnExit: start.pendingPidOnExit,
+        }
       },
     )
     stopIfReset()
@@ -1727,6 +1744,7 @@ async function initializeSteps(
     )
     windowsFsRawInputs = rawWindowsFsInputs(runtimeConfig)
     // Publish the active helper and its capabilities only after verification.
+    if (windowsSessionAcl) windowsSessionAcl.pendingPidOnExit = undefined
     srtWinSpawn = srtWin
     windowsCapableSrtWin.add(helperIdentity)
     windowsFsStampedSet = acc
@@ -3690,24 +3708,7 @@ function reset(): Promise<void> {
   return resetSession()
 }
 
-async function resetSession(report?: (error: unknown) => void): Promise<void> {
-  initializeGeneration++
-  windowsProfileGrantAbort?.abort()
-  // Report release errors after the other resources have been disposed.
-  let releaseError: unknown
-  // Persistent write roots and the denies under them are not released.
-  // On exit there may be no next turn. Release synchronously even if
-  // start has not returned. An ordinary reset during startup lets the
-  // cancelled initialize release after the helper exits, so a grant still
-  // queued behind another holder cannot land after its own release.
-  if (windowsFsStampedSet || report) {
-    try {
-      releaseWindowsSessionAcls()
-    } catch (error) {
-      if (report) report(error)
-      else releaseError = error
-    }
-  }
+function clearWindowsSessionState(): void {
   windowsFsStampedSet = undefined
   windowsFsRawInputs = undefined
   srtWinSpawn = undefined
@@ -3721,6 +3722,25 @@ async function resetSession(report?: (error: unknown) => void): Promise<void> {
   // cached fs sets. Processes a caller started stay theirs to dispose.
   windowsMxcState = undefined
   windowsWfpVerifiedLoopback = undefined
+}
+
+async function resetSession(report?: (error: unknown) => void): Promise<void> {
+  initializeGeneration++
+  windowsProfileGrantAbort?.abort()
+  // Report release errors after the other resources have been disposed.
+  let releaseError: unknown
+  // Persistent write roots and the denies under them are not released.
+  // Signals cancel just like reset(). While start owns the grant the
+  // cancelled initialize waits for it to close and then rolls back.
+  if (windowsFsStampedSet) {
+    try {
+      releaseWindowsSessionAcls()
+    } catch (error) {
+      if (report) report(error)
+      else releaseError = error
+    }
+  }
+  clearWindowsSessionState()
 
   // Clean up any leftover bwrap mount points. Force past the
   // active-sandbox counter — reset() means the session is over.

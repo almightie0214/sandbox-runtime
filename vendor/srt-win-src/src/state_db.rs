@@ -2389,20 +2389,38 @@ fn is_process_alive_by_opening(pid: u32, expected_create_filetime: i64) -> bool 
     }
 }
 
-/// Creation FILETIME (as i64) of an arbitrary PID. Opens the
-/// process for limited query; special-cases self to avoid needing
-/// OpenProcess rights on our own token.
+/// Pin the actual process for the entire startup, including time spent
+/// queued for the permission lock. A PID or creation time alone can
+/// still identify an exited process while another handle is open.
+pub(crate) fn open_holder(pid: u32) -> Result<crate::util::OwnedHandle> {
+    let h = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION
+                | windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    }
+    .with_context(|| format!("open session holder {pid}"))?;
+    Ok(crate::util::OwnedHandle(h))
+}
+
+pub(crate) fn require_live_holder(h: HANDLE) -> Result<()> {
+    match unsafe { WaitForSingleObject(h, 0) } {
+        windows::Win32::Foundation::WAIT_TIMEOUT => Ok(()),
+        WAIT_OBJECT_0 => bail!("session holder has exited"),
+        _ => Err(std::io::Error::last_os_error()).context("check session holder"),
+    }
+}
+
 fn pid_create_time(pid: u32) -> Result<i64> {
     if pid == std::process::id() {
         return process_create_time(unsafe { GetCurrentProcess() });
     }
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-        .with_context(|| format!("OpenProcess({pid}) for create-time"))?;
-    if h.is_invalid() {
-        bail!("OpenProcess({pid}) returned invalid handle");
-    }
-    let h = crate::util::OwnedHandle(h);
-    process_create_time(h.raw())
+    let h = open_holder(pid)?;
+    let time = process_create_time(h.raw())?;
+    require_live_holder(h.raw())?;
+    Ok(time)
 }
 
 /// FILETIME (100-ns since 1601-01-01) → i64 for storage.
@@ -2457,6 +2475,31 @@ mod tests {
     fn with_mem_db<R>(f: impl FnOnce(&mut Locked) -> R) -> R {
         let mut db = locked_for_tests();
         f(&mut db)
+    }
+
+    #[test]
+    fn an_exited_holder_with_an_open_handle_cannot_register() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let held = open_holder(pid).unwrap();
+        child.wait().unwrap();
+        assert!(process_create_time(held.raw()).is_ok());
+        assert!(require_live_holder(held.raw()).is_err());
+        with_mem_db(|db| {
+            db.holder_pid = HolderPid(pid);
+            let err = db.register_broker().unwrap_err();
+            assert!(format!("{err:#}").contains("holder has exited"));
+            let count: i64 = db
+                .conn
+                .query_row("SELECT COUNT(*) FROM brokers WHERE pid=?1", [pid], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0);
+        });
     }
 
     /// Regression: `register_broker` uses ON CONFLICT DO UPDATE,

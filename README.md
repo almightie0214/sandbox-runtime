@@ -22,6 +22,8 @@ A lightweight sandboxing tool for enforcing filesystem and network restrictions 
 
 `SandboxManager.reset()`은 `srt-win acl release`를 한 번 실행합니다. 도우미는 같은 잠금 안에서 세션의 허용 권한을 먼저 회수하고, 회수가 모두 끝났을 때만 거부 권한을 해제합니다. 저장소에 유지하는 쓰기 권한의 수명은 그대로입니다.
 
+시작 도우미는 세션을 요청한 프로세스가 권한을 부여할 때까지 살아 있는지 잠금 안에서 확인합니다. 부여 후 검증 도중 그 프로세스가 끝나면 도우미가 직접 회수합니다. 시작 중에 취소하거나 종료 신호를 받으면 도우미가 끝난 뒤에 회수합니다. Node.js가 종료 처리기에서 더 이상 비동기 작업을 기다릴 수 없을 때는 회수 도우미가 시작 도우미의 종료를 먼저 기다립니다. 권한 잠금을 잡기 전에 기다리므로 부여와 회수의 순서가 뒤바뀌지 않습니다.
+
 ## Installation
 
 **Windows 등록 판이 3 이하이면 `theora-srt windows-install`을 한 번 다시 실행해야 합니다.** 관리자 승인이 필요합니다. 등록 판 4에서 쓰기 금지에 폴더 안의 항목을 삭제하지 못하도록 하는 권한이 추가됐습니다. 이미 등록 판 4를 사용한다면 이번 변경 때문에 다시 등록할 필요는 없습니다.
@@ -795,6 +797,8 @@ Programmatic install/uninstall are exported as `installWindowsSandbox()` / `unin
 
 The sandboxed command runs **as the `theora-sandbox` account**, not as the calling user. The bundled `srt-win.exe` helper does a two-hop launch: the broker calls `CreateProcessWithLogonW` to start a runner as `theora-sandbox`, and the runner spawns the target under a restricted token inside a job object. The child inherits the sandbox account's isolated profile (`%USERPROFILE%`, `%TEMP%`, `HKCU`) and a fresh environment overlaid with only the broker's `PATH` and the generated proxy variables.
 
+The runner starts immediately and waits for a complete command on its input pipe. The broker sends the command only after assigning the runner to a kill-on-close job. If the broker dies before assignment, the pipe closes and the runner exits. The runner still creates the target suspended until the target is confined.
+
 Running under a distinct user SID structurally closes the surrogate-spawn class of escape (Task Scheduler, `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` onto a broker-owned process, BITS, out-of-process COM with `RunAs="Interactive User"`): any process the child manages to spawn out-of-band still carries the `theora-sandbox` SID, so the connections it makes itself remain subject to the WFP egress fence and it has no rights on the calling user's files. Traffic a system service carries for such a process is a separate matter (see [Known limitations](#known-limitations)).
 
 **Network isolation** is a set of two WFP filters, optionally three, at each of `FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6`, installed machine-wide:
@@ -828,7 +832,9 @@ A command waiting for the ACL lock pauses its idle check and waits without a dea
 
 The watcher runs inside the helper. If a process holding the lock is suspended or its watcher stalls, other commands can wait indefinitely. Hosts that need to detect this must monitor progress outside both the helper and the thread making synchronous calls. Uninstall still has a fixed 32-minute limit that includes removal of saved grants.
 
-Permission cleanup on process exit and on signals is synchronous. A long operation in another session can delay shutdown without a time limit. The host cannot handle a second Ctrl+C while it waits.
+During startup, SIGINT and SIGTERM cancel initialization like `reset()`. The host waits for the startup helper to finish before releasing permissions. On process exit, the synchronous release command waits for an outstanding startup process before taking the lock. A long operation in another session can delay shutdown. Forced termination of both processes can still require dead-holder recovery on the next permission operation.
+
+The idle check stays active during Windows logon. Before Windows returns the runner handle, only the broker's I/O is observable. An unusually short idle limit can therefore interrupt a slow logon. For `exec` the launch monitor ends once the command is sent, so it places no deadline on the command itself.
 
 Await `SandboxManager.reset()`. It closes the proxies and clears session state even when permission cleanup fails, then rejects with a `WindowsSandboxError`. An idle stop reports `srt_win_timeout`. An incomplete release reports `acl_release_failed` with the failed paths and reasons when available. Each `acl restore` or `acl revoke` result has a path, status and a `pending` flag set by the helper. A replaced or deleted deny target reports `mismatch` with no pending work. A deny may remain on the original object if it was moved.
 

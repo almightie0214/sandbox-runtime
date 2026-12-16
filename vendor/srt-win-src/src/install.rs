@@ -617,7 +617,7 @@ pub fn trust_ca(der: &crate::cert_store::CertDer, cred: &SandboxCred, sb_sid: &s
         sb_sid,
         None,
         &runner::RunnerCmd::InstallCa { der: der.clone() },
-        false,
+        None,
         None,
     )
     .context("spawn runner for CA install")?;
