@@ -22,6 +22,12 @@
 //!   values, so the marker is the commit point), `SandboxUser`,
 //!   `SandboxUserSid`, `SandboxGroupSid` (SZ), `CreatedAt`
 //!   (QWORD), `AmbientDenies` (MULTI_SZ).
+//!   Theora Desktop also writes `TheoraDesktopSid` (SZ) here when
+//!   setup or repair creates the sandbox account. It compares this
+//!   SID with the live account before offering to remove the shared
+//!   sandbox. Uninstall removes the value with the whole key.
+//!   If ambient cleanup must retain the key, the old SID cannot
+//!   identify a replacement account.
 //! - `…\Cred`: one `Blob` (BINARY, machine-scope DPAPI). Created
 //!   with an explicit SA — DACL atomic with creation — SYSTEM/
 //!   Administrators full, Users READ (machine DPAPI means readable
