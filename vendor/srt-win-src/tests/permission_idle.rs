@@ -4,8 +4,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, io::Write, path::PathBuf};
 
-#[test]
-fn an_acl_command_waiting_for_input_stops_without_progress() {
+fn stalled_command(close_stderr: bool) -> std::process::Output {
     // Leave stdin open. No ACL or session store is touched before EOF.
     let mut child = Command::new(env!("CARGO_BIN_EXE_srt-win"))
         .args([
@@ -22,6 +21,9 @@ fn an_acl_command_waiting_for_input_stops_without_progress() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    if close_stderr {
+        drop(child.stderr.take());
+    }
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() {
         if start.elapsed() > Duration::from_secs(5) {
@@ -31,7 +33,18 @@ fn an_acl_command_waiting_for_input_stops_without_progress() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let result = child.wait_with_output().unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_closed_diagnostic_pipe_cannot_prevent_idle_shutdown() {
+    let result = stalled_command(true);
+    assert_eq!(result.status.code(), Some(28));
+}
+
+#[test]
+fn an_acl_command_waiting_for_input_stops_without_progress() {
+    let result = stalled_command(false);
     let error = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(28), "{error}");
     assert!(

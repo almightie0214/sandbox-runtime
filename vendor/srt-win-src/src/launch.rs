@@ -41,12 +41,9 @@ use crate::winsta::{current_desktop_name, current_winsta_name, on_default_deskto
 
 use crate::util::OwnedHandle;
 
-/// Owns a freshly-spawned (suspended) child. If dropped before
-/// [`defuse`] is called, terminates the child — so an error
-/// between `CreateProcess*` and `WaitForSingleObject` can't orphan
-/// a suspended process that's not yet in the job. Always closes
-/// both handles on drop. Shared with [`crate::logon::spawn_runner`]
-/// for the same suspended-then-assign-then-resume window.
+/// Owns the process and thread handles of a new child. Terminates the
+/// child on early return. The broker's runner waits on its input pipe;
+/// the runner's untrusted target stays suspended until it is confined.
 pub(crate) struct SpawnedChild {
     pi: PROCESS_INFORMATION,
     armed: bool,

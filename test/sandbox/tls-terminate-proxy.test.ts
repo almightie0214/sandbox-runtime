@@ -6,6 +6,7 @@ import { createServer as createHttpsServer } from 'node:https'
 import type { Server, AddressInfo } from 'node:net'
 import type { TLSSocket } from 'node:tls'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -656,15 +657,14 @@ async function curlViaProxy(
   let stderr = ''
   child.stdout.setEncoding('utf8').on('data', c => (out += c))
   child.stderr.setEncoding('utf8').on('data', c => (stderr += c))
-  // Drain both streams to 'end' before reading the exit code — Bun's
-  // ChildProcess 'close' can fire before all 'data' events are delivered.
-  await Promise.all([
-    new Promise<void>(r => child.stdout.once('end', r)),
-    new Promise<void>(r => child.stderr.once('end', r)),
+  // Bun can close the child before the last data arrives, or before
+  // we resume after both streams end. Subscribe to all three up front.
+  const [[code]] = await Promise.all([
+    once(child, 'close'),
+    once(child.stdout, 'end'),
+    once(child.stderr, 'end'),
   ])
-  const exit = await new Promise<number>(resolve =>
-    child.on('close', code => resolve(code ?? 1)),
-  )
+  const exit = code ?? 1
 
   // -D - prints headers (possibly multiple blocks: CONNECT response, then the
   // real response) followed by body. Take the LAST header block.

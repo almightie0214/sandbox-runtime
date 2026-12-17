@@ -13,10 +13,11 @@
 //!                                         `theora-sandbox` user account +
 //!                                         user-SID-keyed WFP filters
 //!                                         (one UAC prompt)
+//!   start                              — session checks, grants and egress probe
 //!   status                             — combined `{user, wfp}` JSON
 //!   user   status | read-cred | trust-ca — inspect the sandbox user
 //!   wfp    status | verify | uninstall — inspect/probe/remove WFP filters
-//!   acl    stamp | grant | restore | revoke | recover | forget
+//!   acl    stamp | grant | release | restore | revoke | recover | forget
 //!                                       — additive sandbox-user ACEs,
 //!                                         and write grants kept
 //!                                         between sessions
@@ -26,7 +27,7 @@
 //!                                         sandbox-user lockdown
 //!
 //! `status` subcommands write one line of JSON to stdout and exit 0.
-//! Mutating subcommands require elevation and write human-readable
+//! Installation and removal require elevation. Commands write
 //! progress to stderr. `exec` propagates the child's exit code.
 //!
 //! Several arms call `std::process::exit` directly (exec's child
@@ -40,6 +41,7 @@
 // crate root (`srt_win::…`) keep resolving now that it's a lib
 // module.
 use crate as srt_win;
+use crate::permission_idle;
 
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
@@ -93,7 +95,7 @@ where
     match run(cli, &args) {
         Ok(()) => 0,
         Err(e) if e.is::<srt_win::persist::WriteDacDenied>() => {
-            eprintln!("srt-win: error: {e:#}");
+            diagnostic!("srt-win: error: {e:#}");
             let report = e
                 .downcast_ref::<srt_win::persist::WriteDacDenied>()
                 .unwrap();
@@ -110,8 +112,8 @@ where
         // Kept out by a profile grant or forget in progress: its own
         // exit code and one line of JSON, so the caller can say so.
         Err(e) if e.is::<srt_win::state_db::ProfileBusy>() => {
-            eprintln!("srt-win: error: {e:#}");
-            eprintln!(
+            diagnostic!("srt-win: error: {e:#}");
+            diagnostic!(
                 "{}",
                 serde_json::json!({
                     "code": "profile_operation_in_progress",
@@ -121,7 +123,7 @@ where
             srt_win::state_db::EXIT_PROFILE_BUSY
         }
         Err(e) => {
-            eprintln!("srt-win: error: {e:#}");
+            diagnostic!("srt-win: error: {e:#}");
             1
         }
     }
@@ -136,6 +138,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Write user, WFP and profile status as one JSON line. After the host
+    /// validates it, read one StartRequest from stdin, grant the session and
+    /// print its warnings, then the behavioral probe report (one line each).
+    Start {
+        #[command(flatten)]
+        idle: PermissionOptions,
+        #[arg(long)]
+        holder_pid: u32,
+        #[arg(long)]
+        sublayer_guid: Option<String>,
+    },
     /// Provision the dedicated `theora-sandbox` user account + the
     /// user-SID-keyed WFP filter set in one elevated step.
     ///
@@ -214,6 +227,8 @@ enum Cmd {
     /// single spawn. The host's readiness check calls
     /// this instead of two separate subprocesses. Exit 0.
     Status {
+        #[command(flatten)]
+        idle: PermissionOptions,
         #[arg(long)]
         sublayer_guid: Option<String>,
     },
@@ -326,7 +341,7 @@ enum Cmd {
         #[arg(long = "env", value_name = "KEY=VALUE")]
         env: Vec<String>,
         /// Suppress informational stderr (progress lines,
-        /// per-exec-deny summary, seclogon-job note). Actual
+        /// per-exec-deny summary). Actual
         /// errors still print. The host sets this by default so
         /// the sandboxed child's stderr is not polluted with
         /// broker chatter.
@@ -571,6 +586,8 @@ enum ProfileCmd {
     /// sandboxed command. Reads the registry and opens the profile
     /// directory; nothing below it. Exit 0.
     Status {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// Include every recorded path with its kind.
         #[arg(long)]
         paths: bool,
@@ -595,7 +612,7 @@ enum UserCmd {
     /// `seclogon` is the Secondary Logon service every launch depends
     /// on: `"ok"|"disabled"|"missing"|"cannot-read"` (read-only SCM
     /// query — see `logon::seclogon_state`).
-    Status,
+    Status(PermissionOptions),
     /// Print the sandbox user's decrypted password (and only the
     /// password) to stdout. The broker uses this for
     /// `CreateProcessWithLogonW`. Fails when run as the sandbox
@@ -612,6 +629,8 @@ enum UserCmd {
     /// **18** (with the `seclogon_disabled` JSON line on stderr)
     /// when the Secondary Logon service is disabled or absent.
     TrustCa {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// PEM- or DER-encoded CA certificate file.
         #[arg(value_name = "PATH")]
         path: String,
@@ -620,6 +639,20 @@ enum UserCmd {
 
 #[derive(Subcommand)]
 enum AclCmd {
+    /// End a session under one permission lock. Emit the revoke outcomes,
+    /// then (only after a complete revoke) the restore outcomes as JSON lines.
+    Release {
+        #[command(flatten)]
+        idle: PermissionOptions,
+        #[arg(long)]
+        holder_pid: u32,
+        #[arg(long)]
+        sandbox_user_sid: String,
+        /// On synchronous host exit, wait for this start process before
+        /// taking the permission lock. It may still be queued to grant.
+        #[arg(long)]
+        after_start: Option<u32>,
+    },
     /// Read `{denyRead:[…], denyWrite:[…]}` from stdin and add an
     /// additive `(D;OICI;mask;;;<sid>)` ACE for the sandbox user on
     /// each target plus a `(D;;FILE_DELETE_CHILD;;;<sid>)` on
@@ -808,6 +841,16 @@ struct AclStampInput {
     deny_read: Vec<String>,
     #[serde(default)]
     deny_write: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StartRequest {
+    sandbox_user_sid: String,
+    allow_profile_exclusions: Vec<String>,
+    grant: AclGrantInput,
+    target: String,
+    allow_loopback: bool,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -1245,6 +1288,8 @@ enum WfpCmd {
     /// of the filters is not the one the install recorded. Only an
     /// elevated caller can see it.
     Status {
+        #[command(flatten)]
+        idle: PermissionOptions,
         #[arg(long)]
         sublayer_guid: Option<String>,
     },
@@ -1329,6 +1374,8 @@ enum WfpCmd {
     /// blocked, not that nothing on localhost forwards traffic off
     /// it.
     Verify {
+        #[command(flatten)]
+        idle: PermissionOptions,
         /// Probe target (`host:port`). The host binds a local
         /// listener on an ephemeral loopback port OUTSIDE the WFP
         /// permit range and passes it here, so the fence-inactive
@@ -1384,6 +1431,549 @@ enum WfpCmd {
         #[arg(long)]
         sublayer_guid: Option<String>,
     },
+}
+
+fn profile_status_json(paths: bool, test_profile: Option<String>) -> serde_json::Value {
+    use serde_json::json;
+    use srt_win::{persist, profile};
+    #[cfg(feature = "test-hooks")]
+    let test_profile = test_profile.or_else(test_profile_from_env);
+    // While a grant or forget runs the record is half-written by
+    // design: not to be read as a run that was killed.
+    let mut status = if srt_win::state_db::profile_operation_running() {
+        json!({ "state": "in_progress" })
+    } else {
+        profile::status_json(
+            persist::MARKER_KEY,
+            profile::Layout::resolve(test_profile.as_deref()),
+            paths,
+        )
+    };
+    // Whatever the state: what this build does, by name.
+    if let Some(o) = status.as_object_mut() {
+        o.insert("capabilities".to_owned(), json!(profile::CAPABILITIES));
+    }
+    status
+}
+
+fn verify_egress(
+    target: String,
+    allow_loopback: bool,
+    anonymous_target: Option<String>,
+    anonymous_egress: bool,
+    write_restricted_token: bool,
+    write_root: Vec<String>,
+    holder: Option<windows::Win32::Foundation::HANDLE>,
+) -> anyhow::Result<i32> {
+    use anyhow::{Context, anyhow};
+    use serde_json::json;
+    use srt_win::wfp;
+    use srt_win::{install, logon, probe, runner};
+    // With loopback open, `target` is the listener that must be reachable.
+    if allow_loopback
+        && !target
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| a.ip().is_loopback())
+    {
+        return Err(anyhow!(
+            "wfp verify: with --allow-loopback, --target must be a                      loopback listener (`127.0.0.1:<port>`), got '{target}'"
+        ));
+    }
+    // The host passes a loopback listener outside the permit range, so
+    // a MISSING fence connects where an active one gives WSAEACCES.
+    let r = install::read_cred().and_then(|c| {
+        let s = install::read_setup()?.ok_or_else(|| anyhow!("sandbox user not provisioned"))?;
+        Ok((s.sandbox_user_sid, c))
+    });
+    let (sb_sid, cred) = match r {
+        Ok(v) => v,
+        Err(e) => {
+            diagnostic!("srt-win: error: wfp verify: {e:#}");
+            return Ok(15);
+        }
+    };
+    fn finish(doc: serde_json::Value, exit: i32) -> anyhow::Result<i32> {
+        use std::io::Write;
+        writeln!(std::io::stdout(), "{doc}")?;
+        Ok(exit)
+    }
+    // `allow_loopback_mismatch` tells the host that the repair
+    // is an install with THIS session's loopback mode.
+    if let Err(hint) = install::require_allow_loopback(allow_loopback) {
+        diagnostic!("srt-win: error: wfp verify: {hint}");
+        return finish(
+            json!({
+                "egress_probe": "not-run",
+                "target": target,
+                "allow_loopback_mismatch": true,
+                "allow_loopback": allow_loopback,
+                "hint": hint,
+            }),
+            probe::EXIT_LOOPBACK_MISMATCH,
+        );
+    }
+    let anonymous_target = anonymous_target.or_else(|| {
+        let port = target.parse::<std::net::SocketAddr>().ok()?.port();
+        probe::off_loopback_target(port).map(|a| a.to_string())
+    });
+    // Where the plain attempt goes: the reserved port when loopback is open.
+    let egress_target = if allow_loopback {
+        probe::blocked_loopback_target().to_string()
+    } else {
+        target.clone()
+    };
+    // Write-restricted: the runner launches `probe egress` as a
+    // lockdown child, so the connects are made under the child token.
+    let cmd = if write_restricted_token {
+        // A root with no capability SID fails the verify — never
+        // a probe under a shorter list.
+        let capability_sids = srt_win::persist::capability_sids_for(&write_root)
+            .context("wfp verify --write-root")?;
+        let exe = std::env::current_exe().context("current_exe")?;
+        let exe = exe
+            .to_str()
+            .ok_or_else(|| anyhow!("current_exe is not UTF-8"))?;
+        let mut argv = vec![
+            exe.to_owned(),
+            SRT_WIN_DISPATCH_ARG1.to_owned(),
+            "probe".to_owned(),
+            "egress".to_owned(),
+            "--target".to_owned(),
+            target.clone(),
+        ];
+        if let Some(a) = &anonymous_target {
+            argv.extend(["--anonymous-target".to_owned(), a.clone()]);
+        }
+        if anonymous_egress {
+            argv.push("--anonymous-egress".to_owned());
+        }
+        if allow_loopback {
+            argv.push("--allow-loopback".to_owned());
+        }
+        runner::RunnerCmd::Exec(runner::RunnerSpec {
+            broker_sid: Some(srt_win::sid::current_user_sid()?),
+            argv,
+            env_overlay: Vec::new(),
+            write_restricted_token: true,
+            capability_sids,
+        })
+    } else {
+        runner::RunnerCmd::ProbeEgress {
+            target: target.clone(),
+            anonymous_target: anonymous_target.clone(),
+            anonymous_egress,
+            allow_loopback,
+        }
+    };
+    let code = match logon::spawn_runner(&cred.user, &cred.pw, &sb_sid, None, &cmd, holder) {
+        Ok(code) => code,
+        Err(e) => {
+            if let Some(j) = seclogon_error_json(&e) {
+                diagnostic!("{j}");
+                return Ok(EXIT_SECLOGON_DISABLED);
+            }
+            return Err(e.context("spawn runner for egress probe"));
+        }
+    };
+    let Some(report) = probe::Report::decode(code) else {
+        // Not a report: exit 1 is the runner's own `Err` path, and
+        // anything else is an unmapped runner state.
+        return finish(
+            json!({
+                "egress_probe": "error",
+                "anonymous_probe": "error",
+                "anonymous_loopback_probe": "error",
+                "deny_only_probe": "error",
+                "low_integrity_probe": "error",
+                "low_integrity_loopback_probe": "error",
+                "untrusted_integrity_probe": "error",
+                "untrusted_integrity_loopback_probe": "error",
+                "open_loopback_probe": "error",
+                "target": target,
+                "egress_target": egress_target,
+                "anonymous_target": anonymous_target,
+                "allow_loopback": allow_loopback,
+                "residuals": [],
+                "runner_exit": code,
+            }),
+            1,
+        );
+    };
+    let verdict = probe::verdict(&report, allow_loopback);
+    for residual in &verdict.residuals {
+        diagnostic!(
+            "srt-win: warning: wfp verify: residual '{residual}': {}",
+            match *residual {
+                probe::RESIDUAL_ANONYMOUS_EGRESS =>
+                    "a connect to an off-loopback destination made \
+                             while impersonating the anonymous token is not \
+                             blocked: no filter is keyed on that token \
+                             (see the per-ordering lines above)",
+                probe::RESIDUAL_ANONYMOUS_LOOPBACK =>
+                    "a connect to a loopback destination made while \
+                             impersonating the anonymous token is not blocked \
+                             (see the per-ordering lines above)",
+                probe::RESIDUAL_LOWERED_INTEGRITY_UNPROBED =>
+                    "a lowered-integrity copy of the sandbox token \
+                             could not be set up, so no connect under it was \
+                             observed (see the per-ordering lines above)",
+                _ =>
+                    "a connect made under a copy of the sandbox token \
+                             whose user SID is deny-only is not blocked \
+                             (see the per-ordering lines above)",
+            },
+        );
+    }
+    let mut doc = json!({
+        "egress_probe": report.plain.label(),
+        "anonymous_probe": report.anonymous.label(),
+        "anonymous_loopback_probe": report.anonymous_loopback.label(),
+        "deny_only_probe": report.deny_only.label(),
+        "low_integrity_probe": report.low_integrity.label(),
+        "low_integrity_loopback_probe": report.low_integrity_loopback.label(),
+        "untrusted_integrity_probe": report.untrusted_integrity.label(),
+        "untrusted_integrity_loopback_probe":
+            report.untrusted_integrity_loopback.label(),
+        "open_loopback_probe": report.open_loopback.label(),
+        "target": target,
+        "egress_target": egress_target,
+        "anonymous_target": anonymous_target,
+        "allow_loopback": allow_loopback,
+        "residuals": verdict.residuals,
+        "runner_exit": code,
+    });
+    if write_restricted_token {
+        doc["write_restricted_token"] = json!(true);
+    }
+    // Loopback is open: whatever the probes say about direct
+    // egress, say what else is reachable.
+    if allow_loopback {
+        let notice = wfp::open_loopback_notice();
+        diagnostic!("srt-win: warning: wfp verify: {notice}");
+        doc["loopback_notice"] = json!(notice);
+    }
+    // Recorded open, yet the connect to the loopback listener was
+    // blocked: the filters in place are not the recorded ones.
+    if verdict.exit == probe::EXIT_LOOPBACK_MISMATCH {
+        let hint = wfp::loopback_closed_hint();
+        diagnostic!("srt-win: error: wfp verify: {hint}");
+        doc["allow_loopback_mismatch"] = json!(true);
+        doc["hint"] = json!(hint);
+    }
+    finish(doc, verdict.exit)
+}
+
+fn grant_acl(
+    holder_pid: u32,
+    owner: Option<windows::Win32::Foundation::HANDLE>,
+    sandbox_user_sid: String,
+    persistent: bool,
+    allow_profile_exclusion: Vec<String>,
+    input: AclGrantInput,
+) -> anyhow::Result<i32> {
+    use anyhow::anyhow;
+    use srt_win::{acl, persist, state_db};
+    let holder = state_db::HolderPid(holder_pid);
+    // Kept grants are made only on an install of this build's setup
+    // version; checked before the session database is opened.
+    if persistent && let Err(e) = srt_win::install::require_current_setup() {
+        diagnostic!("srt-win: error: acl grant --persistent: {e:#}");
+        return Ok(15);
+    }
+    if !persistent && !input.create.is_empty() {
+        return Err(anyhow!("allowCreate needs --persistent"));
+    }
+    let has_denies = !input.deny_read.is_empty() || !input.deny_write.is_empty();
+    if has_denies && !persistent {
+        return Err(anyhow!(
+            "acl grant: denyRead/denyWrite are read only with --persistent; \
+                     use `acl stamp`"
+        ));
+    }
+    let ((at, witnesses, failed, kept), report) =
+        state_db::with_grant_lock(holder, persistent, |db| {
+            if let Some(h) = owner {
+                state_db::require_live_holder(h)?;
+            }
+            let mut at = canonicalize_ace_targets(
+                db,
+                "grant",
+                &[
+                    (&input.read, acl::SbAce::Grant(acl::GrantMask::ReadOnly)),
+                    (&input.write, acl::SbAce::Grant(acl::GrantMask::Modify)),
+                ],
+                &[],
+            )?;
+            for (name, target) in &input.read_spellings {
+                if !input.read.contains(target) {
+                    return Err(anyhow!("unlisted read target '{target}' for '{name}'"));
+                }
+                db.check_read_alias(name, target)?;
+            }
+            // At every session start, for every path, kept roots included:
+            // no grant may reach what the profile read grant excludes.
+            let mut grants: Vec<(String, bool)> = at
+                .targets
+                .iter()
+                .filter_map(|(p, a)| match a {
+                    acl::SbAce::Grant(m) => Some((p.clone(), *m == acl::GrantMask::Modify)),
+                    _ => None,
+                })
+                .collect();
+            let create = srt_win::create::canonical_roots(&input.create)?;
+            grants.extend(create.iter().map(|p| (p.clone(), true)));
+            srt_win::profile::check_session_grants(&grants, &allow_profile_exclusion)?;
+            if !persistent {
+                // These grants are for the ordinary token.
+                let paths: Vec<String> = at.targets.iter().map(|(p, _)| p.clone()).collect();
+                persist::clear_for_unrestricted_grant(db, &paths)?;
+                for (p, e) in &at.bad_inputs {
+                    diagnostic!("srt-win: skipped: '{p}': {e}");
+                }
+                db.grant_ancestors(&grants, &sandbox_user_sid)?;
+                let (w, f) = db.apply_aces(&sandbox_user_sid, &at.targets)?;
+                // A session exists from here: recorded, so that the profile
+                // grant is not made or removed beside it.
+                db.hold_kept(&[], Some(state_db::KEPT_PROFILE_PATH))?;
+                return Ok((at, w, f, None));
+            }
+            let ids = persist::Ids::load()?;
+            if ids.sandbox_user_sid.as_deref() != Some(sandbox_user_sid.as_str()) {
+                return Err(anyhow!(
+                    "--sandbox-user-sid {sandbox_user_sid} is not the installed \
+                             sandbox user"
+                ));
+            }
+            let modify = acl::SbAce::Grant(acl::GrantMask::Modify);
+            let mut roots: Vec<String> = at
+                .targets
+                .iter()
+                .filter(|(_, a)| *a == modify)
+                .map(|(p, _)| p.clone())
+                .collect();
+            // A read deny is not carried onto a recorded profile path
+            // that this same call allows more specifically.
+            let allowed: Vec<String> = grants.iter().map(|(p, _)| p.clone()).collect();
+            let denies = canonicalize_ace_targets(
+                db,
+                "deny",
+                &[
+                    (&input.deny_read, acl::SbAce::Deny(acl::DenyMask::ReadDeny)),
+                    (
+                        &input.deny_write,
+                        acl::SbAce::Deny(acl::DenyMask::WriteDeny),
+                    ),
+                ],
+                &allowed,
+            )?;
+            at.bad_inputs.extend(denies.bad_inputs);
+            for (p, e) in &at.bad_inputs {
+                diagnostic!("srt-win: skipped: '{p}': {e}");
+            }
+            let (kept, per_session_denies) =
+                persist::apply(db, &ids, &roots, &create, &denies.targets)?;
+            db.grant_ancestors(&grants, &sandbox_user_sid)?;
+            // The session row is taken whether or not a profile
+            // grant is recorded: none is made or changed beside it.
+            srt_win::create::grant(db, &ids, &create)?;
+            roots.extend(create);
+            db.hold_kept(&roots, Some(state_db::KEPT_PROFILE_PATH))?;
+            // Per session, for the sandbox user SID: the read
+            // grants, and the denies under no persistent root.
+            let mut rest: Vec<(String, acl::SbAce)> = at
+                .targets
+                .iter()
+                .filter(|(_, a)| *a != modify)
+                .cloned()
+                .collect();
+            rest.extend(per_session_denies);
+            // Plus, for this session only, a read deny on each recorded
+            // profile path those denies cover; never kept with a root.
+            let (w, f) = db.apply_aces_and(&sandbox_user_sid, &rest, &denies.also_read_deny)?;
+            at.targets.extend(denies.targets);
+            Ok((at, w, f, Some(kept)))
+        })?;
+    let AceTargets {
+        targets,
+        bad_inputs,
+        ..
+    } = at;
+    let fresh = witnesses.iter().filter(|w| !w.already).count();
+    if let Some(k) = kept {
+        if failed == 0 && bad_inputs.is_empty() {
+            use std::io::Write;
+            writeln!(
+                std::io::stdout(),
+                "{}",
+                serde_json::json!({"warnings":k.warnings})
+            )?;
+        }
+        // `DACL write(s)` counts tree walks: 0 once every root is
+        // granted. Object-only writes are counted apart.
+        diagnostic!(
+            "srt-win: acl grant (persistent) — {} root(s): {} DACL write(s), \
+                     {} path(s) unchanged, {} written without a walk of the tree",
+            k.roots,
+            k.writes,
+            k.unchanged,
+            k.local_writes,
+        );
+    }
+    diagnostic!(
+        "srt-win: acl grant — {} path(s) ({} fresh, {} \
+                 already held{}{}); recovery pruned {} dead \
+                 broker(s), revoked {} orphan ACE(s)",
+        targets.len(),
+        fresh,
+        witnesses.len() - fresh,
+        if !bad_inputs.is_empty() {
+            format!(", {} skipped", bad_inputs.len())
+        } else {
+            String::new()
+        },
+        if failed > 0 {
+            format!(", {failed} FAILED — rolled back")
+        } else {
+            String::new()
+        },
+        report.dead_brokers,
+        report.aces_revoked,
+    );
+    if failed > 0 {
+        return Err(anyhow!(
+            "{failed} of {} path(s) could not be granted; \
+                     batch rolled back",
+            targets.len(),
+        ));
+    }
+    if !bad_inputs.is_empty() {
+        diagnostic!(
+            "srt-win: {} input path(s) skipped (see above); \
+                     exiting 2 (partial)",
+            bad_inputs.len()
+        );
+        return Ok(2);
+    }
+    Ok(0)
+}
+
+enum Release {
+    Grants,
+    Denies,
+    Session,
+}
+
+impl Release {
+    fn run(
+        &self,
+        mut stage: impl FnMut(&str, &[&str]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use srt_win::state_db;
+        if !matches!(self, Release::Denies) {
+            permission_idle::stage("acl revoke");
+            stage("revoke", state_db::KIND_GRANT).context("acl revoke")?;
+        }
+        if !matches!(self, Release::Grants) {
+            permission_idle::stage("acl restore");
+            stage("restore", state_db::KIND_DENY).context("acl restore")?;
+        }
+        Ok(())
+    }
+}
+
+// The exit hook blocks its own event loop. Wait outside the lock:
+// start already monitors progress and excludes legitimate lock waits.
+fn wait_for_start(pid: u32) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    let start = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(h) => srt_win::util::OwnedHandle(h),
+        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
+        Err(e) => return Err(e).context("open start process before release"),
+    };
+    if unsafe { WaitForSingleObject(start.raw(), INFINITE) } != WAIT_OBJECT_0 {
+        return Err(std::io::Error::last_os_error()).context("wait for start before release");
+    }
+    Ok(())
+}
+
+fn release_acl(
+    idle: PermissionOptions,
+    holder_pid: u32,
+    sid: &str,
+    release: Release,
+    json: bool,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use srt_win::state_db::{self, AceRelease};
+    let _watch = permission_idle::watch(idle.idle_timeout_ms, "acl release")?;
+    // Keep the order and the failure gate inside the lock. Buffer the
+    // reports so that a slow reader cannot hold up other sessions.
+    let mut rows = Vec::new();
+    let result = state_db::with_init_lock(state_db::HolderPid(holder_pid), false, |db| {
+        release.run(|name, kinds| {
+            // A stage that fails before returning its per-path results
+            // still occupies its own line, with null in the output.
+            if json {
+                rows.push(None);
+            }
+            diagnostic!("srt-win: acl {name}: starting");
+            let (entries, failed) = db.release_aces(sid, kinds)?;
+            if kinds == state_db::KIND_GRANT {
+                db.release_kept()?;
+            }
+            let pending: Vec<_> = entries
+                .iter()
+                .filter(|(_, r)| r.is_pending())
+                .map(|(p, _)| p.as_str())
+                .collect();
+            if let Some(row) = rows.last_mut() {
+                *row = Some(
+                    entries
+                        .iter()
+                        .map(|(p, r)| AceReleaseEntry {
+                            pending: r.is_pending(),
+                            path: p.clone(),
+                            status: r.as_str(),
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            diagnostic!(
+                "srt-win: acl {name} — {} path(s), {} pending",
+                entries.len(),
+                pending.len()
+            );
+            if entries.iter().any(|(_, r)| *r == AceRelease::GrantPending) {
+                anyhow::bail!(
+                    "acl restore: refused — the holder still has a grant recorded; run 'acl revoke' first (deny ACEs kept)"
+                );
+            }
+            if failed > 0 || !pending.is_empty() {
+                anyhow::bail!(
+                    "acl {name}: {} path(s) could not be released and may still be on disk (rows kept for retry): {}",
+                    pending.len(),
+                    quoted_list(&pending)
+                );
+            }
+            Ok(())
+        })
+    });
+    permission_idle::stage("acl release: write results");
+    for row in rows {
+        serde_json::to_writer(std::io::stdout(), &row).context("write ACL release outcomes")?;
+        println!();
+    }
+    let (_, report) = result?;
+    diagnostic!(
+        "srt-win: recovery revoked {} orphan ACE(s)",
+        report.aces_revoked
+    );
+    Ok(())
 }
 
 fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
@@ -1808,23 +2398,117 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             }
         }
 
+        // ─── session startup ───────────────────────────────────────
+        Cmd::Start {
+            idle,
+            holder_pid,
+            sublayer_guid,
+        } => {
+            use std::io::{Read, Write};
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "start: user status")?;
+            let holder = srt_win::state_db::open_holder(holder_pid)?;
+            srt_win::state_db::require_live_holder(holder.raw())?;
+            let user = user_status_json().context("user status")?;
+            permission_idle::stage("start: wfp status");
+            let sl = resolve_sublayer(&sublayer_guid).context("wfp status")?;
+            let wfp = wfp_status(&sl).context("wfp status")?;
+            permission_idle::stage("start: profile status");
+            let profile = (user["profile_grant"]["state"] != "none")
+                .then(|| profile_status_json(false, None));
+            permission_idle::stage("start: write status");
+            writeln!(
+                std::io::stdout(),
+                "{}",
+                json!({"user":user,"wfp":wfp,"profile":profile})
+            )?;
+            std::io::stdout().flush()?;
+
+            // No permission lock while the host checks exclusions, refreshes
+            // an outdated profile or binds its probe listener. EOF cancels.
+            let mut buf = String::new();
+            permission_idle::waiting(|| std::io::stdin().read_to_string(&mut buf))
+                .context("read start request")?;
+            permission_idle::stage("start: acl grant");
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let req: StartRequest = serde_json::from_str(&buf).context("parse start request")?;
+            let roots = req
+                .grant
+                .write
+                .iter()
+                .chain(&req.grant.create)
+                .cloned()
+                .collect();
+            let sid = req.sandbox_user_sid;
+            let result = (|| {
+                let code = grant_acl(
+                    holder_pid,
+                    Some(holder.raw()),
+                    sid.clone(),
+                    true,
+                    req.allow_profile_exclusions,
+                    req.grant,
+                )
+                .context("acl grant --persistent")?;
+                if code != 0 {
+                    return Ok(code);
+                }
+                srt_win::state_db::require_live_holder(holder.raw())?;
+                permission_idle::stage("start: wfp verify");
+                std::io::stdout().flush()?;
+                verify_egress(
+                    req.target,
+                    req.allow_loopback,
+                    None,
+                    false,
+                    true,
+                    roots,
+                    Some(holder.raw()),
+                )
+                .context("wfp verify")
+            })();
+            // A live host takes over only after this command closes. If it
+            // died while we held the lock or ran the probe, unwind here.
+            if let Err(gone) = srt_win::state_db::require_live_holder(holder.raw()) {
+                release_acl(idle, holder_pid, &sid, Release::Session, false)
+                    .context("release after session holder exit")?;
+                return Err(gone);
+            }
+            let code = result?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+
         // ─── status (combined) ─────────────────────────────────────
-        Cmd::Status { sublayer_guid } => {
+        Cmd::Status {
+            sublayer_guid,
+            idle,
+        } => {
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "status: user status")?;
+            let user = user_status_json()?;
+            permission_idle::stage("status: wfp status");
             let sl = resolve_sublayer(&sublayer_guid)?;
+            let wfp = wfp_status(&sl)?;
+            permission_idle::stage("status: ambient permissions");
+            let ambient = ambient_status_json()?;
+            permission_idle::stage("status: write results");
             println!(
                 "{}",
                 json!({
-                    "user": user_status_json()?,
-                    "wfp": wfp_status(&sl)?,
-                    "ambient": ambient_status_json()?,
+                    "user": user,
+                    "wfp": wfp,
+                    "ambient": ambient,
                 })
             );
         }
 
         // ─── user ──────────────────────────────────────────────────
         Cmd::User {
-            sub: UserCmd::Status,
+            sub: UserCmd::Status(idle),
         } => {
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "user status")?;
             println!("{}", user_status_json()?);
         }
         Cmd::User {
@@ -1836,8 +2520,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             print!("{}", cred.pw);
         }
         Cmd::User {
-            sub: UserCmd::TrustCa { path },
+            sub: UserCmd::TrustCa { path, idle },
         } => {
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "user trust-ca")?;
             use srt_win::install;
             let der = read_ca_der(&path)?;
             let cred = install::read_cred()?;
@@ -1854,8 +2539,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
 
         // ─── wfp ───────────────────────────────────────────────────
         Cmd::Wfp {
-            sub: WfpCmd::Status { sublayer_guid },
+            sub: WfpCmd::Status {
+                sublayer_guid,
+                idle,
+            },
         } => {
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "wfp status")?;
             let sl = resolve_sublayer(&sublayer_guid)?;
             let st = wfp_status(&sl)?;
             println!("{}", serde_json::to_string(&st)?);
@@ -1863,6 +2552,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         Cmd::Wfp {
             sub:
                 WfpCmd::Verify {
+                    idle,
                     target,
                     allow_loopback,
                     anonymous_target,
@@ -1871,195 +2561,19 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     write_root,
                 },
         } => {
-            use srt_win::{install, logon, probe, runner};
-            // With loopback open, `target` is the listener that must be reachable.
-            if allow_loopback
-                && !target
-                    .parse::<std::net::SocketAddr>()
-                    .is_ok_and(|a| a.ip().is_loopback())
-            {
-                return Err(anyhow!(
-                    "wfp verify: with --allow-loopback, --target must be a                      loopback listener (`127.0.0.1:<port>`), got '{target}'"
-                ));
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "wfp verify")?;
+            let code = verify_egress(
+                target,
+                allow_loopback,
+                anonymous_target,
+                anonymous_egress,
+                write_restricted_token,
+                write_root,
+                None,
+            )?;
+            if code != 0 {
+                std::process::exit(code);
             }
-            // The host passes a loopback listener outside the permit range, so
-            // a MISSING fence connects where an active one gives WSAEACCES.
-            let r = install::read_cred().and_then(|c| {
-                let s = install::read_setup()?
-                    .ok_or_else(|| anyhow!("sandbox user not provisioned"))?;
-                Ok((s.sandbox_user_sid, c))
-            });
-            let (sb_sid, cred) = match r {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("srt-win: error: wfp verify: {e:#}");
-                    std::process::exit(15);
-                }
-            };
-            fn finish(doc: serde_json::Value, exit: i32) -> ! {
-                println!("{doc}");
-                // Explicit flush: this arm prints to stdout and then
-                // `process::exit`s instead of returning Ok(()).
-                let _ = std::io::Write::flush(&mut std::io::stdout());
-                std::process::exit(exit)
-            }
-            // `allow_loopback_mismatch` tells the host that the repair
-            // is an install with THIS session's loopback mode.
-            if let Err(hint) = install::require_allow_loopback(allow_loopback) {
-                eprintln!("srt-win: error: wfp verify: {hint}");
-                finish(
-                    json!({
-                        "egress_probe": "not-run",
-                        "target": target,
-                        "allow_loopback_mismatch": true,
-                        "allow_loopback": allow_loopback,
-                        "hint": hint,
-                    }),
-                    probe::EXIT_LOOPBACK_MISMATCH,
-                );
-            }
-            let anonymous_target = anonymous_target.or_else(|| {
-                let port = target.parse::<std::net::SocketAddr>().ok()?.port();
-                probe::off_loopback_target(port).map(|a| a.to_string())
-            });
-            // Where the plain attempt goes: the reserved port when loopback is open.
-            let egress_target = if allow_loopback {
-                probe::blocked_loopback_target().to_string()
-            } else {
-                target.clone()
-            };
-            // Write-restricted: the runner launches `probe egress` as a
-            // lockdown child, so the connects are made under the child token.
-            let cmd = if write_restricted_token {
-                // A root with no capability SID fails the verify — never
-                // a probe under a shorter list.
-                let capability_sids = srt_win::persist::capability_sids_for(&write_root)
-                    .context("wfp verify --write-root")?;
-                let exe = std::env::current_exe().context("current_exe")?;
-                let exe = exe
-                    .to_str()
-                    .ok_or_else(|| anyhow!("current_exe is not UTF-8"))?;
-                let mut argv = vec![
-                    exe.to_owned(),
-                    SRT_WIN_DISPATCH_ARG1.to_owned(),
-                    "probe".to_owned(),
-                    "egress".to_owned(),
-                    "--target".to_owned(),
-                    target.clone(),
-                ];
-                if let Some(a) = &anonymous_target {
-                    argv.extend(["--anonymous-target".to_owned(), a.clone()]);
-                }
-                if anonymous_egress {
-                    argv.push("--anonymous-egress".to_owned());
-                }
-                if allow_loopback {
-                    argv.push("--allow-loopback".to_owned());
-                }
-                runner::RunnerCmd::Exec(runner::RunnerSpec {
-                    broker_sid: Some(srt_win::sid::current_user_sid()?),
-                    argv,
-                    env_overlay: Vec::new(),
-                    write_restricted_token: true,
-                    capability_sids,
-                })
-            } else {
-                runner::RunnerCmd::ProbeEgress {
-                    target: target.clone(),
-                    anonymous_target: anonymous_target.clone(),
-                    anonymous_egress,
-                    allow_loopback,
-                }
-            };
-            let code = logon::spawn_runner(&cred.user, &cred.pw, &sb_sid, None, &cmd, false, None)
-                .map_err(exit_if_seclogon_disabled)
-                .context("spawn runner for egress probe")?;
-            let Some(report) = probe::Report::decode(code) else {
-                // Not a report: exit 1 is the runner's own `Err` path, and
-                // anything else is an unmapped runner state.
-                finish(
-                    json!({
-                        "egress_probe": "error",
-                        "anonymous_probe": "error",
-                        "anonymous_loopback_probe": "error",
-                        "deny_only_probe": "error",
-                        "low_integrity_probe": "error",
-                        "low_integrity_loopback_probe": "error",
-                        "untrusted_integrity_probe": "error",
-                        "untrusted_integrity_loopback_probe": "error",
-                        "open_loopback_probe": "error",
-                        "target": target,
-                        "egress_target": egress_target,
-                        "anonymous_target": anonymous_target,
-                        "allow_loopback": allow_loopback,
-                        "residuals": [],
-                        "runner_exit": code,
-                    }),
-                    1,
-                );
-            };
-            let verdict = probe::verdict(&report, allow_loopback);
-            for residual in &verdict.residuals {
-                eprintln!(
-                    "srt-win: warning: wfp verify: residual '{residual}': {}",
-                    match *residual {
-                        probe::RESIDUAL_ANONYMOUS_EGRESS =>
-                            "a connect to an off-loopback destination made \
-                             while impersonating the anonymous token is not \
-                             blocked: no filter is keyed on that token \
-                             (see the per-ordering lines above)",
-                        probe::RESIDUAL_ANONYMOUS_LOOPBACK =>
-                            "a connect to a loopback destination made while \
-                             impersonating the anonymous token is not blocked \
-                             (see the per-ordering lines above)",
-                        probe::RESIDUAL_LOWERED_INTEGRITY_UNPROBED =>
-                            "a lowered-integrity copy of the sandbox token \
-                             could not be set up, so no connect under it was \
-                             observed (see the per-ordering lines above)",
-                        _ =>
-                            "a connect made under a copy of the sandbox token \
-                             whose user SID is deny-only is not blocked \
-                             (see the per-ordering lines above)",
-                    },
-                );
-            }
-            let mut doc = json!({
-                "egress_probe": report.plain.label(),
-                "anonymous_probe": report.anonymous.label(),
-                "anonymous_loopback_probe": report.anonymous_loopback.label(),
-                "deny_only_probe": report.deny_only.label(),
-                "low_integrity_probe": report.low_integrity.label(),
-                "low_integrity_loopback_probe": report.low_integrity_loopback.label(),
-                "untrusted_integrity_probe": report.untrusted_integrity.label(),
-                "untrusted_integrity_loopback_probe":
-                    report.untrusted_integrity_loopback.label(),
-                "open_loopback_probe": report.open_loopback.label(),
-                "target": target,
-                "egress_target": egress_target,
-                "anonymous_target": anonymous_target,
-                "allow_loopback": allow_loopback,
-                "residuals": verdict.residuals,
-                "runner_exit": code,
-            });
-            if write_restricted_token {
-                doc["write_restricted_token"] = json!(true);
-            }
-            // Loopback is open: whatever the probes say about direct
-            // egress, say what else is reachable.
-            if allow_loopback {
-                let notice = wfp::open_loopback_notice();
-                eprintln!("srt-win: warning: wfp verify: {notice}");
-                doc["loopback_notice"] = json!(notice);
-            }
-            // Recorded open, yet the connect to the loopback listener was
-            // blocked: the filters in place are not the recorded ones.
-            if verdict.exit == probe::EXIT_LOOPBACK_MISMATCH {
-                let hint = wfp::loopback_closed_hint();
-                eprintln!("srt-win: error: wfp verify: {hint}");
-                doc["allow_loopback_mismatch"] = json!(true);
-                doc["hint"] = json!(hint);
-            }
-            finish(doc, verdict.exit);
         }
         Cmd::Wfp {
             sub: WfpCmd::Uninstall { sublayer_guid },
@@ -2081,7 +2595,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     sandbox_user_sid,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "acl stamp")?;
             // Deny is an additive DENY ACE for the sandbox user
             // (plus parent-FDC DENY) — same lifecycle as
             // `acl grant`, no PROTECTED rewrite.
@@ -2164,181 +2678,21 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     allow_profile_exclusion,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
-            use srt_win::{acl, persist, state_db};
-            let holder = state_db::HolderPid(holder_pid);
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "acl grant")?;
             let mut buf = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).context("read stdin")?;
-            // Kept grants are made only on an install of this build's setup
-            // version; checked before the session database is opened.
-            if persistent && let Err(e) = srt_win::install::require_current_setup() {
-                eprintln!("srt-win: error: acl grant --persistent: {e:#}");
-                std::process::exit(15);
-            }
-            let input: AclGrantInput =
+            let input =
                 serde_json::from_str(&buf).context("parse stdin JSON {read:[…], write:[…]}")?;
-            if !persistent && !input.create.is_empty() {
-                return Err(anyhow!("allowCreate needs --persistent"));
-            }
-            let has_denies = !input.deny_read.is_empty() || !input.deny_write.is_empty();
-            if has_denies && !persistent {
-                return Err(anyhow!(
-                    "acl grant: denyRead/denyWrite are read only with --persistent; \
-                     use `acl stamp`"
-                ));
-            }
-            let ((at, witnesses, failed, kept), report) =
-                state_db::with_grant_lock(holder, persistent, |db| {
-                    let mut at = canonicalize_ace_targets(
-                        db,
-                        "grant",
-                        &[
-                            (&input.read, acl::SbAce::Grant(acl::GrantMask::ReadOnly)),
-                            (&input.write, acl::SbAce::Grant(acl::GrantMask::Modify)),
-                        ],
-                        &[],
-                    )?;
-                    for (name, target) in &input.read_spellings {
-                        if !input.read.contains(target) {
-                            return Err(anyhow!("unlisted read target '{target}' for '{name}'"));
-                        }
-                        db.check_read_alias(name, target)?;
-                    }
-                    // At every session start, for every path, kept roots included:
-                    // no grant may reach what the profile read grant excludes.
-                    let mut grants: Vec<(String, bool)> = at
-                        .targets
-                        .iter()
-                        .filter_map(|(p, a)| match a {
-                            acl::SbAce::Grant(m) => Some((p.clone(), *m == acl::GrantMask::Modify)),
-                            _ => None,
-                        })
-                        .collect();
-                    let create = srt_win::create::canonical_roots(&input.create)?;
-                    grants.extend(create.iter().map(|p| (p.clone(), true)));
-                    srt_win::profile::check_session_grants(&grants, &allow_profile_exclusion)?;
-                    if !persistent {
-                        // These grants are for the ordinary token.
-                        let paths: Vec<String> =
-                            at.targets.iter().map(|(p, _)| p.clone()).collect();
-                        persist::clear_for_unrestricted_grant(db, &paths)?;
-                        for (p, e) in &at.bad_inputs {
-                            eprintln!("srt-win: skipped: '{p}': {e}");
-                        }
-                        db.grant_ancestors(&grants, &sandbox_user_sid)?;
-                        let (w, f) = db.apply_aces(&sandbox_user_sid, &at.targets)?;
-                        // A session exists from here: recorded, so that the profile
-                        // grant is not made or removed beside it.
-                        db.hold_kept(&[], Some(state_db::KEPT_PROFILE_PATH))?;
-                        return Ok((at, w, f, None));
-                    }
-                    let ids = persist::Ids::load()?;
-                    if ids.sandbox_user_sid.as_deref() != Some(sandbox_user_sid.as_str()) {
-                        return Err(anyhow!(
-                            "--sandbox-user-sid {sandbox_user_sid} is not the installed \
-                             sandbox user"
-                        ));
-                    }
-                    let modify = acl::SbAce::Grant(acl::GrantMask::Modify);
-                    let mut roots: Vec<String> = at
-                        .targets
-                        .iter()
-                        .filter(|(_, a)| *a == modify)
-                        .map(|(p, _)| p.clone())
-                        .collect();
-                    // A read deny is not carried onto a recorded profile path
-                    // that this same call allows more specifically.
-                    let allowed: Vec<String> = grants.iter().map(|(p, _)| p.clone()).collect();
-                    let denies = canonicalize_ace_targets(
-                        db,
-                        "deny",
-                        &[
-                            (&input.deny_read, acl::SbAce::Deny(acl::DenyMask::ReadDeny)),
-                            (
-                                &input.deny_write,
-                                acl::SbAce::Deny(acl::DenyMask::WriteDeny),
-                            ),
-                        ],
-                        &allowed,
-                    )?;
-                    at.bad_inputs.extend(denies.bad_inputs);
-                    for (p, e) in &at.bad_inputs {
-                        eprintln!("srt-win: skipped: '{p}': {e}");
-                    }
-                    let (kept, per_session_denies) =
-                        persist::apply(db, &ids, &roots, &create, &denies.targets)?;
-                    db.grant_ancestors(&grants, &sandbox_user_sid)?;
-                    // The session row is taken whether or not a profile
-                    // grant is recorded: none is made or changed beside it.
-                    srt_win::create::grant(db, &ids, &create)?;
-                    roots.extend(create);
-                    db.hold_kept(&roots, Some(state_db::KEPT_PROFILE_PATH))?;
-                    // Per session, for the sandbox user SID: the read
-                    // grants, and the denies under no persistent root.
-                    let mut rest: Vec<(String, acl::SbAce)> = at
-                        .targets
-                        .iter()
-                        .filter(|(_, a)| *a != modify)
-                        .cloned()
-                        .collect();
-                    rest.extend(per_session_denies);
-                    // Plus, for this session only, a read deny on each recorded
-                    // profile path those denies cover; never kept with a root.
-                    let (w, f) =
-                        db.apply_aces_and(&sandbox_user_sid, &rest, &denies.also_read_deny)?;
-                    at.targets.extend(denies.targets);
-                    Ok((at, w, f, Some(kept)))
-                })?;
-            let AceTargets {
-                targets,
-                bad_inputs,
-                ..
-            } = at;
-            let fresh = witnesses.iter().filter(|w| !w.already).count();
-            if let Some(k) = kept {
-                println!("{}", serde_json::json!({"warnings":k.warnings}));
-                // `DACL write(s)` counts tree walks: 0 once every root is
-                // granted. Object-only writes are counted apart.
-                eprintln!(
-                    "srt-win: acl grant (persistent) — {} root(s): {} DACL write(s), \
-                     {} path(s) unchanged, {} written without a walk of the tree",
-                    k.roots, k.writes, k.unchanged, k.local_writes,
-                );
-            }
-            eprintln!(
-                "srt-win: acl grant — {} path(s) ({} fresh, {} \
-                 already held{}{}); recovery pruned {} dead \
-                 broker(s), revoked {} orphan ACE(s)",
-                targets.len(),
-                fresh,
-                witnesses.len() - fresh,
-                if !bad_inputs.is_empty() {
-                    format!(", {} skipped", bad_inputs.len())
-                } else {
-                    String::new()
-                },
-                if failed > 0 {
-                    format!(", {failed} FAILED — rolled back")
-                } else {
-                    String::new()
-                },
-                report.dead_brokers,
-                report.aces_revoked,
-            );
-            if failed > 0 {
-                return Err(anyhow!(
-                    "{failed} of {} path(s) could not be granted; \
-                     batch rolled back",
-                    targets.len(),
-                ));
-            }
-            if !bad_inputs.is_empty() {
-                eprintln!(
-                    "srt-win: {} input path(s) skipped (see above); \
-                     exiting 2 (partial)",
-                    bad_inputs.len()
-                );
-                std::process::exit(2);
+            let code = grant_acl(
+                holder_pid,
+                None,
+                sandbox_user_sid,
+                persistent,
+                allow_profile_exclusion,
+                input,
+            )?;
+            if code != 0 {
+                std::process::exit(code);
             }
         }
         Cmd::Acl {
@@ -2353,7 +2707,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     roots,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "acl forget")?;
             use srt_win::{path_id, persist, state_db};
             if !drop_pending.is_empty() {
                 let holder = state_db::HolderPid(std::process::id());
@@ -2482,6 +2836,20 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         }
         Cmd::Acl {
             sub:
+                AclCmd::Release {
+                    idle,
+                    holder_pid,
+                    sandbox_user_sid,
+                    after_start,
+                },
+        } => {
+            if let Some(pid) = after_start {
+                wait_for_start(pid)?;
+            }
+            release_acl(idle, holder_pid, &sandbox_user_sid, Release::Session, true)?;
+        }
+        Cmd::Acl {
+            sub:
                 AclCmd::Revoke {
                     idle,
                     holder_pid,
@@ -2489,54 +2857,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     json,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
-            use srt_win::state_db;
-            let holder = state_db::HolderPid(holder_pid);
-            let ((entries, failed), report) = state_db::with_init_lock(holder, false, |db| {
-                // The session is ending: it no longer runs on the
-                // kept grants either.
-                let result = db.release_aces(&sandbox_user_sid, state_db::KIND_GRANT)?;
-                db.release_kept()?;
-                Ok(result)
-            })?;
-            // Grants whose ACE may still be on disk (rows kept).
-            let pending: Vec<&str> = entries
-                .iter()
-                .filter(|(_, r)| r.is_pending())
-                .map(|(p, _)| p.as_str())
-                .collect();
-            eprintln!(
-                "srt-win: acl revoke — {} path(s){}; recovery \
-                 revoked {} orphan grant(s)",
-                entries.len(),
-                if pending.is_empty() {
-                    String::new()
-                } else {
-                    format!(", {} NOT RELEASED (ACE left in place)", pending.len())
-                },
-                report.aces_revoked,
-            );
-            if json {
-                let out: Vec<AceReleaseEntry> = entries
-                    .iter()
-                    .map(|(p, r)| AceReleaseEntry {
-                        pending: r.is_pending(),
-                        path: p.clone(),
-                        status: r.as_str(),
-                    })
-                    .collect();
-                serde_json::to_writer(std::io::stdout(), &out)
-                    .context("write --json revoke result")?;
-                println!();
-            }
-            if failed > 0 || !pending.is_empty() {
-                return Err(anyhow!(
-                    "acl revoke: {} grant(s) could not be released \
-                     and may still be on disk (rows kept for retry): {}",
-                    pending.len(),
-                    quoted_list(&pending),
-                ));
-            }
+            release_acl(idle, holder_pid, &sandbox_user_sid, Release::Grants, json)?;
         }
         Cmd::Acl {
             sub:
@@ -2547,60 +2868,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     json,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
-            // Restore = release the holder's DENY ACEs (target +
-            // parent-FDC) via walk-and-filter.
-            use srt_win::state_db;
-            let holder = state_db::HolderPid(holder_pid);
-            let ((entries, failed), report) = state_db::with_init_lock(holder, false, |db| {
-                db.release_aces(&sandbox_user_sid, state_db::KIND_DENY)
-            })?;
-            // Denies whose ACE is still on disk (rows kept).
-            let kept = entries.iter().filter(|(_, r)| r.is_pending()).count();
-            let grant_pending = entries
-                .iter()
-                .any(|(_, r)| *r == state_db::AceRelease::GrantPending);
-            eprintln!(
-                "srt-win: acl restore (deny-ace) — {} ACE(s){}; \
-                 recovery revoked {} orphan ACE(s)",
-                entries.len(),
-                if kept > 0 {
-                    format!(", {kept} NOT RELEASED (ACE left in place)")
-                } else {
-                    String::new()
-                },
-                report.aces_revoked,
-            );
-            if json {
-                let out: Vec<AceReleaseEntry> = entries
-                    .iter()
-                    .map(|(p, r)| AceReleaseEntry {
-                        pending: r.is_pending(),
-                        path: p.clone(),
-                        status: r.as_str(),
-                    })
-                    .collect();
-                serde_json::to_writer(std::io::stdout(), &out)
-                    .context("write --json restore result")?;
-                println!();
-            }
-            if grant_pending {
-                return Err(anyhow!(
-                    "acl restore: refused — the holder still has a grant \
-                     recorded; run `acl revoke` first (deny ACEs kept)"
-                ));
-            }
-            if failed > 0 || kept > 0 {
-                return Err(anyhow!(
-                    "acl restore: {kept} path(s) could not be \
-                     restored (ACE left, fail-closed)"
-                ));
-            }
+            release_acl(idle, holder_pid, &sandbox_user_sid, Release::Denies, json)?;
         }
         Cmd::Acl {
             sub: AclCmd::Recover { idle, force, json },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "acl recover")?;
             use srt_win::state_db;
             // recover only runs crash-recovery (holder-agnostic);
             // the holder PID is irrelevant, pass our own.
@@ -2661,7 +2934,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     test_profile,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "profile grant")?;
             use srt_win::{persist, profile, state_db};
             #[cfg(not(feature = "test-hooks"))]
             let test_profile: Option<String> = None;
@@ -2768,7 +3041,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     budget_ms,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "profile retry-stale")?;
             use srt_win::{persist, profile, state_db};
             if let Err(e) = srt_win::install::require_current_setup() {
                 eprintln!("srt-win: error: profile retry-stale: {e:#}");
@@ -2805,7 +3078,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     unless_held_by_others,
                 },
         } => {
-            let _watch = srt_win::permission_idle::watch(idle.idle_timeout_ms)?;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "profile forget")?;
             use srt_win::{persist, profile, state_db};
             let ids = persist::Ids::load()?;
             // As the grant, except that the session that asks is not counted.
@@ -2851,31 +3124,16 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         Cmd::Profile {
             sub:
                 ProfileCmd::Status {
+                    idle,
                     paths,
                     #[cfg(feature = "test-hooks")]
                     test_profile,
                 },
         } => {
-            use srt_win::{persist, profile};
             #[cfg(not(feature = "test-hooks"))]
-            let test_profile: Option<String> = None;
-            #[cfg(feature = "test-hooks")]
-            let test_profile = test_profile.or_else(test_profile_from_env);
-            // While a grant or forget runs the record is half-written by
-            // design: not to be read as a run that was killed.
-            let mut status = if srt_win::state_db::profile_operation_running() {
-                json!({ "state": "in_progress" })
-            } else {
-                profile::status_json(
-                    persist::MARKER_KEY,
-                    profile::Layout::resolve(test_profile.as_deref()),
-                    paths,
-                )
-            };
-            // Whatever the state: what this build does, by name.
-            if let Some(o) = status.as_object_mut() {
-                o.insert("capabilities".to_owned(), json!(profile::CAPABILITIES));
-            }
+            let test_profile = None;
+            let _watch = permission_idle::watch(idle.idle_timeout_ms, "profile status")?;
+            let status = profile_status_json(paths, test_profile);
             println!("{status}");
         }
 
@@ -3159,7 +3417,6 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     write_restricted_token,
                     capability_sids,
                 }),
-                quiet,
                 session.as_ref().map(|(h, _)| h.raw()),
             ) {
                 Ok(c) => c,
@@ -3558,6 +3815,61 @@ fn maybe_self_elevate(args: &[OsString]) -> anyhow::Result<Option<i32>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn session_restore_requires_a_complete_revoke() {
+        for complete in [false, true] {
+            let mut calls = Vec::new();
+            let result = Release::Session.run(|name, _| {
+                calls.push(name.to_owned());
+                anyhow::ensure!(complete, "pending grant");
+                Ok(())
+            });
+            if complete {
+                result.unwrap();
+                assert_eq!(calls, ["revoke", "restore"]);
+            } else {
+                assert_eq!(calls, ["revoke"]);
+                assert_eq!(
+                    format!("{:#}", result.unwrap_err()),
+                    "acl revoke: pending grant"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn startup_requires_a_probe_and_uses_the_permission_idle_limit() {
+        let cli = Cli::try_parse_from([
+            "srt-win",
+            "start",
+            "--holder-pid",
+            "123",
+            "--idle-timeout-ms",
+            "750",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Start {
+                holder_pid: 123,
+                idle: PermissionOptions {
+                    idle_timeout_ms: 750
+                },
+                ..
+            }
+        ));
+        let mut request = serde_json::json!({
+            "grant":{"read":[],"write":["work"],"create":["new"]},
+            "sandboxUserSid":"S-1-5-21-1", "allowProfileExclusions":[],
+            "allowLoopback":false
+        });
+        assert!(serde_json::from_value::<StartRequest>(request.clone()).is_err());
+        request["target"] = serde_json::json!("127.0.0.1:65535");
+        let req: StartRequest = serde_json::from_value(request).unwrap();
+        assert_eq!(req.grant.write, ["work"]);
+        assert_eq!(req.grant.create, ["new"]);
+    }
+
     /// `run_from_args` strips the `argv[1]` sentinel before clap so
     /// the same argv shape works whether the embedder's dispatcher
     /// or the standalone `srt-win.exe` is the entry. The CPWLW /
@@ -3585,7 +3897,7 @@ mod tests {
         assert!(matches!(
             with.cmd,
             Cmd::User {
-                sub: UserCmd::Status
+                sub: UserCmd::Status(_)
             }
         ));
         // Standalone shape: no sentinel.
@@ -3594,7 +3906,7 @@ mod tests {
         assert!(matches!(
             without.cmd,
             Cmd::User {
-                sub: UserCmd::Status
+                sub: UserCmd::Status(_)
             }
         ));
         // The sentinel is NOT a clap flag — without the strip, it
@@ -3635,7 +3947,8 @@ mod tests {
         assert!(matches!(
             bare.cmd,
             Cmd::Status {
-                sublayer_guid: None
+                sublayer_guid: None,
+                ..
             }
         ));
         let with_sl = Cli::try_parse_from([
@@ -3648,7 +3961,8 @@ mod tests {
         assert!(matches!(
             with_sl.cmd,
             Cmd::Status {
-                sublayer_guid: Some(_)
+                sublayer_guid: Some(_),
+                ..
             }
         ));
     }

@@ -31,9 +31,9 @@ use serde::Serialize;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_DIRECTORY, ERROR_LOGON_FAILURE, ERROR_NOT_SUPPORTED, ERROR_PIPE_BUSY,
-    ERROR_SERVICE_DISABLED, ERROR_SERVICE_DOES_NOT_EXIST, GENERIC_READ, HANDLE,
-    HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation, WAIT_OBJECT_0,
+    CloseHandle, ERROR_DIRECTORY, ERROR_LOGON_FAILURE, ERROR_PIPE_BUSY, ERROR_SERVICE_DISABLED,
+    ERROR_SERVICE_DOES_NOT_EXIST, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS,
+    SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -53,9 +53,9 @@ use windows::Win32::System::Services::{
     SERVICE_STATUS_CURRENT_STATE,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithLogonW,
-    GetExitCodeProcess, INFINITE, LOGON_WITH_PROFILE, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOW, WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithLogonW, GetExitCodeProcess,
+    INFINITE, LOGON_WITH_PROFILE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -450,7 +450,6 @@ pub fn spawn_runner(
     sb_sid: &str,
     cwd: Option<&str>,
     cmd: &crate::runner::RunnerCmd,
-    quiet: bool,
     holder: Option<HANDLE>,
 ) -> Result<u32> {
     // Mapped/network-drive cwd pre-check: `DRIVE_REMOTE` on the
@@ -497,19 +496,20 @@ pub fn spawn_runner(
     ));
     let user_w = wstr(username);
     let domain_w = wstr(".");
-    let mut pw_w = wstr(password);
     let cwd_w = cwd.map(wstr);
 
-    // Broker→runner kill-on-close Job: broker dies → runner dies →
-    // runner's Job → child dies. The assign succeeds on current
-    // Windows (rc=0, live-probed 2026-07-16); if a future seclogon
-    // job refused nesting (ERROR_NOT_SUPPORTED), the always-armed
-    // `SpawnedChild` guard below is the fallback.
+    // No command reaches the runner until the kill-on-close job owns it.
     // `breakaway_ok = true`: the runner's child must break away
     // past the inherited [seclogon, broker] job stack onto the
     // runner's own Job, which requires every containing job to
     // allow it.
     let job = Job::new(true).context("broker→runner job")?;
+
+    // The runner starts immediately on our isolated desktop. Prepare
+    // its window station and named object directory before logging on.
+    // Both grants last for this logon session, shared with concurrent execs.
+    grant_sandbox_on_winsta(sb_sid)?;
+    grant_sandbox_on_session_bno(sb_sid)?;
 
     let mut si: STARTUPINFOW = unsafe { zeroed() };
     si.cb = size_of::<STARTUPINFOW>() as u32;
@@ -526,6 +526,8 @@ pub fn spawn_runner(
     // the new logon, and nothing else. So no
     // `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` is needed (or possible —
     // there's no `STARTUPINFOEX` overload).
+    let mut pw_w = wstr(password);
+    crate::permission_idle::logon();
     let r = unsafe {
         CreateProcessWithLogonW(
             PCWSTR(user_w.as_ptr()),
@@ -534,7 +536,7 @@ pub fn spawn_runner(
             LOGON_WITH_PROFILE,
             PCWSTR(exe_w.as_ptr()),
             Some(PWSTR(cmdline_w.as_mut_ptr())),
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
             // `NULL` → seclogon builds the sandbox user's profile
             // env (with `LOGON_WITH_PROFILE`). The broker's PATH
             // and proxy vars travel via the spec's env_overlay.
@@ -584,70 +586,18 @@ pub fn spawn_runner(
              Secondary Logon service (seclogon) is running."
         ));
     }
-    if dbg {
-        eprintln!(
-            "srt-win: spawn_runner: CPWLW ok pid={} (suspended)",
-            pi.dwProcessId
-        );
-    }
-    // Runner exists, suspended. The guard is never defused: its
-    // `Drop` `TerminateProcess`es the runner on every in-process
-    // exit — `?`/panic reap directly; on normal return the runner
-    // has already exited and the terminate is a no-op on the held
-    // handle. It cannot cover an external kill of the broker —
-    // that is the Job's role; if a build ever regresses the assign
-    // above, elevated `taskkill /F /FI "USERNAME eq theora-sandbox"`
-    // is the operator fallback (admins hold SeDebugPrivilege and
-    // BA is in every sandbox process's DACL — the by-user-filter
-    // denial is non-elevated-only). Declared after `job` so it
-    // drops first: terminate before job-close.
+    // Before assignment the runner can only read its framed command.
+    // We alone own the write end: if we die here, even before logon
+    // returns, the read fails at EOF and the runner exits on its own.
+    // After assignment the job covers broker death, including a partial
+    // write. Never send the command if assignment failed.
     let child = SpawnedChild::new(pi);
-
-    // Grant `theora-sandbox` on the broker's `WinSta0` (with a non-NULL
-    // `lpDesktop`, seclogon skips its station auto-grant for the new
-    // logon, so the runner can't attach without this) and on the
-    // session `BaseNamedObjects` directory (so the lockdown child —
-    // whose logon SIDs are deny-only — can still create the
-    // named-object subdirectory msys2/cygwin needs). Both persist for
-    // the broker's logon session: revoking on drop would race against
-    // a concurrent `srt-win exec`. See `winsta.rs`.
-    grant_sandbox_on_winsta(sb_sid)?;
-    grant_sandbox_on_session_bno(sb_sid)?;
+    crate::permission_idle::runner(child.process())?;
+    job.assign(child.process())
+        .context("assign runner to job")?;
     if dbg {
-        eprintln!("srt-win: spawn_runner: WinSta0 + BNO grants applied");
+        diagnostic!("srt-win: spawn_runner: runner assigned; writing spec");
     }
-
-    // Assign before resuming so there is no window where broker
-    // death orphans it. ERROR_NOT_SUPPORTED (seclogon's job won't
-    // nest) → log + continue; any OTHER error → propagate (the guard
-    // terminates the suspended runner).
-    if let Err(e) = job.assign(child.process()) {
-        if e.root_cause()
-            .downcast_ref::<windows::core::Error>()
-            .map(|we| we.code() == ERROR_NOT_SUPPORTED.to_hresult())
-            .unwrap_or(false)
-        {
-            if !quiet {
-                eprintln!(
-                    "srt-win: broker→runner Job assign not supported \
-                     (seclogon job); relying on runner→child Job for \
-                     kill-chain"
-                );
-            }
-        } else {
-            return Err(e.context("assign runner to job"));
-        }
-    }
-    if unsafe { ResumeThread(child.thread()) } == u32::MAX {
-        return Err(anyhow!(
-            "ResumeThread(runner): {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    if dbg {
-        eprintln!("srt-win: spawn_runner: runner resumed; writing spec");
-    }
-    // No `child.defuse()` — the guard stays armed (see its decl).
 
     // Close the runner-side pipe ends in the broker so the pumps
     // see EOF when the runner exits.
@@ -745,7 +695,7 @@ fn wait_for_child_or_holder(child: HANDLE, holder: Option<HANDLE>) -> Ended {
     let Some(holder) = holder else {
         let rc = unsafe { WaitForSingleObject(child, INFINITE) };
         if rc != WAIT_OBJECT_0 {
-            eprintln!("srt-win: WaitForSingleObject(runner) returned 0x{:x}", rc.0);
+            diagnostic!("srt-win: WaitForSingleObject(runner) returned 0x{:x}", rc.0);
         }
         return Ended::Child;
     };

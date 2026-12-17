@@ -371,16 +371,27 @@ const PROFILE_BUSY_AFTER_MS: u64 = 3_000;
 impl InitMutex {
     fn acquire() -> Result<Self> {
         use std::os::windows::fs::FileExt;
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Storage::FileSystem::{
-            LOCK_FILE_FLAGS, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-        };
-        use windows::Win32::System::IO::OVERLAPPED;
+        let file = Self::open_file()?;
+        Self::wait_for_lock(&file)?;
+        let watch = crate::permission_idle::watch(
+            crate::permission_idle::DEFAULT_MS,
+            "permission lock holder",
+        )?;
+        // Clear the profile marker a killed holder may have left behind.
+        file.seek_write(&[b'\n'; LOCK_WORD_LEN], LOCK_WORD_AT)
+            .context("clear the init lock's word")?;
+        Ok(Self {
+            file,
+            _watch: watch,
+        })
+    }
+
+    fn open_file() -> Result<std::fs::File> {
         let dir = session_store_dir()?;
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create_dir_all {}", dir.display()))?;
         let path = lock_file_path()?;
-        let file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -388,7 +399,15 @@ impl InitMutex {
             // bytes at `LOCK_WORD_AT` the holder's word.
             .truncate(false)
             .open(&path)
-            .with_context(|| format!("open init-lock file {}", path.display()))?;
+            .with_context(|| format!("open init-lock file {}", path.display()))
+    }
+
+    fn wait_for_lock(file: &std::fs::File) -> Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Storage::FileSystem::{
+            LOCK_FILE_FLAGS, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows::Win32::System::IO::OVERLAPPED;
         const POLL_MS: u64 = 100;
         let started = std::time::Instant::now();
         // A full profile operation marks the file only after recovery and
@@ -415,20 +434,12 @@ impl InitMutex {
                 // Held. After the short wait: if it is held for the walk
                 // of a profile, say so now.
                 if started.elapsed() >= std::time::Duration::from_millis(PROFILE_BUSY_AFTER_MS)
-                    && word_says_profile_operation(&file)
+                    && word_says_profile_operation(file)
                 {
                     return Err(anyhow::Error::new(ProfileBusy));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
             }
-        })?;
-        let watch = crate::permission_idle::watch(crate::permission_idle::DEFAULT_MS)?;
-        // Clear the profile marker a killed holder may have left behind.
-        file.seek_write(&[b'\n'; LOCK_WORD_LEN], LOCK_WORD_AT)
-            .context("clear the init lock's word")?;
-        Ok(Self {
-            file,
-            _watch: watch,
         })
     }
 }
@@ -570,7 +581,7 @@ pub fn open_db() -> Result<Connection> {
                 // and the sandbox group is genuinely absent.
                 Ok(crate::sid::SidExistence::Mapped) => None,
                 _ => {
-                    eprintln!(
+                    diagnostic!(
                         "srt-win: WARNING: cannot resolve \
                          '{}' to add the state-dir DENY ACE \
                          ({e:#}); the broker-only allow set \
@@ -585,7 +596,7 @@ pub fn open_db() -> Result<Connection> {
         }
     };
     if let Err(e) = acl::stamp_dir_inheriting(dir_str, deny_sid.as_deref()) {
-        eprintln!(
+        diagnostic!(
             "srt-win: WARNING: failed to stamp state-DB dir {} \
              broker-only: {e:#}",
             dir.display()
@@ -716,7 +727,7 @@ fn open_ro_at(path: &std::path::Path) -> Result<Option<Connection>> {
     let ver: i64 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: state DB at {} is unreadable ({e}); treating \
                  as not provisioned. Re-run `srt-win install` to \
                  recreate it.",
@@ -727,7 +738,7 @@ fn open_ro_at(path: &std::path::Path) -> Result<Option<Connection>> {
     };
     if ver != schema_version {
         if ver != 0 {
-            eprintln!(
+            diagnostic!(
                 "srt-win: state DB at {} is at schema v{ver} \
                  (expected v{schema_version}); treating as not \
                  provisioned. Re-run `srt-win install` to migrate.",
@@ -811,7 +822,7 @@ pub(crate) fn open_db_at(
                 if let Ok(bc) = Connection::open(&bak) {
                     let _ = bc.execute("UPDATE sandbox_user SET cred = x''", []);
                 }
-                eprintln!(
+                diagnostic!(
                     "srt-win: state DB at schema v{ver} found, expected \
                      v{schema_version}; renamed to {} and created fresh. \
                      Re-run `srt-win install` (and `srt-win user \
@@ -1050,7 +1061,7 @@ impl Locked {
                 params![aside, pid],
             )
             .context("UPDATE ace_holders (set aside)")?;
-            eprintln!(
+            diagnostic!(
                 "srt-win: pid {pid} was reused; the holds of the earlier \
                  process are kept apart for recovery"
             );
@@ -1174,7 +1185,7 @@ impl Locked {
                         continue;
                     }
                     if let Err(e) = acl::open_to_write_dacl(&path) {
-                        eprintln!("srt-win: cannot grant traversal on '{path}': {e:#}");
+                        diagnostic!("srt-win: cannot grant traversal on '{path}': {e:#}");
                         continue;
                     }
                 }
@@ -1255,7 +1266,7 @@ impl Locked {
                     Ok(_) => continue,
                     Err(e) => format!("{e:#}"),
                 };
-                eprintln!(
+                diagnostic!(
                     "srt-win: WARNING: rollback {} '{}': {why}; \
                      ACE left in place",
                     w.ace.kind(),
@@ -1325,7 +1336,7 @@ impl Locked {
                     }
                     Err(e) if covered && path_id::is_not_found(&e) => false,
                     Err(e) => {
-                        eprintln!("srt-win: {} '{canon}': {e:#}", ace.kind());
+                        diagnostic!("srt-win: {} '{canon}': {e:#}", ace.kind());
                         failed += 1;
                         false
                     }
@@ -1584,7 +1595,7 @@ impl Locked {
         if !kinds.contains(&"grant") && !holds.is_empty() {
             let grants = self.my_ace_holds(Some(KIND_GRANT))?.len();
             if grants > 0 {
-                eprintln!(
+                diagnostic!(
                     "srt-win: deny release refused: holder {} still has \
                      {grants} grant(s) recorded; run `acl revoke` first",
                     self.holder_pid.0
@@ -1604,7 +1615,7 @@ impl Locked {
             match self.release_one_ace(canon, kind, sandbox_sid) {
                 Ok(r) => out.push((canon.clone(), r)),
                 Err(e) => {
-                    eprintln!(
+                    diagnostic!(
                         "srt-win: WARNING: release {kind} '{canon}': \
                          {e:#}; ACE left in place, rows kept for retry"
                     );
@@ -1935,7 +1946,7 @@ fn release_hold(
     let site = match (disk.gate)(canon, want_id) {
         IdGate::Match => Site::Here,
         IdGate::Unreadable => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: {kind} '{canon}': open failed; ACE left \
                  in place, rows kept for retry"
             );
@@ -1948,7 +1959,7 @@ fn release_hold(
             path_id::Located::Gone => Site::Gone,
             path_id::Located::Unknown if force => Site::Dropped,
             path_id::Located::Unknown | path_id::Located::VolumeAbsent => {
-                eprintln!(
+                diagnostic!(
                     "srt-win: grant '{canon}': not at its path and \
                      could not be located by file_id; ACE may \
                      still be on disk, rows kept for retry"
@@ -1990,7 +2001,7 @@ fn release_hold(
             }
         }
         Site::Moved(at) => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: grant '{canon}': file_id moved to '{at}'; \
                  revoking there"
             );
@@ -1998,14 +2009,14 @@ fn release_hold(
             AceRelease::Relocated { moved_to: at }
         }
         Site::Gone => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: grant '{canon}': path and file_id both \
                  gone; dropping row"
             );
             AceRelease::Gone
         }
         Site::Foreign => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: {kind} '{canon}': file_id mismatch — \
                  path substituted; not touching ACE on the \
                  foreign object (fail-closed)"
@@ -2013,7 +2024,7 @@ fn release_hold(
             AceRelease::Mismatch
         }
         Site::Dropped => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: acl recover --force: grant '{canon}' could not \
                  be located; its record is dropped and its ACE may still \
                  be on disk"
@@ -2039,7 +2050,7 @@ fn crash_recovery(conn: &Connection, force: bool) -> Result<RecoveryReport> {
     // Persistent-grant DACL writes that were started and not seen to
     // finish (they have no holder, so nothing above covers them).
     if let Err(e) = crate::create::retry_unheld(conn) {
-        eprintln!("srt-win: WARNING: {e:#}");
+        diagnostic!("srt-win: WARNING: {e:#}");
     }
     crate::persist::replay_pending(conn);
     Ok(report)
@@ -2074,7 +2085,7 @@ fn recover_one(
             true
         }
         Err(e) => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: WARNING: recover {kind} '{canon}': {e:#}; \
                  ACE left in place, rows kept for retry"
             );
@@ -2103,7 +2114,7 @@ fn recover_holds(
     if blocked {
         let kept = denies.count();
         if kept > 0 {
-            eprintln!(
+            diagnostic!(
                 "srt-win: WARNING: a grant{} could not be released; \
                  keeping {kept} deny row(s) until it can",
                 holder
@@ -2216,7 +2227,7 @@ fn identity_gate(path: &str, expect: FileId) -> IdGate {
             if path_id::is_not_found(&e) {
                 IdGate::Mismatch
             } else {
-                eprintln!("srt-win: '{path}': cannot read file_id ({e:#})");
+                diagnostic!("srt-win: '{path}': cannot read file_id ({e:#})");
                 IdGate::Unreadable
             }
         }
@@ -2386,20 +2397,38 @@ fn is_process_alive_by_opening(pid: u32, expected_create_filetime: i64) -> bool 
     }
 }
 
-/// Creation FILETIME (as i64) of an arbitrary PID. Opens the
-/// process for limited query; special-cases self to avoid needing
-/// OpenProcess rights on our own token.
+/// Pin the actual process for the entire startup, including time spent
+/// queued for the permission lock. A PID or creation time alone can
+/// still identify an exited process while another handle is open.
+pub(crate) fn open_holder(pid: u32) -> Result<crate::util::OwnedHandle> {
+    let h = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION
+                | windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    }
+    .with_context(|| format!("open session holder {pid}"))?;
+    Ok(crate::util::OwnedHandle(h))
+}
+
+pub(crate) fn require_live_holder(h: HANDLE) -> Result<()> {
+    match unsafe { WaitForSingleObject(h, 0) } {
+        windows::Win32::Foundation::WAIT_TIMEOUT => Ok(()),
+        WAIT_OBJECT_0 => bail!("session holder has exited"),
+        _ => Err(std::io::Error::last_os_error()).context("check session holder"),
+    }
+}
+
 fn pid_create_time(pid: u32) -> Result<i64> {
     if pid == std::process::id() {
         return process_create_time(unsafe { GetCurrentProcess() });
     }
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-        .with_context(|| format!("OpenProcess({pid}) for create-time"))?;
-    if h.is_invalid() {
-        bail!("OpenProcess({pid}) returned invalid handle");
-    }
-    let h = crate::util::OwnedHandle(h);
-    process_create_time(h.raw())
+    let h = open_holder(pid)?;
+    let time = process_create_time(h.raw())?;
+    require_live_holder(h.raw())?;
+    Ok(time)
 }
 
 /// FILETIME (100-ns since 1601-01-01) → i64 for storage.
@@ -2454,6 +2483,31 @@ mod tests {
     fn with_mem_db<R>(f: impl FnOnce(&mut Locked) -> R) -> R {
         let mut db = locked_for_tests();
         f(&mut db)
+    }
+
+    #[test]
+    fn an_exited_holder_with_an_open_handle_cannot_register() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let held = open_holder(pid).unwrap();
+        child.wait().unwrap();
+        assert!(process_create_time(held.raw()).is_ok());
+        assert!(require_live_holder(held.raw()).is_err());
+        with_mem_db(|db| {
+            db.holder_pid = HolderPid(pid);
+            let err = db.register_broker().unwrap_err();
+            assert!(format!("{err:#}").contains("holder has exited"));
+            let count: i64 = db
+                .conn
+                .query_row("SELECT COUNT(*) FROM brokers WHERE pid=?1", [pid], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0);
+        });
     }
 
     /// Regression: `register_broker` uses ON CONFLICT DO UPDATE,
@@ -2911,7 +2965,8 @@ mod tests {
             let mut input = std::io::stdin().lock();
             match std::env::var(ROLE).unwrap().as_str() {
                 "holder" => {
-                    let _watch = crate::permission_idle::watch(1_000).unwrap();
+                    let _watch =
+                        crate::permission_idle::watch(1_000, "permission lock holder").unwrap();
                     let _held = acquire_session_lock().unwrap();
                     println!("locked");
                     // The parent supplies work and closes the pipe, or
@@ -2923,9 +2978,16 @@ mod tests {
                     println!("ready");
                     let mut mode = [0];
                     input.read_exact(&mut mode).unwrap();
-                    let _watch = crate::permission_idle::watch(100).unwrap();
+                    // Test the exemption for lock contention only. Slow file
+                    // opens and reading the holder's output are ordinary I/O
+                    // and may legitimately outlast this short idle limit.
+                    let file = InitMutex::open_file().unwrap();
                     println!("waiting");
-                    let _held = acquire_session_lock().unwrap();
+                    {
+                        let _watch =
+                            crate::permission_idle::watch(100, "permission lock waiter").unwrap();
+                        InitMutex::wait_for_lock(&file).unwrap();
+                    }
                     if mode[0] == 1 {
                         assert_eq!(std::fs::read(path).unwrap(), WORK);
                     }
@@ -3002,7 +3064,11 @@ mod tests {
             }
             let status = holder.finish();
             assert_eq!(status.code(), Some(if active { 0 } else { 28 }));
-            assert!(waiter.finish().success());
+            let status = waiter.finish();
+            assert!(
+                status.success(),
+                "waiter exited with {status}, active={active}"
+            );
         }
     }
 

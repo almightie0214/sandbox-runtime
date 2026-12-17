@@ -113,7 +113,7 @@ impl Job {
         self.0
     }
 
-    /// Assign a (suspended) process to the job.
+    /// Assign a process before letting it run the requested command.
     pub fn assign(&self, proc: HANDLE) -> Result<()> {
         unsafe { AssignProcessToJobObject(self.0, proc).context("AssignProcessToJobObject") }
     }

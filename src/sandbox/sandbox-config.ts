@@ -1077,7 +1077,7 @@ export const SrtWinConfigSchema = z.object({
     .safe()
     .optional()
     .describe(
-      'Stop permission changes after this long without I/O progress. Defaults to 20 minutes.',
+      'Stop Windows session setup and permission commands after this long without I/O progress. Defaults to 20 minutes.',
     ),
   path: z
     .string()

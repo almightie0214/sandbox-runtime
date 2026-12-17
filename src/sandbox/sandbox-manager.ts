@@ -83,8 +83,8 @@ import {
   expandWindowsWriteGrants,
   expandWindowsReadGrants,
   rankWindowsFsAccess,
-  restoreWindowsAcl,
-  grantWindowsAclPersistent,
+  openWindowsStart,
+  grantAndVerifyWindowsSession,
   WINDOWS_INSTALL_COMMAND,
   windowsSetupVersionMismatch,
   windowsSrtWinOutdatedError,
@@ -99,10 +99,8 @@ import {
   retryWindowsProfileStale,
   windowsProfileGrantRefreshable,
   windowsProfileExclusionConflicts,
-  revokeWindowsAcl,
-  getWindowsSandboxUserStatusAsync,
+  releaseWindowsSession,
   ensurePersistentWindowsCa,
-  verifyWindowsWfpEgress,
   resolveSrtWin,
   WindowsSandboxError,
   type SrtWinSpawn,
@@ -221,27 +219,22 @@ let javaAgentJarPath: string | undefined
 // the sandbox child env, checked on every CONNECT/request — so a host process
 // dialing 127.0.0.1:<proxyPort> can't reach the filter callback.
 let proxyAuthToken: string | undefined
-// Windows: the config's resolved access set that was actually applied
-// at initialize(). `undefined` means no stamp/grant was applied
-// (gates running `acl restore`/`acl revoke` at reset()).
+// Only expose the applied set to wrap after the probe has passed.
 let windowsFsStampedSet: WindowsFsAccessSet | undefined
-// The sandbox user SID captured at initialize(). reset() uses this
-// so a config change between init and reset can't strand ACEs
-// under a different SID.
-let windowsFsSbUserSid: string | undefined
+// Release only after start has finished. A synchronous process exit
+// cannot await the JS promise, so the native helper enforces that order.
+let windowsSessionAcl:
+  | {
+      sandboxUserSid: string
+      srtWin: SrtWinSpawn
+      pendingPidOnExit?: () => number | undefined
+    }
+  | undefined
 // The RAW config inputs that produced `windowsFsStampedSet`.
 // updateConfig() compares these (not the resolved set) so it never
 // re-expands globs — see `sameWindowsStampSet`.
 let windowsFsRawInputs: ReturnType<typeof rawWindowsFsInputs> | undefined
-// `verifyWindowsWfpEgress()` is once per PROCESS (it spawns a
-// CreateProcessWithLogonW runner; first call may create the sandbox
-// user's profile). The WFP fence is install-scoped, not config- or
-// session-scoped — reset() does NOT clear this, so updateConfig()'s
-// reset+reinit and the test suite's per-test reset() don't re-verify.
-// Re-check if a reinstall changed the account or the proxy permit.
-let windowsWfpVerifiedFor: string | undefined
-// And the loopback mode (`network.allowLocalBinding`) it was run with: a
-// session configured with the other is checked, and refused, again.
+// Only the active session may wrap commands with this loopback mode.
 let windowsWfpVerifiedLoopback: boolean | undefined
 // The `srt-win` builds, by identity, that reported every capability the
 // library relies on. Only a yes is remembered.
@@ -472,6 +465,15 @@ function registerCleanup(): void {
   }
   const cleanupHandler = () => resetSession(report).catch(report)
   process.once('exit', () => {
+    // An orderly exit still owns the session. Wait for the detached
+    // helper to finish before releasing, even if its grant is queued.
+    if (windowsSessionAcl?.pendingPidOnExit) {
+      try {
+        releaseWindowsSessionAcls(windowsSessionAcl.pendingPidOnExit())
+      } catch (error) {
+        report(error)
+      }
+    }
     void cleanupHandler()
     // On 'exit' reset() gets as far as its first await, so what it takes out
     // of the temp directory later than that goes here. After it, because on
@@ -496,15 +498,13 @@ function registerCleanup(): void {
   cleanupRegistered = true
 }
 
-function releaseWindowsSessionAcls(
-  sandboxUserSid: string,
-  srtWin: SrtWinSpawn | undefined,
-): void {
-  const opts = { sandboxUserSid, srtWin }
+function releaseWindowsSessionAcls(afterStart?: number): void {
+  const opts = windowsSessionAcl
+  if (!opts) return
+  windowsSessionAcl = undefined
   // A grant may remain on disk after an incomplete revoke. The shared
   // account must keep its denies until every grant is released.
-  revokeWindowsAcl(opts)
-  for (const outcome of restoreWindowsAcl(opts)) {
+  for (const outcome of releaseWindowsSession(opts, afterStart)) {
     if (outcome.status === 'mismatch') {
       logForDebugging(
         `[Sandbox Windows] deny target replaced or gone: ${outcome.path}`,
@@ -1195,10 +1195,20 @@ async function initializeOnce(
       options,
     )
   } catch (error) {
-    // Here, not at reset() or 'exit': a step can fail before the clean-up is
-    // registered, and the next call makes a CA of its own.
-    if (mitmCA) disposeMitmCASync(mitmCA)
-    mitmCA = undefined
+    try {
+      if (getPlatform() === 'windows') {
+        config = undefined
+        clearWindowsSessionState()
+        releaseWindowsSessionAcls()
+      }
+    } catch (cleanup) {
+      throw withCleanupFailure(error, cleanup)
+    } finally {
+      // Release the session's read grant before removing its trust bundle,
+      // including when initialization failed before cleanup was registered.
+      if (mitmCA) disposeMitmCASync(mitmCA)
+      mitmCA = undefined
+    }
     throw error
   }
 }
@@ -1245,7 +1255,7 @@ async function initializeSteps(
   // After every await below: a reset() meanwhile means no session starts.
   const stopIfReset = (): void => {
     if (generation !== initializeGeneration) {
-      config = undefined
+      if (getPlatform() !== 'windows') config = undefined
       throw new Error('initialize() was cancelled by reset()')
     }
   }
@@ -1306,21 +1316,22 @@ async function initializeSteps(
       ? createMitmCA(tlsTerminate)
       : undefined
 
-  // Check dependencies
-  let installedPermit: readonly [number, number] | undefined
-  let checkedUser:
-    | Awaited<ReturnType<typeof getWindowsSandboxUserStatusAsync>>
-    | undefined
-  const deps = await checkDependenciesAsync(
-    undefined,
-    {
-      windowsMxcSdk: mxcSdk,
-    },
-    (user, permit) => {
-      checkedUser = user
-      installedPermit = permit
-    },
-  )
+  // This process lives only for the current startup. Early refusal closes
+  // its input without granting anything, including on reset or cancellation.
+  const common =
+    getPlatform() === 'windows' && !mxcSdk
+      ? checkDependenciesCommon()
+      : undefined
+  await using start =
+    common && 'windows' in common
+      ? await openWindowsStart(common.windows)
+      : undefined
+  const installedPermit = start?.permit
+  const deps =
+    start?.deps ??
+    (common && 'done' in common
+      ? common.done
+      : await checkDependenciesAsync(undefined, { windowsMxcSdk: mxcSdk }))
   stopIfReset()
   if (deps.errors.length > 0) {
     if (deps.reinstallRequired) {
@@ -1463,15 +1474,9 @@ async function initializeSteps(
     }
     logForDebugging(`[Sandbox Windows] using ${mxcSdk ? 'mxc' : 'srt-win'}`)
   }
-  if (getPlatform() === 'windows' && !windowsMxcState) {
-    // Resolve once (stats disk); captured module-level for wrap/reset.
-    srtWinSpawn = resolveSrtWin(runtimeConfig.windows?.srtWin)
-    const srtWin = srtWinSpawn
-    const u =
-      checkedUser ?? (await getWindowsSandboxUserStatusAsync({ srtWin }))
-    stopIfReset()
+  if (start) {
+    const { user: u, srtWin } = start
     if (!u.provisioned || !u.credPresent) {
-      config = undefined
       throw new WindowsSandboxError(
         'not_provisioned',
         `Windows sandbox user is not provisioned (user=` +
@@ -1484,7 +1489,6 @@ async function initializeSteps(
       runtimeConfig.filesystem.allowCreate?.length &&
       !u.capabilities.includes('allow-create')
     ) {
-      config = undefined
       throw windowsSrtWinOutdatedError('allow-create', 'filesystem.allowCreate')
     }
     // srt-win refuses to launch on an install of another setup
@@ -1495,7 +1499,6 @@ async function initializeSteps(
         runtimeConfig.windows?.wfpSublayerGuid,
     )
     if (staleSetup) {
-      config = undefined
       throw new WindowsSandboxError('reinstall_required', staleSetup)
     }
     // initialize() writes the profile read grant only to narrow one
@@ -1506,232 +1509,208 @@ async function initializeSteps(
     let profileExclusions: Parameters<
       typeof windowsProfileExclusionConflicts
     >[1] = { exclusions: [], ungrantedOnly: [] }
-    try {
-      // Required whether or not a profile grant is recorded.
-      const missing = missingWindowsSrtWinCapability(u.capabilities)
-      if (missing !== undefined) {
-        throw windowsSrtWinOutdatedError(missing, WINDOWS_CAPABILITIES_WHY)
-      }
-      windowsCapableSrtWin.add(windowsSrtWinIdentity(srtWin))
-      if (u.profileGrant) {
-        let grant = await getWindowsProfileReadStatusAsync({ srtWin })
-        stopIfReset()
-        let refreshed: WindowsProfileGrantResult | undefined
-        // Before this session is a holder of anything: the grant is
-        // written only while no session or command holds it. A run that
-        // does not finish throws; one that finishes with paths it could
-        // not revoke starts the session, and they are warned about.
-        if (windowsProfileGrantRefreshable(grant)) {
-          logForDebugging(
-            `[Sandbox Windows] refreshing the profile read grant ` +
-              `(${grant.state}${grant.reason ? `: ${grant.reason}` : ''})`,
-          )
-          windowsProfileGrantAbort = new AbortController()
-          try {
-            refreshed = await grantWindowsProfileRead({
-              srtWin,
-              signal: windowsProfileGrantAbort.signal,
-              onProgress: line => {
-                logForDebugging(`[Sandbox Windows] ${line}`)
-                // The host's code, called from a stream handler.
-                try {
-                  options?.onWindowsProfileGrantProgress?.(line)
-                } catch (e) {
-                  logForDebugging(
-                    `[Sandbox Windows] progress callback threw: ${e}`,
-                    { level: 'warn' },
-                  )
-                }
-              },
-            })
-          } catch (e) {
-            stopIfReset()
-            throw e
-          } finally {
-            windowsProfileGrantAbort = undefined
-          }
-          stopIfReset()
-          grant = await getWindowsProfileReadStatusAsync({ srtWin })
-        } else if (
-          grant.state === 'current' &&
-          (grant.staleAllow.length > 0 ||
-            grant.unprotected.some(u => u.entry !== undefined))
-        ) {
-          // A walk already started can outlast the budget for new work.
-          try {
-            const { cleared } = await retryWindowsProfileStale({
-              srtWin,
-            })
-            if (cleared > 0) {
-              grant = await getWindowsProfileReadStatusAsync({ srtWin })
-            }
-          } catch (e) {
-            logForDebugging(
-              `[Sandbox Windows] retrying stale profile entries: ${e}`,
-              { level: 'warn' },
-            )
-          }
-        }
-        stopIfReset()
-        windowsProfileReadRefresh = refreshed
-        if (grant.state !== 'none' && grant.state !== 'current') {
-          throw new WindowsSandboxError(
-            'profile_grant_outdated',
-            `The recorded read grant on your user profile cannot be used ` +
-              `(${grant.state}${grant.reason ? `: ${grant.reason}` : ''}). ` +
-              `Call grantWindowsProfileRead() (\`srt-win profile grant\`, ` +
-              `or \`${WINDOWS_INSTALL_COMMAND}\` again) as the ` +
-              `user who starts sessions to bring it up to date, or ` +
-              `forgetWindowsProfileRead() (\`srt-win profile forget\`) to ` +
-              `run without reading the profile. initialize() does neither ` +
-              `itself for a grant in this state.`,
-          )
-        }
-        if (grant.state === 'current') {
-          profileExclusions = grant
-          profileRead = 'granted'
-          windowsProfileReadWarnings = windowsProfileReadWarningsOf(grant)
-          for (const w of windowsProfileReadWarnings) {
-            logForDebugging(`[Sandbox Windows] ${w.message}`, { level: 'warn' })
-          }
-        }
-      }
-      // Stored once known: `absent` is never reported for a granted session.
-      windowsProfileRead = profileRead
-      if (profileRead === 'absent') {
+    // Required whether or not a profile grant is recorded.
+    const missing = missingWindowsSrtWinCapability(u.capabilities)
+    if (missing !== undefined) {
+      throw windowsSrtWinOutdatedError(missing, WINDOWS_CAPABILITIES_WHY)
+    }
+    const helperIdentity = windowsSrtWinIdentity(srtWin)
+    if (u.profileGrant) {
+      let grant = start.profile()
+      stopIfReset()
+      let refreshed: WindowsProfileGrantResult | undefined
+      // Before this session is a holder of anything: the grant is
+      // written only while no session or command holds it. A run that
+      // does not finish throws; one that finishes with paths it could
+      // not revoke starts the session, and they are warned about.
+      if (windowsProfileGrantRefreshable(grant)) {
         logForDebugging(
-          `[Sandbox Windows] no profile read grant: the user profile is ` +
-            `not readable to sandboxed commands in this session`,
+          `[Sandbox Windows] refreshing the profile read grant ` +
+            `(${grant.state}${grant.reason ? `: ${grant.reason}` : ''})`,
+        )
+        windowsProfileGrantAbort = new AbortController()
+        try {
+          refreshed = await grantWindowsProfileRead({
+            srtWin,
+            signal: windowsProfileGrantAbort.signal,
+            onProgress: line => {
+              logForDebugging(`[Sandbox Windows] ${line}`)
+              // The host's code, called from a stream handler.
+              try {
+                options?.onWindowsProfileGrantProgress?.(line)
+              } catch (e) {
+                logForDebugging(
+                  `[Sandbox Windows] progress callback threw: ${e}`,
+                  { level: 'warn' },
+                )
+              }
+            },
+          })
+        } catch (e) {
+          stopIfReset()
+          throw e
+        } finally {
+          windowsProfileGrantAbort = undefined
+        }
+        stopIfReset()
+        grant = await getWindowsProfileReadStatusAsync({ srtWin })
+      } else if (
+        grant.state === 'current' &&
+        (grant.staleAllow.length > 0 ||
+          grant.unprotected.some(u => u.entry !== undefined))
+      ) {
+        // A walk already started can outlast the budget for new work.
+        try {
+          const { cleared } = await retryWindowsProfileStale({
+            srtWin,
+          })
+          if (cleared > 0) {
+            grant = await getWindowsProfileReadStatusAsync({ srtWin })
+          }
+        } catch (e) {
+          logForDebugging(
+            `[Sandbox Windows] retrying stale profile entries: ${e}`,
+            { level: 'warn' },
+          )
+        }
+      }
+      stopIfReset()
+      windowsProfileReadRefresh = refreshed
+      if (grant.state !== 'none' && grant.state !== 'current') {
+        throw new WindowsSandboxError(
+          'profile_grant_outdated',
+          `The recorded read grant on your user profile cannot be used ` +
+            `(${grant.state}${grant.reason ? `: ${grant.reason}` : ''}). ` +
+            `Call grantWindowsProfileRead() (\`srt-win profile grant\`, ` +
+            `or \`${WINDOWS_INSTALL_COMMAND}\` again) as the ` +
+            `user who starts sessions to bring it up to date, or ` +
+            `forgetWindowsProfileRead() (\`srt-win profile forget\`) to ` +
+            `run without reading the profile. initialize() does neither ` +
+            `itself for a grant in this state.`,
         )
       }
-    } catch (e) {
-      windowsProfileRead = undefined
-      config = undefined
-      throw e
+      if (grant.state === 'current') {
+        profileExclusions = grant
+        profileRead = 'granted'
+        windowsProfileReadWarnings = windowsProfileReadWarningsOf(grant)
+        for (const w of windowsProfileReadWarnings) {
+          logForDebugging(`[Sandbox Windows] ${w.message}`, { level: 'warn' })
+        }
+      }
     }
-    // Behavioral proof the WFP egress fence is active for the
-    // sandbox user — BFE enumeration (`wfp status`) is admin-gated,
-    // so this is the non-elevated readiness check. Fails closed: a
-    // stale install (user provisioned but filters since removed)
-    // throws here instead of running every exec with full egress.
-    // After the user-status check so the not-provisioned message is
-    // the actionable one. Once per process — the fence is install-
-    // scoped, not session-scoped.
-    // The probe runs below, after the grant: the capability SIDs of
-    // the write roots exist only once the roots are granted.
+    // Stored once known: `absent` is never reported for a granted session.
+    windowsProfileRead = profileRead
+    if (profileRead === 'absent') {
+      logForDebugging(
+        `[Sandbox Windows] no profile read grant: the user profile is ` +
+          `not readable to sandboxed commands in this session`,
+      )
+    }
     // Persistent-CA branch (see the deferral comment above).
     // `ensurePersistentWindowsCa` reconciles the registry thumb
     // itself (so initialize() after uninstall→reinstall repairs
     // trust) and may make `u.caCertThumb` stale — hence the
     // explicit-path thumb check below skips this branch.
     if (useWindowsPersistentCa && tlsTerminate) {
-      try {
-        const p = await ensurePersistentWindowsCa({ status: u, srtWin })
-        stopIfReset()
-        mitmCA = createMitmCA({
-          caCertPem: p.certPem,
-          caKeyPem: p.keyPem,
-          caCertPath: p.certPath,
-          caKeyPath: p.keyPath,
-          extraCaCertPaths: tlsTerminate.extraCaCertPaths,
-        })
-      } catch (e) {
-        config = undefined
-        throw e
-      }
+      const p = await ensurePersistentWindowsCa({ status: u, srtWin })
+      stopIfReset()
+      mitmCA = createMitmCA({
+        caCertPem: p.certPem,
+        caKeyPem: p.keyPem,
+        caCertPath: p.certPath,
+        caKeyPath: p.keyPath,
+        extraCaCertPaths: tlsTerminate.extraCaCertPaths,
+      })
     }
-    // Filesystem grants/denies — additive sandbox-user ACEs.
+    let maskedFiles: string[] = []
     try {
-      let maskedFiles: string[] = []
-      try {
-        maskedFiles = windowsMaskedFileDenies(
-          getCredentialRestrictions(
-            runtimeConfig.credentials,
-            runtimeConfig.network.allowedDomains,
-          ),
-        )
-      } catch {
-        // onExtractNoMatch: "error" is thrown by every wrap, so nothing runs.
-      }
-      const acc = computeWindowsFsAccessSet(
-        runtimeConfig,
-        maskedFiles,
-        checkedGrants,
-      )
-      // No path the session grants, in any form, may reach what the
-      // profile read grant excludes.
-      const ownRead = mitmCA ? [dirname(mitmCA.trustBundlePath)] : []
-      const override = options?.dangerouslyAllowReadOfProfileExclusions ?? []
-      const refused = [
-        ...windowsProfileExclusionConflicts(acc.grantRead, profileExclusions, {
-          override,
-        }),
-        ...windowsProfileExclusionConflicts(ownRead, profileExclusions),
-        ...windowsProfileExclusionConflicts(
-          [...acc.grantWrite, ...(acc.grantCreate ?? [])],
-          profileExclusions,
-          {
-            write: true,
-          },
+      maskedFiles = windowsMaskedFileDenies(
+        getCredentialRestrictions(
+          runtimeConfig.credentials,
+          runtimeConfig.network.allowedDomains,
         ),
-      ]
-      if (refused.length > 0) {
-        const describe = (c: (typeof refused)[number]): string => {
-          const list = c.access === 'write' ? 'allowWrite' : 'allowRead'
-          const what =
-            c.kind === 'ungranted-only'
-              ? (c.relation === 'equal' ? `is` : `contains`) +
-                ` ${c.exclusion}, which is not granted as a whole (grant ` +
-                `a directory inside it instead)`
-              : c.relation === 'equal'
-                ? `is the excluded ${c.exclusion}`
-                : c.relation === 'inside'
-                  ? `lies inside the excluded ${c.exclusion}`
-                  : c.unexamined !== undefined
-                    ? `may contain the excluded ${c.exclusion}: ` +
-                      `${c.unexamined}, and a path is granted only once ` +
-                      `it has been looked at`
-                    : `contains the excluded ${c.exclusion}`
-          return (
-            `${list} ${c.path} ${what}` +
-            (c.access === 'write' && c.relation === 'above'
-              ? `: a write grant on it is kept and inherited, so that ` +
-                `path would be writable and readable if it is ever ` +
-                `created again — choose a narrower working directory`
-              : '')
-          )
-        }
-        throw new WindowsSandboxError(
-          'profile_exclusion_read_grant',
-          `The session would grant a path that reaches one excluded from ` +
-            `reads of your user profile: ` +
-            refused.map(describe).join('; ') +
-            `. Nothing was granted. Remove the entry, or name a path that ` +
-            `neither is nor contains an excluded one.`,
+      )
+    } catch {
+      // onExtractNoMatch: "error" is thrown by every wrap, so nothing runs.
+    }
+    const acc = computeWindowsFsAccessSet(
+      runtimeConfig,
+      maskedFiles,
+      checkedGrants,
+    )
+    // No path the session grants, in any form, may reach what the
+    // profile read grant excludes.
+    const ownRead = mitmCA ? [dirname(mitmCA.trustBundlePath)] : []
+    const override = options?.dangerouslyAllowReadOfProfileExclusions ?? []
+    const refused = [
+      ...windowsProfileExclusionConflicts(acc.grantRead, profileExclusions, {
+        override,
+      }),
+      ...windowsProfileExclusionConflicts(ownRead, profileExclusions),
+      ...windowsProfileExclusionConflicts(
+        [...acc.grantWrite, ...(acc.grantCreate ?? [])],
+        profileExclusions,
+        {
+          write: true,
+        },
+      ),
+    ]
+    if (refused.length > 0) {
+      const describe = (c: (typeof refused)[number]): string => {
+        const list = c.access === 'write' ? 'allowWrite' : 'allowRead'
+        const what =
+          c.kind === 'ungranted-only'
+            ? (c.relation === 'equal' ? `is` : `contains`) +
+              ` ${c.exclusion}, which is not granted as a whole (grant ` +
+              `a directory inside it instead)`
+            : c.relation === 'equal'
+              ? `is the excluded ${c.exclusion}`
+              : c.relation === 'inside'
+                ? `lies inside the excluded ${c.exclusion}`
+                : c.unexamined !== undefined
+                  ? `may contain the excluded ${c.exclusion}: ` +
+                    `${c.unexamined}, and a path is granted only once ` +
+                    `it has been looked at`
+                  : `contains the excluded ${c.exclusion}`
+        return (
+          `${list} ${c.path} ${what}` +
+          (c.access === 'write' && c.relation === 'above'
+            ? `: a write grant on it is kept and inherited, so that ` +
+              `path would be writable and readable if it is ever ` +
+              `created again — choose a narrower working directory`
+            : '')
         )
       }
-      // A read deny is passed once: `srt-win` adds the recorded profile paths it
-      // covers. The CA trust bundle's directory rides the session's read grants.
-      const grantRead = mitmCA
-        ? [...acc.grantRead, dirname(mitmCA.trustBundlePath)]
-        : acc.grantRead
-      // `u` was fetched once above for the provisioning gate; the
-      // same status carries the SID — don't re-spawn `srt-win user
-      // status` here.
-      if (!u.sid) {
-        throw new Error(
-          'sandbox user SID missing from `srt-win user status` ' +
-            '(provisioned but in an inconsistent state)',
-        )
-      }
-      const sb = u.sid
-      // Record module-level state BEFORE the first acl call so the
-      // catch's best-effort revoke/restore can address whatever
-      // partially landed.
-      windowsFsSbUserSid = sb
-      // One call, always made: it also records this process as a
-      // session. Write roots are kept at reset(); a failure throws.
-      const warnings = await grantWindowsAclPersistent({
+      throw new WindowsSandboxError(
+        'profile_exclusion_read_grant',
+        `The session would grant a path that reaches one excluded from ` +
+          `reads of your user profile: ` +
+          refused.map(describe).join('; ') +
+          `. Nothing was granted. Remove the entry, or name a path that ` +
+          `neither is nor contains an excluded one.`,
+      )
+    }
+    // A read deny is passed once: `srt-win` adds the recorded profile paths it
+    // covers. The CA trust bundle's directory rides the session's read grants.
+    const grantRead = mitmCA
+      ? [...acc.grantRead, dirname(mitmCA.trustBundlePath)]
+      : acc.grantRead
+    // `u` was fetched once above for the provisioning gate; the
+    // same status carries the SID — don't re-spawn `srt-win user
+    // status` here.
+    if (!u.sid) {
+      throw new Error(
+        'sandbox user SID missing from `srt-win user status` ' +
+          '(provisioned but in an inconsistent state)',
+      )
+    }
+    const sb = u.sid
+    // One call, always made: it also records this process as a
+    // session. Write roots are kept at reset(); a failure throws.
+    const allowLoopback = runtimeConfig.network?.allowLocalBinding === true
+    const warnings = await grantAndVerifyWindowsSession(
+      start,
+      {
         sandboxUserSid: sb,
         read: grantRead,
         readSpellings: acc.readSpellings,
@@ -1740,61 +1719,37 @@ async function initializeSteps(
         denyRead: acc.denyRead,
         denyWrite: acc.denyWrite,
         allowProfileExclusions: override,
-        srtWin,
-      })
-      stopIfReset()
-      // Gates running revoke/restore at reset(): every session is
-      // recorded with srt-win, whatever it was given. Set before the
-      // probe, so that a reset() during it releases what was granted.
-      windowsFsStampedSet = acc
-      logForDebugging(
-        `[Sandbox Windows] fs applied: ` +
-          `${acc.grantWrite.length} grantWrite, ` +
-          `${grantRead.length} grantRead, ` +
-          `${acc.denyRead.length} denyRead, ` +
-          `${acc.denyWrite.length} denyWrite`,
-      )
-      // The egress probe, under the token this session's commands
-      // get; anything but a refused connect throws, and so does an
-      // install whose loopback mode is not this session's. Remembered
-      // per account, installed permit and loopback mode.
-      const verificationKey = `${sb}:${installedPermit?.join('-')}`
-      const allowLoopback = runtimeConfig.network?.allowLocalBinding === true
-      if (
-        windowsWfpVerifiedFor !== verificationKey ||
-        windowsWfpVerifiedLoopback !== allowLoopback
-      ) {
-        await verifyWindowsWfpEgress({
-          proxyPortRange: installedPermit,
-          writeRoots: [...acc.grantWrite, ...(acc.grantCreate ?? [])],
-          allowLoopback,
-          sublayerGuid:
-            runtimeConfig.windows?.sublayerGuid ??
-            runtimeConfig.windows?.wfpSublayerGuid,
-          sandboxUser: runtimeConfig.windows?.sandboxUser,
-          srtWin,
-        })
+        allowLoopback,
+        sublayerGuid:
+          runtimeConfig.windows?.sublayerGuid ??
+          runtimeConfig.windows?.wfpSublayerGuid,
+        sandboxUser: runtimeConfig.windows?.sandboxUser,
+      },
+      () => {
         stopIfReset()
-        windowsWfpVerifiedFor = verificationKey
-        windowsWfpVerifiedLoopback = allowLoopback
-      }
-      windowsWriteWarnings = warnings
-      windowsFsRawInputs = rawWindowsFsInputs(runtimeConfig)
-    } catch (e) {
-      try {
-        if (windowsFsSbUserSid) {
-          releaseWindowsSessionAcls(windowsFsSbUserSid, srtWin)
+        windowsSessionAcl = {
+          sandboxUserSid: sb,
+          srtWin,
+          pendingPidOnExit: start.pendingPidOnExit,
         }
-      } catch (cleanup) {
-        throw withCleanupFailure(e, cleanup)
-      } finally {
-        windowsFsSbUserSid = undefined
-        windowsFsStampedSet = undefined
-        windowsProfileRead = undefined
-        config = undefined
-      }
-      throw e
-    }
+      },
+    )
+    stopIfReset()
+    logForDebugging(
+      `[Sandbox Windows] fs applied: ` +
+        `${acc.grantWrite.length} grantWrite, ` +
+        `${grantRead.length} grantRead, ` +
+        `${acc.denyRead.length} denyRead, ` +
+        `${acc.denyWrite.length} denyWrite`,
+    )
+    windowsFsRawInputs = rawWindowsFsInputs(runtimeConfig)
+    // Publish the active helper and its capabilities only after verification.
+    if (windowsSessionAcl) windowsSessionAcl.pendingPidOnExit = undefined
+    srtWinSpawn = srtWin
+    windowsCapableSrtWin.add(helperIdentity)
+    windowsFsStampedSet = acc
+    windowsWfpVerifiedLoopback = allowLoopback
+    windowsWriteWarnings = warnings
   }
 
   // Initialize network infrastructure
@@ -2049,10 +2004,6 @@ function checkDependencies(
 async function checkDependenciesAsync(
   ripgrepConfig?: RipgrepConfig,
   options?: CheckDependenciesOptions,
-  onUser?: (
-    user: Awaited<ReturnType<typeof getWindowsSandboxUserStatusAsync>>,
-    permit?: readonly [number, number],
-  ) => void,
 ): Promise<SandboxDependencyCheck> {
   const mxc = mxcDependencies(options)
   if (mxc) return mxc
@@ -2064,7 +2015,7 @@ async function checkDependenciesAsync(
   }
   const common = checkDependenciesCommon(ripgrepConfig)
   if ('done' in common) return common.done
-  return checkWindowsDependenciesAsync(common.windows, onUser)
+  return checkWindowsDependenciesAsync(common.windows)
 }
 
 /**
@@ -3334,7 +3285,7 @@ async function wrapWithSandboxArgv(
       caCertPath: mitmCA?.trustBundlePath,
       // srt-win verifies the holder and otherwise holds for the command
       // itself.
-      heldBy: windowsFsSbUserSid !== undefined ? process.pid : undefined,
+      heldBy: windowsFsStampedSet !== undefined ? process.pid : undefined,
       // The roots initialize() granted persistently; their capability
       // SIDs are what let this command write them.
       writeRoots: windowsFsStampedSet && [
@@ -3757,28 +3708,8 @@ function reset(): Promise<void> {
   return resetSession()
 }
 
-async function resetSession(report?: (error: unknown) => void): Promise<void> {
-  initializeGeneration++
-  windowsProfileGrantAbort?.abort()
-  // Report release errors after the other resources have been disposed.
-  let releaseError: unknown
-  // Persistent write roots and the denies under them are not released.
-  if (windowsFsStampedSet && windowsFsSbUserSid) {
-    const sb = windowsFsSbUserSid
-    // Captured at initialize() — the SAME binary the grants/stamps
-    // were applied with, immune to `config` mutation between.
-    const srtWin = srtWinSpawn
-    // The 'exit'/signal handler lands here too: this part of
-    // reset() runs synchronously.
-    try {
-      releaseWindowsSessionAcls(sb, srtWin)
-    } catch (error) {
-      if (report) report(error)
-      else releaseError = error
-    }
-  }
+function clearWindowsSessionState(): void {
   windowsFsStampedSet = undefined
-  windowsFsSbUserSid = undefined
   windowsFsRawInputs = undefined
   srtWinSpawn = undefined
   windowsProfileRead = undefined
@@ -3790,7 +3721,26 @@ async function resetSession(report?: (error: unknown) => void): Promise<void> {
   // there is no ACL/user state to unwind: only the loaded SDK and the
   // cached fs sets. Processes a caller started stay theirs to dispose.
   windowsMxcState = undefined
-  // windowsWfpVerifiedFor is NOT cleared — per-process, not per-session.
+  windowsWfpVerifiedLoopback = undefined
+}
+
+async function resetSession(report?: (error: unknown) => void): Promise<void> {
+  initializeGeneration++
+  windowsProfileGrantAbort?.abort()
+  // Report release errors after the other resources have been disposed.
+  let releaseError: unknown
+  // Persistent write roots and the denies under them are not released.
+  // Signals cancel just like reset(). While start owns the grant the
+  // cancelled initialize waits for it to close and then rolls back.
+  if (windowsFsStampedSet) {
+    try {
+      releaseWindowsSessionAcls()
+    } catch (error) {
+      if (report) report(error)
+      else releaseError = error
+    }
+  }
+  clearWindowsSessionState()
 
   // Clean up any leftover bwrap mount points. Force past the
   // active-sandbox counter — reset() means the session is over.
