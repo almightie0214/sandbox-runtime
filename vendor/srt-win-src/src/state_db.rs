@@ -371,16 +371,27 @@ const PROFILE_BUSY_AFTER_MS: u64 = 3_000;
 impl InitMutex {
     fn acquire() -> Result<Self> {
         use std::os::windows::fs::FileExt;
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Storage::FileSystem::{
-            LOCK_FILE_FLAGS, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-        };
-        use windows::Win32::System::IO::OVERLAPPED;
+        let file = Self::open_file()?;
+        Self::wait_for_lock(&file)?;
+        let watch = crate::permission_idle::watch(
+            crate::permission_idle::DEFAULT_MS,
+            "permission lock holder",
+        )?;
+        // Clear the profile marker a killed holder may have left behind.
+        file.seek_write(&[b'\n'; LOCK_WORD_LEN], LOCK_WORD_AT)
+            .context("clear the init lock's word")?;
+        Ok(Self {
+            file,
+            _watch: watch,
+        })
+    }
+
+    fn open_file() -> Result<std::fs::File> {
         let dir = session_store_dir()?;
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create_dir_all {}", dir.display()))?;
         let path = lock_file_path()?;
-        let file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -388,7 +399,15 @@ impl InitMutex {
             // bytes at `LOCK_WORD_AT` the holder's word.
             .truncate(false)
             .open(&path)
-            .with_context(|| format!("open init-lock file {}", path.display()))?;
+            .with_context(|| format!("open init-lock file {}", path.display()))
+    }
+
+    fn wait_for_lock(file: &std::fs::File) -> Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Storage::FileSystem::{
+            LOCK_FILE_FLAGS, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows::Win32::System::IO::OVERLAPPED;
         const POLL_MS: u64 = 100;
         let started = std::time::Instant::now();
         // A full profile operation marks the file only after recovery and
@@ -415,23 +434,12 @@ impl InitMutex {
                 // Held. After the short wait: if it is held for the walk
                 // of a profile, say so now.
                 if started.elapsed() >= std::time::Duration::from_millis(PROFILE_BUSY_AFTER_MS)
-                    && word_says_profile_operation(&file)
+                    && word_says_profile_operation(file)
                 {
                     return Err(anyhow::Error::new(ProfileBusy));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
             }
-        })?;
-        let watch = crate::permission_idle::watch(
-            crate::permission_idle::DEFAULT_MS,
-            "permission lock holder",
-        )?;
-        // Clear the profile marker a killed holder may have left behind.
-        file.seek_write(&[b'\n'; LOCK_WORD_LEN], LOCK_WORD_AT)
-            .context("clear the init lock's word")?;
-        Ok(Self {
-            file,
-            _watch: watch,
         })
     }
 }
@@ -2970,10 +2978,16 @@ mod tests {
                     println!("ready");
                     let mut mode = [0];
                     input.read_exact(&mut mode).unwrap();
-                    let _watch =
-                        crate::permission_idle::watch(100, "permission lock holder").unwrap();
+                    // Test the exemption for lock contention only. Slow file
+                    // opens and reading the holder's output are ordinary I/O
+                    // and may legitimately outlast this short idle limit.
+                    let file = InitMutex::open_file().unwrap();
                     println!("waiting");
-                    let _held = acquire_session_lock().unwrap();
+                    {
+                        let _watch =
+                            crate::permission_idle::watch(100, "permission lock waiter").unwrap();
+                        InitMutex::wait_for_lock(&file).unwrap();
+                    }
                     if mode[0] == 1 {
                         assert_eq!(std::fs::read(path).unwrap(), WORK);
                     }
@@ -3050,7 +3064,11 @@ mod tests {
             }
             let status = holder.finish();
             assert_eq!(status.code(), Some(if active { 0 } else { 28 }));
-            assert!(waiter.finish().success());
+            let status = waiter.finish();
+            assert!(
+                status.success(),
+                "waiter exited with {status}, active={active}"
+            );
         }
     }
 
