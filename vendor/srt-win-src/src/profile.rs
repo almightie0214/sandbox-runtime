@@ -103,7 +103,7 @@ impl Layout {
     }
 }
 
-fn known_folder(id: &windows::core::GUID) -> Result<String> {
+pub(crate) fn known_folder(id: &windows::core::GUID) -> Result<String> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     let p = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }

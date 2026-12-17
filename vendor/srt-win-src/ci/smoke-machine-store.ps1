@@ -210,17 +210,10 @@ try {
     $i6 = Join-Path $pub 'theora-srt-ms6-in.json'
     function RunAsUser6 { param([string[]] $argv, [string] $stdin)
       Remove-Item $o6, $e6 -ea SilentlyContinue
-      # -LoadUserProfile (LOGON_WITH_PROFILE) creates the account's
-      # profile, but Start-Process -Credential still hands the child
-      # the CALLER's environment — %LOCALAPPDATA% would point at the
-      # admin's profile, which the standard user cannot even stat.
-      # The acl commands open the per-user session store under
-      # %LOCALAPPDATA%, so route through cmd and override the profile
-      # variables to the standard user's own tree explicitly.
-      $prof6 = "C:\Users\$u6"
-      $inner = "set `"USERPROFILE=$prof6`" && set `"LOCALAPPDATA=$prof6\AppData\Local`" && `"$exeFull`" " + ($argv -join ' ')
+      # Load the account's profile. The session store must follow that
+      # account even when Start-Process passes the caller's environment.
       $sp = @{
-        FilePath = $cmd; ArgumentList = @('/c', $inner); Credential = $cred6
+        FilePath = $exeFull; ArgumentList = $argv; Credential = $cred6
         WorkingDirectory = $pub; NoNewWindow = $true; Wait = $true
         PassThru = $true; LoadUserProfile = $true
         RedirectStandardOutput = $o6; RedirectStandardError = $e6

@@ -4,7 +4,7 @@
 //!
 //! TWO stores, split by scope and by writer:
 //!
-//! - SESSION store (`%LOCALAPPDATA%\theora-sandbox\state.db`,
+//! - SESSION store (`%USERPROFILE%\.theora-sandbox\state.db`,
 //!   per-user): brokers / ace_holders / working_aces, and the
 //!   holderless `persistent_*` tables of `crate::persist`. These rows
 //!   DRIVE ACL mutations on the owning user's files, so they are
@@ -535,8 +535,7 @@ pub fn watch_session(pid: u32) -> Result<Option<(crate::util::OwnedHandle, Optio
 }
 
 /// Open (creating if needed) the per-user SESSION DB. Stamps the
-/// parent directory real-user-only on EVERY open — the session
-/// store is the pre-split `%LOCALAPPDATA%` model: rows here are
+/// parent directory real-user-only on EVERY open — rows here are
 /// TRUSTED because only the owning user (and admins) can write
 /// them, which is exactly why session bookkeeping must not live in
 /// the Users-writable machine store.
@@ -550,8 +549,8 @@ pub fn open_db() -> Result<Connection> {
     // could otherwise expose this directory if it lives under a
     // granted root. `SetNamedSecurityInfoW` is
     // idempotent, so re-stamping an already-correct dir is a no-op.
-    // Best-effort: if it fails we proceed (the `%LOCALAPPDATA%`
-    // default DACL already excludes the separate `theora-sandbox`
+    // Best-effort: if it fails we proceed (the default profile
+    // DACL already excludes the separate `theora-sandbox`
     // user; the explicit stamp + sandbox-users DENY below is
     // belt-and-braces against a working-tree ALLOW grant covering
     // this directory) and warn so the test harness can assert. We
@@ -885,7 +884,7 @@ pub fn machine_store_dir() -> Result<PathBuf> {
     state_dir_from_base(std::env::var_os("ProgramData"), "ProgramData")
 }
 
-/// The per-user SESSION dir: `%LOCALAPPDATA%\theora-sandbox` —
+/// The per-user SESSION dir: `%USERPROFILE%\.theora-sandbox` —
 /// ACL-bookkeeping state (`state.db`: brokers/holders/working
 /// ACEs). Per-user by design: these rows DRIVE ACL mutations on the
 /// owning user's files, so they must only be writable by that user
@@ -893,7 +892,24 @@ pub fn machine_store_dir() -> Result<PathBuf> {
 /// for another user's broker to apply. Stamped real-user-only on
 /// every [`open_db`].
 pub fn session_store_dir() -> Result<PathBuf> {
-    state_dir_from_base(std::env::var_os("LOCALAPPDATA"), "LOCALAPPDATA")
+    // Packaged apps can redirect newly created AppData files (including
+    // SQLite sidecars and the lock). Workers also redirect profile variables.
+    #[cfg(not(test))]
+    let profile = PathBuf::from(crate::profile::known_folder(
+        &windows::Win32::UI::Shell::FOLDERID_Profile,
+    )?);
+    // CLI tests exercise the lock and DB together. Never fall back to the
+    // real profile if a test forgets to supply its scratch directory.
+    #[cfg(test)]
+    let profile =
+        PathBuf::from(std::env::var_os("SRT_TEST_LOCK_DIR").context("missing test profile")?);
+    if !profile.is_absolute() {
+        bail!(
+            "expected an absolute profile path, got {}",
+            profile.display()
+        );
+    }
+    Ok(profile.join(".theora-sandbox"))
 }
 
 /// Errors if `var` (`%ProgramData%`) is unset,
@@ -2466,14 +2482,8 @@ mod tests {
         // in CWD).
         assert!(state_dir_from_base(Some(OsString::from("rel")), "ProgramData").is_err());
         // Absolute → ok.
-        let ok = state_dir_from_base(
-            Some(OsString::from(r"C:\Users\u\AppData\Local")),
-            "ProgramData",
-        );
-        assert_eq!(
-            ok.unwrap(),
-            PathBuf::from(r"C:\Users\u\AppData\Local\theora-sandbox")
-        );
+        let ok = state_dir_from_base(Some(OsString::from(r"C:\ProgramData")), "ProgramData");
+        assert_eq!(ok.unwrap(), PathBuf::from(r"C:\ProgramData\theora-sandbox"));
     }
 
     /// Open an in-memory DB and run `f` against a `Locked` view
@@ -2909,7 +2919,6 @@ mod tests {
         fn child(&self, test: &str) -> std::process::Command {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.args(["--exact", test])
-                .env("LOCALAPPDATA", &self.0)
                 .env("SRT_TEST_LOCK_DIR", &self.0);
             cmd
         }
@@ -2927,13 +2936,94 @@ mod tests {
         }
     }
 
+    // Give individual I/O operations a full second, and use enough files
+    // for the Windows inheritance walk to take several such intervals.
+    // About 27 s locally including file creation and cleanup.
+    #[test]
+    fn stamp_and_restore_finish_while_inheritance_progresses_past_the_idle_limit() {
+        const LIMIT_MS: u64 = 1_000;
+        use std::fs;
+        use std::io::Write;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        const TEST: &str = "state_db::tests::stamp_and_restore_finish_while_inheritance_progresses_past_the_idle_limit";
+        let sid = "S-1-5-21-8-4-1-1002";
+        if std::env::var_os("SRT_TEST_LOCK_DIR").is_some() {
+            let code = crate::run_from_args([
+                "srt-win",
+                "acl",
+                &std::env::var("SRT_TEST_ACTION").unwrap(),
+                "--holder-pid",
+                &std::env::var("SRT_TEST_HOLDER").unwrap(),
+                "--sandbox-user-sid",
+                sid,
+                "--idle-timeout-ms",
+                &LIMIT_MS.to_string(),
+            ]);
+            std::process::exit(code);
+        }
+        let started = Instant::now();
+        let scratch = LockTestDir::new();
+        let root = scratch.0.join("parent").join("blocked");
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..200 {
+            let sub = root.join(i.to_string());
+            fs::create_dir(&sub).unwrap();
+            for j in 0..1000 {
+                fs::File::create(sub.join(j.to_string())).unwrap();
+            }
+        }
+        let leaf = root.join("199").join("999");
+        let leaf = leaf.to_str().unwrap();
+        let before = crate::acl::read_aces(leaf).unwrap();
+        let body = serde_json::json!({"denyWrite": [root]}).to_string();
+        eprintln!("prepare 200,000 files: {:?}", started.elapsed());
+        for action in ["stamp", "restore"] {
+            let mut cmd = scratch.child(TEST);
+            cmd.arg("--nocapture")
+                .env("SRT_TEST_ACTION", action)
+                .env("SRT_TEST_HOLDER", std::process::id().to_string())
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            let start = Instant::now();
+            let sent = child.stdin.take().unwrap().write_all(if action == "stamp" {
+                body.as_bytes()
+            } else {
+                &[]
+            });
+            let output = child.wait_with_output().unwrap();
+            let elapsed = start.elapsed();
+            eprintln!("{action}: {elapsed:?}");
+            assert!(
+                output.status.success(),
+                "{action}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            sent.unwrap();
+            assert!(scratch.0.join(".theora-sandbox/state.db").is_file());
+            assert!(
+                elapsed > Duration::from_millis(LIMIT_MS),
+                "{action} took only {elapsed:?}. Increase the file count to exceed the {LIMIT_MS}ms idle limit."
+            );
+            let actual = crate::acl::read_aces(leaf).unwrap();
+            if action == "stamp" {
+                assert!(actual.iter().any(|a| a.inherited && a.deny && a.sid == sid));
+            } else {
+                assert_eq!(actual, before);
+            }
+        }
+        drop(scratch);
+        eprintln!("including preparation and cleanup: {:?}", started.elapsed());
+    }
+
     /// Uses the real three-second profile busy threshold in a private store.
     #[test]
     fn acl_recover_reports_a_busy_profile_operation() {
         if let Some(dir) = std::env::var_os("SRT_TEST_LOCK_DIR") {
             assert_eq!(
                 session_store_dir().unwrap(),
-                PathBuf::from(dir).join("theora-sandbox")
+                PathBuf::from(dir).join(".theora-sandbox")
             );
             let held = acquire_session_lock().unwrap();
             mark_profile_operation().unwrap();

@@ -3934,7 +3934,7 @@ const WINDOWS_PROFILE_RECORD_VERSION = 1
  * `from` to it as well, so that widening is applied only by a run the user
  * asked for.
  */
-export const WINDOWS_PROFILE_NARROWING_LIST_VERSIONS = { from: 3, to: 4 }
+export const WINDOWS_PROFILE_NARROWING_LIST_VERSIONS = { from: 5, to: 5 }
 
 /**
  * Whether `initialize()` brings this grant up to date by itself: an

@@ -1133,7 +1133,7 @@ pub(crate) fn ace_sid_is(body: &[u8], sid_bytes: &[u8]) -> bool {
 /// Apply the broker-only DACL to a directory with `(OI)(CI)`
 /// inheritance, optionally **prefixed** by a `(D;OICI;FA;;;
 /// <deny_sid>)` ACE. Used by `state_db.rs` and `install.rs` to
-/// protect `%LOCALAPPDATA%\theora-sandbox\`.
+/// protect `%USERPROFILE%\.theora-sandbox\`.
 ///
 /// `deny_sid` is the [`crate::user::SANDBOX_GROUP`] SID when the
 /// sandbox user has been provisioned: the credential file in this
