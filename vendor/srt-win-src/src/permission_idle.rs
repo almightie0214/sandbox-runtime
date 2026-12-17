@@ -127,7 +127,7 @@ pub(crate) fn watch(ms: u64, mut stage: &'static str) -> Result<Option<Watch>> {
                     Err(RecvTimeoutError::Timeout) => {}
                 }
                 let current = counts(runner.as_ref()).unwrap_or_else(|e| {
-                    eprintln!("srt-win: {stage}: {e:#}");
+                    diagnostic!("srt-win: {stage}: {e:#}");
                     std::process::exit(1)
                 });
                 if changed || previous != current {
@@ -139,7 +139,9 @@ pub(crate) fn watch(ms: u64, mut stage: &'static str) -> Result<Option<Watch>> {
                     } else {
                         ""
                     };
-                    eprintln!("srt-win: {stage}{operation}: no permission I/O progress for {ms}ms");
+                    diagnostic!(
+                        "srt-win: {stage}{operation}: no permission I/O progress for {ms}ms"
+                    );
                     std::process::exit(28)
                 }
             }

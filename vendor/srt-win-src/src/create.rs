@@ -329,7 +329,7 @@ pub(crate) fn forget(conn: &Connection, path: &str) -> Result<Forgot> {
              SELECT canonical_path, ? FROM create_roots WHERE canonical_path=?",
             params![format!("{e:#}"), path],
         ) {
-            eprintln!("srt-win: cannot record cleanup failure for '{path}': {save}");
+            diagnostic!("srt-win: cannot record cleanup failure for '{path}': {save}");
         }
     }
     result

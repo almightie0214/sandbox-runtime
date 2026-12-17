@@ -573,7 +573,7 @@ pub fn open_db() -> Result<Connection> {
                 // and the sandbox group is genuinely absent.
                 Ok(crate::sid::SidExistence::Mapped) => None,
                 _ => {
-                    eprintln!(
+                    diagnostic!(
                         "srt-win: WARNING: cannot resolve \
                          '{}' to add the state-dir DENY ACE \
                          ({e:#}); the broker-only allow set \
@@ -588,7 +588,7 @@ pub fn open_db() -> Result<Connection> {
         }
     };
     if let Err(e) = acl::stamp_dir_inheriting(dir_str, deny_sid.as_deref()) {
-        eprintln!(
+        diagnostic!(
             "srt-win: WARNING: failed to stamp state-DB dir {} \
              broker-only: {e:#}",
             dir.display()
@@ -719,7 +719,7 @@ fn open_ro_at(path: &std::path::Path) -> Result<Option<Connection>> {
     let ver: i64 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: state DB at {} is unreadable ({e}); treating \
                  as not provisioned. Re-run `srt-win install` to \
                  recreate it.",
@@ -730,7 +730,7 @@ fn open_ro_at(path: &std::path::Path) -> Result<Option<Connection>> {
     };
     if ver != schema_version {
         if ver != 0 {
-            eprintln!(
+            diagnostic!(
                 "srt-win: state DB at {} is at schema v{ver} \
                  (expected v{schema_version}); treating as not \
                  provisioned. Re-run `srt-win install` to migrate.",
@@ -814,7 +814,7 @@ pub(crate) fn open_db_at(
                 if let Ok(bc) = Connection::open(&bak) {
                     let _ = bc.execute("UPDATE sandbox_user SET cred = x''", []);
                 }
-                eprintln!(
+                diagnostic!(
                     "srt-win: state DB at schema v{ver} found, expected \
                      v{schema_version}; renamed to {} and created fresh. \
                      Re-run `srt-win install` (and `srt-win user \
@@ -1053,7 +1053,7 @@ impl Locked {
                 params![aside, pid],
             )
             .context("UPDATE ace_holders (set aside)")?;
-            eprintln!(
+            diagnostic!(
                 "srt-win: pid {pid} was reused; the holds of the earlier \
                  process are kept apart for recovery"
             );
@@ -1177,7 +1177,7 @@ impl Locked {
                         continue;
                     }
                     if let Err(e) = acl::open_to_write_dacl(&path) {
-                        eprintln!("srt-win: cannot grant traversal on '{path}': {e:#}");
+                        diagnostic!("srt-win: cannot grant traversal on '{path}': {e:#}");
                         continue;
                     }
                 }
@@ -1258,7 +1258,7 @@ impl Locked {
                     Ok(_) => continue,
                     Err(e) => format!("{e:#}"),
                 };
-                eprintln!(
+                diagnostic!(
                     "srt-win: WARNING: rollback {} '{}': {why}; \
                      ACE left in place",
                     w.ace.kind(),
@@ -1328,7 +1328,7 @@ impl Locked {
                     }
                     Err(e) if covered && path_id::is_not_found(&e) => false,
                     Err(e) => {
-                        eprintln!("srt-win: {} '{canon}': {e:#}", ace.kind());
+                        diagnostic!("srt-win: {} '{canon}': {e:#}", ace.kind());
                         failed += 1;
                         false
                     }
@@ -1587,7 +1587,7 @@ impl Locked {
         if !kinds.contains(&"grant") && !holds.is_empty() {
             let grants = self.my_ace_holds(Some(KIND_GRANT))?.len();
             if grants > 0 {
-                eprintln!(
+                diagnostic!(
                     "srt-win: deny release refused: holder {} still has \
                      {grants} grant(s) recorded; run `acl revoke` first",
                     self.holder_pid.0
@@ -1607,7 +1607,7 @@ impl Locked {
             match self.release_one_ace(canon, kind, sandbox_sid) {
                 Ok(r) => out.push((canon.clone(), r)),
                 Err(e) => {
-                    eprintln!(
+                    diagnostic!(
                         "srt-win: WARNING: release {kind} '{canon}': \
                          {e:#}; ACE left in place, rows kept for retry"
                     );
@@ -1938,7 +1938,7 @@ fn release_hold(
     let site = match (disk.gate)(canon, want_id) {
         IdGate::Match => Site::Here,
         IdGate::Unreadable => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: {kind} '{canon}': open failed; ACE left \
                  in place, rows kept for retry"
             );
@@ -1951,7 +1951,7 @@ fn release_hold(
             path_id::Located::Gone => Site::Gone,
             path_id::Located::Unknown if force => Site::Dropped,
             path_id::Located::Unknown | path_id::Located::VolumeAbsent => {
-                eprintln!(
+                diagnostic!(
                     "srt-win: grant '{canon}': not at its path and \
                      could not be located by file_id; ACE may \
                      still be on disk, rows kept for retry"
@@ -1993,7 +1993,7 @@ fn release_hold(
             }
         }
         Site::Moved(at) => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: grant '{canon}': file_id moved to '{at}'; \
                  revoking there"
             );
@@ -2001,14 +2001,14 @@ fn release_hold(
             AceRelease::Relocated { moved_to: at }
         }
         Site::Gone => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: grant '{canon}': path and file_id both \
                  gone; dropping row"
             );
             AceRelease::Gone
         }
         Site::Foreign => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: {kind} '{canon}': file_id mismatch — \
                  path substituted; not touching ACE on the \
                  foreign object (fail-closed)"
@@ -2016,7 +2016,7 @@ fn release_hold(
             AceRelease::Mismatch
         }
         Site::Dropped => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: acl recover --force: grant '{canon}' could not \
                  be located; its record is dropped and its ACE may still \
                  be on disk"
@@ -2042,7 +2042,7 @@ fn crash_recovery(conn: &Connection, force: bool) -> Result<RecoveryReport> {
     // Persistent-grant DACL writes that were started and not seen to
     // finish (they have no holder, so nothing above covers them).
     if let Err(e) = crate::create::retry_unheld(conn) {
-        eprintln!("srt-win: WARNING: {e:#}");
+        diagnostic!("srt-win: WARNING: {e:#}");
     }
     crate::persist::replay_pending(conn);
     Ok(report)
@@ -2077,7 +2077,7 @@ fn recover_one(
             true
         }
         Err(e) => {
-            eprintln!(
+            diagnostic!(
                 "srt-win: WARNING: recover {kind} '{canon}': {e:#}; \
                  ACE left in place, rows kept for retry"
             );
@@ -2106,7 +2106,7 @@ fn recover_holds(
     if blocked {
         let kept = denies.count();
         if kept > 0 {
-            eprintln!(
+            diagnostic!(
                 "srt-win: WARNING: a grant{} could not be released; \
                  keeping {kept} deny row(s) until it can",
                 holder
@@ -2219,7 +2219,7 @@ fn identity_gate(path: &str, expect: FileId) -> IdGate {
             if path_id::is_not_found(&e) {
                 IdGate::Mismatch
             } else {
-                eprintln!("srt-win: '{path}': cannot read file_id ({e:#})");
+                diagnostic!("srt-win: '{path}': cannot read file_id ({e:#})");
                 IdGate::Unreadable
             }
         }

@@ -487,7 +487,7 @@ pub fn status_json() -> Result<serde_json::Value> {
             |locked| prune_gone(locked.conn()),
         );
         if let Err(e) = result {
-            eprintln!("srt-win: cannot prune missing roots: {e:#}");
+            diagnostic!("srt-win: cannot prune missing roots: {e:#}");
         }
         m = read_marker().unwrap_or_default();
         db = db_roots_ro();
@@ -778,7 +778,7 @@ pub(crate) fn converge_on(
     let mut report = Propagation::default();
     let written = converge_checked(conn, ids, canon, on, &mut report)?;
     for warning in report.warnings() {
-        eprintln!("srt-win: WARNING: {}", warning.message);
+        diagnostic!("srt-win: WARNING: {}", warning.message);
     }
     Ok(written)
 }
@@ -817,7 +817,7 @@ fn converge_checked(
             );
         }
         for ace in acl::owner_write_paths(&aces) {
-            eprintln!(
+            diagnostic!(
                 "srt-win: WARNING: '{canon}' carries {ace}: files the sandbox creates under \
                  it stay writable to sessions of other projects"
             );
@@ -936,7 +936,7 @@ fn converge_checked(
     let done = if report.failures.len() == start { 1 } else { 2 };
     if want.is_empty() {
         for left in acl::foreign_group_denies(&aces, &t) {
-            eprintln!(
+            diagnostic!(
                 "srt-win: '{canon}' carries a deny for the sandbox group that this product \
                  did not write, {}: left in place",
                 left.sddl()
@@ -956,7 +956,7 @@ fn converge_checked(
     }
     .context("record persistent write completion")?;
     if std::env::var_os("SANDBOX_RUNTIME_WIN_DEBUG").is_some() {
-        eprintln!(
+        diagnostic!(
             "srt-win: persistent DACL write '{canon}' ({} ACE(s), {written:?})",
             want.len()
         );
@@ -1082,7 +1082,7 @@ pub(crate) fn replay_pending(conn: &Connection) {
     let pending = match read() {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("srt-win: WARNING: reading pending persistent writes: {e:#}");
+            diagnostic!("srt-win: WARNING: reading pending persistent writes: {e:#}");
             return;
         }
     };
@@ -1092,7 +1092,7 @@ pub(crate) fn replay_pending(conn: &Connection) {
     let ids = match Ids::load() {
         Ok(ids) => ids,
         Err(e) => {
-            eprintln!("srt-win: WARNING: pending persistent writes not replayed: {e:#}");
+            diagnostic!("srt-win: WARNING: pending persistent writes not replayed: {e:#}");
             return;
         }
     };
@@ -1112,7 +1112,7 @@ pub(crate) fn replay_pending(conn: &Connection) {
             converge(conn, &ids, &canon).map(|_| ())
         };
         if let Err(e) = r {
-            eprintln!("srt-win: WARNING: replay persistent write '{canon}': {e:#}");
+            diagnostic!("srt-win: WARNING: replay persistent write '{canon}': {e:#}");
         }
     }
 }
@@ -1767,7 +1767,7 @@ fn apply_checked(
     if result.is_err() {
         for (root, new) in fresh {
             if let Err(e) = discard_unwritten(conn, ids, root, new, &marker) {
-                eprintln!("srt-win: WARNING: cannot discard grant on '{root}': {e:#}");
+                diagnostic!("srt-win: WARNING: cannot discard grant on '{root}': {e:#}");
             }
         }
     }

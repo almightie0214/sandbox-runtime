@@ -451,14 +451,7 @@ pub fn spawn_runner(
     cwd: Option<&str>,
     cmd: &crate::runner::RunnerCmd,
     holder: Option<HANDLE>,
-    launch_idle_ms: Option<u64>,
 ) -> Result<u32> {
-    // Exec monitors setup only. The probe and CA commands already own
-    // a monitor that spans the entire runner lifetime.
-    let launch_watch = match launch_idle_ms {
-        Some(ms) => crate::permission_idle::watch(ms, "exec: launch runner")?,
-        None => None,
-    };
     // Mapped/network-drive cwd pre-check: `DRIVE_REMOTE` on the
     // cwd's root means CPWLW would fail inside seclogon with
     // `ERROR_DIRECTORY` — fail fast with the typed error. The
@@ -603,7 +596,7 @@ pub fn spawn_runner(
     job.assign(child.process())
         .context("assign runner to job")?;
     if dbg {
-        eprintln!("srt-win: spawn_runner: runner assigned; writing spec");
+        diagnostic!("srt-win: spawn_runner: runner assigned; writing spec");
     }
 
     // Close the runner-side pipe ends in the broker so the pumps
@@ -629,7 +622,6 @@ pub fn spawn_runner(
         }
     }
     drop(stdin.broker);
-    drop(launch_watch);
 
     // Pump stdout/stderr on dedicated threads. `HANDLE` wraps a
     // `*mut c_void` which is `!Send`; the value is just an opaque
@@ -703,7 +695,7 @@ fn wait_for_child_or_holder(child: HANDLE, holder: Option<HANDLE>) -> Ended {
     let Some(holder) = holder else {
         let rc = unsafe { WaitForSingleObject(child, INFINITE) };
         if rc != WAIT_OBJECT_0 {
-            eprintln!("srt-win: WaitForSingleObject(runner) returned 0x{:x}", rc.0);
+            diagnostic!("srt-win: WaitForSingleObject(runner) returned 0x{:x}", rc.0);
         }
         return Ended::Child;
     };

@@ -465,8 +465,8 @@ function registerCleanup(): void {
   }
   const cleanupHandler = () => resetSession(report).catch(report)
   process.once('exit', () => {
-    // A real exit will kill our attached child. Keep this process alive
-    // through the ordered handoff, even if initialization is still queued.
+    // An orderly exit still owns the session. Wait for the detached
+    // helper to finish before releasing, even if its grant is queued.
     if (windowsSessionAcl?.pendingPidOnExit) {
       try {
         releaseWindowsSessionAcls(windowsSessionAcl.pendingPidOnExit())

@@ -3407,9 +3407,10 @@ export async function openWindowsStart(
   const args = ['start', '--holder-pid', String(process.pid)]
   if (opts.sublayerGuid) args.push('--sublayer-guid', opts.sublayerGuid)
   const { exe, argv } = srtWinCommand(args, opts)
-  // The runner can exit on pipe EOF even if this helper is killed
-  // during logon. Keep start in the host's normal child process group.
-  const child = spawn(exe, argv, { windowsHide: true })
+  // Outlive Node's kill-on-close job so start can release grants if
+  // the holder dies. An enclosing job (e.g. Theora's) still owns both.
+  // Keep the pipes and await close during ordinary initialization.
+  const child = spawn(exe, argv, { windowsHide: true, detached: true })
   let stdout = ''
   let stderr = ''
   let sent = false
@@ -4669,8 +4670,7 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
   argv: string[]
   env: NodeJS.ProcessEnv
 } {
-  const { exe, prependArgs, permissionIdleTimeoutMs } =
-    p.srtWin ?? resolveSrtWin()
+  const { exe, prependArgs } = p.srtWin ?? resolveSrtWin()
   // Generated proxy + CA-trust env. Single-sourced here so the
   // same object feeds (a) the spawn env merge below and (b) the
   // explicit `--env` overlay for the runner.
@@ -4732,8 +4732,6 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
 
   const argv: string[] = [exe, ...prependArgs, 'exec']
   if (p.quiet !== false) argv.push('--quiet')
-  if (permissionIdleTimeoutMs !== undefined)
-    argv.push('--idle-timeout-ms', String(permissionIdleTimeoutMs))
   if (p.heldBy !== undefined) argv.push('--held-by', `${p.heldBy}`)
   argv.push('--write-restricted-token')
   for (const r of p.writeRoots ?? []) argv.push('--write-root', r)

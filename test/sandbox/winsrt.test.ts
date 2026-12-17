@@ -2651,7 +2651,10 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
       })) as never)
     await using start = await winUtils.openWindowsStart({ srtWin })
     expect(sent).toHaveLength(0)
-    expect(spawnSpy.mock.calls[0][2]).toEqual({ windowsHide: true })
+    expect(spawnSpy.mock.calls[0][2]).toEqual({
+      windowsHide: true,
+      detached: true,
+    })
     const opts = {
       sandboxUserSid: 'S-1-5-21-1',
       read: ['C:\\bundle'],
@@ -5242,7 +5245,7 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
     expect(e.message).not.toContain('ok-path')
   })
 
-  it('passes the session idle limit to start, exec launch and release', async () => {
+  it('passes the permission idle limit to start and release only', async () => {
     const cfg = config()
     cfg.windows = {
       srtWin: { path: process.execPath, permissionIdleTimeoutMs: 321 },
@@ -5251,7 +5254,8 @@ describe('Windows session ACLs: restore gated on a completed revoke (pure, all p
     const { argv: execArgs } = await SandboxManager.wrapWithSandboxArgv('rem')
     await SandboxManager.reset()
     expect(aclCalls).toEqual(RELEASE)
-    for (const argv of [...aclArgs, execArgs]) {
+    expect(execArgs).not.toContain('--idle-timeout-ms')
+    for (const argv of aclArgs) {
       const at = argv.indexOf('--idle-timeout-ms')
       expect(argv.slice(at, at + 2)).toEqual(['--idle-timeout-ms', '321'])
     }

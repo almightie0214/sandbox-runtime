@@ -95,7 +95,7 @@ where
     match run(cli, &args) {
         Ok(()) => 0,
         Err(e) if e.is::<srt_win::persist::WriteDacDenied>() => {
-            eprintln!("srt-win: error: {e:#}");
+            diagnostic!("srt-win: error: {e:#}");
             let report = e
                 .downcast_ref::<srt_win::persist::WriteDacDenied>()
                 .unwrap();
@@ -112,8 +112,8 @@ where
         // Kept out by a profile grant or forget in progress: its own
         // exit code and one line of JSON, so the caller can say so.
         Err(e) if e.is::<srt_win::state_db::ProfileBusy>() => {
-            eprintln!("srt-win: error: {e:#}");
-            eprintln!(
+            diagnostic!("srt-win: error: {e:#}");
+            diagnostic!(
                 "{}",
                 serde_json::json!({
                     "code": "profile_operation_in_progress",
@@ -123,7 +123,7 @@ where
             srt_win::state_db::EXIT_PROFILE_BUSY
         }
         Err(e) => {
-            eprintln!("srt-win: error: {e:#}");
+            diagnostic!("srt-win: error: {e:#}");
             1
         }
     }
@@ -288,8 +288,6 @@ enum Cmd {
     /// the one `--allow-loopback`, or its absence, names; nothing is
     /// launched — re-run `srt-win install` for this mode).
     Exec {
-        #[command(flatten)]
-        idle: PermissionOptions,
         /// This session expects loopback open. Must be given exactly
         /// when `srt-win install --allow-loopback` installed it:
         /// on a difference in either direction nothing is launched
@@ -1490,7 +1488,7 @@ fn verify_egress(
     let (sb_sid, cred) = match r {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("srt-win: error: wfp verify: {e:#}");
+            diagnostic!("srt-win: error: wfp verify: {e:#}");
             return Ok(15);
         }
     };
@@ -1502,7 +1500,7 @@ fn verify_egress(
     // `allow_loopback_mismatch` tells the host that the repair
     // is an install with THIS session's loopback mode.
     if let Err(hint) = install::require_allow_loopback(allow_loopback) {
-        eprintln!("srt-win: error: wfp verify: {hint}");
+        diagnostic!("srt-win: error: wfp verify: {hint}");
         return finish(
             json!({
                 "egress_probe": "not-run",
@@ -1567,11 +1565,11 @@ fn verify_egress(
             allow_loopback,
         }
     };
-    let code = match logon::spawn_runner(&cred.user, &cred.pw, &sb_sid, None, &cmd, holder, None) {
+    let code = match logon::spawn_runner(&cred.user, &cred.pw, &sb_sid, None, &cmd, holder) {
         Ok(code) => code,
         Err(e) => {
             if let Some(j) = seclogon_error_json(&e) {
-                eprintln!("{j}");
+                diagnostic!("{j}");
                 return Ok(EXIT_SECLOGON_DISABLED);
             }
             return Err(e.context("spawn runner for egress probe"));
@@ -1603,7 +1601,7 @@ fn verify_egress(
     };
     let verdict = probe::verdict(&report, allow_loopback);
     for residual in &verdict.residuals {
-        eprintln!(
+        diagnostic!(
             "srt-win: warning: wfp verify: residual '{residual}': {}",
             match *residual {
                 probe::RESIDUAL_ANONYMOUS_EGRESS =>
@@ -1651,14 +1649,14 @@ fn verify_egress(
     // egress, say what else is reachable.
     if allow_loopback {
         let notice = wfp::open_loopback_notice();
-        eprintln!("srt-win: warning: wfp verify: {notice}");
+        diagnostic!("srt-win: warning: wfp verify: {notice}");
         doc["loopback_notice"] = json!(notice);
     }
     // Recorded open, yet the connect to the loopback listener was
     // blocked: the filters in place are not the recorded ones.
     if verdict.exit == probe::EXIT_LOOPBACK_MISMATCH {
         let hint = wfp::loopback_closed_hint();
-        eprintln!("srt-win: error: wfp verify: {hint}");
+        diagnostic!("srt-win: error: wfp verify: {hint}");
         doc["allow_loopback_mismatch"] = json!(true);
         doc["hint"] = json!(hint);
     }
@@ -1679,7 +1677,7 @@ fn grant_acl(
     // Kept grants are made only on an install of this build's setup
     // version; checked before the session database is opened.
     if persistent && let Err(e) = srt_win::install::require_current_setup() {
-        eprintln!("srt-win: error: acl grant --persistent: {e:#}");
+        diagnostic!("srt-win: error: acl grant --persistent: {e:#}");
         return Ok(15);
     }
     if !persistent && !input.create.is_empty() {
@@ -1730,7 +1728,7 @@ fn grant_acl(
                 let paths: Vec<String> = at.targets.iter().map(|(p, _)| p.clone()).collect();
                 persist::clear_for_unrestricted_grant(db, &paths)?;
                 for (p, e) in &at.bad_inputs {
-                    eprintln!("srt-win: skipped: '{p}': {e}");
+                    diagnostic!("srt-win: skipped: '{p}': {e}");
                 }
                 db.grant_ancestors(&grants, &sandbox_user_sid)?;
                 let (w, f) = db.apply_aces(&sandbox_user_sid, &at.targets)?;
@@ -1770,7 +1768,7 @@ fn grant_acl(
             )?;
             at.bad_inputs.extend(denies.bad_inputs);
             for (p, e) in &at.bad_inputs {
-                eprintln!("srt-win: skipped: '{p}': {e}");
+                diagnostic!("srt-win: skipped: '{p}': {e}");
             }
             let (kept, per_session_denies) =
                 persist::apply(db, &ids, &roots, &create, &denies.targets)?;
@@ -1812,13 +1810,16 @@ fn grant_acl(
         }
         // `DACL write(s)` counts tree walks: 0 once every root is
         // granted. Object-only writes are counted apart.
-        eprintln!(
+        diagnostic!(
             "srt-win: acl grant (persistent) — {} root(s): {} DACL write(s), \
                      {} path(s) unchanged, {} written without a walk of the tree",
-            k.roots, k.writes, k.unchanged, k.local_writes,
+            k.roots,
+            k.writes,
+            k.unchanged,
+            k.local_writes,
         );
     }
-    eprintln!(
+    diagnostic!(
         "srt-win: acl grant — {} path(s) ({} fresh, {} \
                  already held{}{}); recovery pruned {} dead \
                  broker(s), revoked {} orphan ACE(s)",
@@ -1846,7 +1847,7 @@ fn grant_acl(
         ));
     }
     if !bad_inputs.is_empty() {
-        eprintln!(
+        diagnostic!(
             "srt-win: {} input path(s) skipped (see above); \
                      exiting 2 (partial)",
             bad_inputs.len()
@@ -1883,16 +1884,12 @@ impl Release {
 
 // The exit hook blocks its own event loop. Wait outside the lock:
 // start already monitors progress and excludes legitimate lock waits.
-fn wait_for_start(pid: u32, holder_pid: u32) -> anyhow::Result<()> {
-    use anyhow::{Context, ensure};
+fn wait_for_start(pid: u32) -> anyhow::Result<()> {
+    use anyhow::Context;
     use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
         INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
-    ensure!(
-        pid != std::process::id() && pid != holder_pid && pid != 0,
-        "invalid start process"
-    );
     let start = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
         Ok(h) => srt_win::util::OwnedHandle(h),
         Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
@@ -1924,7 +1921,7 @@ fn release_acl(
             if json {
                 rows.push(None);
             }
-            eprintln!("srt-win: acl {name}: starting");
+            diagnostic!("srt-win: acl {name}: starting");
             let (entries, failed) = db.release_aces(sid, kinds)?;
             if kinds == state_db::KIND_GRANT {
                 db.release_kept()?;
@@ -1946,7 +1943,7 @@ fn release_acl(
                         .collect::<Vec<_>>(),
                 );
             }
-            eprintln!(
+            diagnostic!(
                 "srt-win: acl {name} — {} path(s), {} pending",
                 entries.len(),
                 pending.len()
@@ -1972,7 +1969,7 @@ fn release_acl(
         println!();
     }
     let (_, report) = result?;
-    eprintln!(
+    diagnostic!(
         "srt-win: recovery revoked {} orphan ACE(s)",
         report.aces_revoked
     );
@@ -2401,7 +2398,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             }
         }
 
-        // ─── status (combined) ─────────────────────────────────────
+        // ─── session startup ───────────────────────────────────────
         Cmd::Start {
             idle,
             holder_pid,
@@ -2419,7 +2416,11 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             let profile = (user["profile_grant"]["state"] != "none")
                 .then(|| profile_status_json(false, None));
             permission_idle::stage("start: write status");
-            println!("{}", json!({"user":user,"wfp":wfp,"profile":profile}));
+            writeln!(
+                std::io::stdout(),
+                "{}",
+                json!({"user":user,"wfp":wfp,"profile":profile})
+            )?;
             std::io::stdout().flush()?;
 
             // No permission lock while the host checks exclusions, refreshes
@@ -2479,6 +2480,8 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 std::process::exit(code);
             }
         }
+
+        // ─── status (combined) ─────────────────────────────────────
         Cmd::Status {
             sublayer_guid,
             idle,
@@ -2841,7 +2844,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 },
         } => {
             if let Some(pid) = after_start {
-                wait_for_start(pid, holder_pid)?;
+                wait_for_start(pid)?;
             }
             release_acl(idle, holder_pid, &sandbox_user_sid, Release::Session, true)?;
         }
@@ -3181,7 +3184,6 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
 
         // ─── exec ──────────────────────────────────────────────────
         Cmd::Exec {
-            idle,
             allow_loopback,
             deny_read,
             deny_read_except,
@@ -3416,7 +3418,6 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     capability_sids,
                 }),
                 session.as_ref().map(|(h, _)| h.raw()),
-                Some(idle.idle_timeout_ms),
             ) {
                 Ok(c) => c,
                 // The session ended first: the tree is gone. What this
@@ -3937,12 +3938,6 @@ mod tests {
         );
         assert!(seclogon_error_json(&anyhow::anyhow!("CreateProcessWithLogonW: other")).is_none());
         assert_eq!(EXIT_SECLOGON_DISABLED, 18);
-    }
-
-    #[test]
-    fn release_cannot_wait_on_its_own_holder() {
-        assert!(wait_for_start(42, 42).is_err());
-        assert!(wait_for_start(std::process::id(), 42).is_err());
     }
 
     /// Top-level `status` parses with and without `--sublayer-guid`.

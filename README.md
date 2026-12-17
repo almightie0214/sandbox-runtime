@@ -22,7 +22,9 @@ A lightweight sandboxing tool for enforcing filesystem and network restrictions 
 
 `SandboxManager.reset()`은 `srt-win acl release`를 한 번 실행합니다. 도우미는 같은 잠금 안에서 세션의 허용 권한을 먼저 회수하고, 회수가 모두 끝났을 때만 거부 권한을 해제합니다. 저장소에 유지하는 쓰기 권한의 수명은 그대로입니다.
 
-시작 도우미는 세션을 요청한 프로세스가 권한을 부여할 때까지 살아 있는지 잠금 안에서 확인합니다. 부여 후 검증 도중 그 프로세스가 끝나면 도우미가 직접 회수합니다. 시작 중에 취소하거나 종료 신호를 받으면 도우미가 끝난 뒤에 회수합니다. Node.js가 종료 처리기에서 더 이상 비동기 작업을 기다릴 수 없을 때는 회수 도우미가 시작 도우미의 종료를 먼저 기다립니다. 권한 잠금을 잡기 전에 기다리므로 부여와 회수의 순서가 뒤바뀌지 않습니다.
+시작 도우미는 권한 잠금을 얻은 뒤 세션 주인인 Node.js가 살아 있는지 확인합니다. 잠금을 기다리는 동안 Node.js만 끝나면 부여를 거부합니다. 통신 검증 중에 Node.js만 끝나면 시작 도우미가 이미 부여한 권한을 직접 회수합니다. 시작을 취소하거나 정상 종료할 때는 시작 도우미가 끝난 뒤에 회수합니다.
+
+Theora가 작업 개체를 닫으면 그 안의 Node.js와 시작 도우미가 함께 종료됩니다. 두 프로세스가 모두 끝나거나 시작 도우미가 이미 종료된 뒤 Node.js가 비정상 종료되면 세션 권한이 남을 수 있습니다. 다음 세션 시작이나 `srt-win acl recover`가 죽은 세션의 권한을 정리합니다. 그때까지 같은 샌드박스 계정을 쓰는 다른 명령이 남은 읽기 권한을 사용할 수 있습니다.
 
 ## Installation
 
@@ -832,9 +834,11 @@ A command waiting for the ACL lock pauses its idle check and waits without a dea
 
 The watcher runs inside the helper. If a process holding the lock is suspended or its watcher stalls, other commands can wait indefinitely. Hosts that need to detect this must monitor progress outside both the helper and the thread making synchronous calls. Uninstall still has a fixed 32-minute limit that includes removal of saved grants.
 
-During startup, SIGINT and SIGTERM cancel initialization like `reset()`. The host waits for the startup helper to finish before releasing permissions. On process exit, the synchronous release command waits for an outstanding startup process before taking the lock. A long operation in another session can delay shutdown. Forced termination of both processes can still require dead-holder recovery on the next permission operation.
+During startup, SIGINT and SIGTERM cancel initialization like `reset()`. On orderly process exit, the synchronous release command waits for the startup helper before taking the permission lock. Another session can delay shutdown. The host cannot handle a second Ctrl+C while it waits.
 
-The idle check stays active during Windows logon. Before Windows returns the runner handle, only the broker's I/O is observable. An unusually short idle limit can therefore interrupt a slow logon. For `exec` the launch monitor ends once the command is sent, so it places no deadline on the command itself.
+On Windows, `start` uses `detached: true` so it can finish cleanup if Node.js alone dies. This leaves the helper in Theora's enclosing job, which kills both processes when it closes. After joint termination, or a host crash after startup has finished, the next recovery pass reclaims any outstanding session permissions. Until then other commands using the same account may share the remaining access.
+
+The startup helper keeps its idle check active through Windows logon. Before Windows returns the runner handle, only the broker's I/O is observable. Theora monitors worker startup until the worker is ready. `exec` has no separate logon timer. Keep `exec` attached so host termination also stops the command. A forced stop can leave per-command denies until recovery.
 
 Await `SandboxManager.reset()`. It closes the proxies and clears session state even when permission cleanup fails, then rejects with a `WindowsSandboxError`. An idle stop reports `srt_win_timeout`. An incomplete release reports `acl_release_failed` with the failed paths and reasons when available. Each `acl restore` or `acl revoke` result has a path, status and a `pending` flag set by the helper. A replaced or deleted deny target reports `mismatch` with no pending work. A deny may remain on the original object if it was moved.
 
