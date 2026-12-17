@@ -855,7 +855,7 @@ for (const op of [
     & $Exe acl grant --holder-pid $PID --sandbox-user-sid $sbSid 2>&1 | Out-String
   if ($LASTEXITCODE -ne 0 -and (Sddl $pb) -notmatch [regex]::Escape(";;;$sbSid)")) { Ok 'P8: a per-session acl grant is refused while a persistent grant exists' }
   else { Fail "P8: a per-session acl grant was not refused (exit=$LASTEXITCODE): $raw" }
-  $dbDir = Join-Path $env:LOCALAPPDATA 'theora-sandbox'
+  $dbDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.theora-sandbox'
   Remove-Item (Join-Path $dbDir 'state.db*') -Force -ErrorAction SilentlyContinue
   if (Test-Path (Join-Path $dbDir 'state.db')) { Fail 'P8: could not delete the state database — the next rows prove less' }
   Refused 'after the state database is deleted'

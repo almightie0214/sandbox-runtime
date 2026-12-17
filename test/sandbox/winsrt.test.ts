@@ -2641,6 +2641,22 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     expect(result[0]?.path).toBe('folder'.repeat(200))
   })
 
+  it('start accepts an unprovisioned status even when the helper exits without reading stdin', async () => {
+    const status = {
+      user: { user: { exists: false }, cred_present: false },
+      wfp: { state: 'absent', filters: 0 },
+      profile: null,
+    }
+    await using start = await winUtils.openWindowsStart({
+      srtWin: {
+        exe: process.execPath,
+        prependArgs: ['-e', `console.log('${JSON.stringify(status)}')`],
+      },
+    })
+    expect(start.user.provisioned).toBe(false)
+    expect(start.user.credPresent).toBe(false)
+  })
+
   it('start sends no grant until status is checked and refuses a missing probe report', async () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const sent: SessionRequest[] = []
@@ -8061,13 +8077,13 @@ describe('Windows profile read grant (pure, all platforms)', () => {
       })
     }
 
-    describe('an outdated grant it may narrow by itself', () => {
+    describe('resuming a grant after the state directory moved', () => {
       const refreshable = (patch: Record<string, unknown> = {}) => ({
         ...current(),
-        state: 'outdated',
-        reason: 'made with list version 3; this build has 4',
-        list_version: 4,
-        recorded_list_version: 3,
+        state: 'incomplete',
+        reason: 'grant interrupted',
+        list_version: 5,
+        recorded_list_version: 5,
         same_profile: true,
         last_operation: 'grant',
         ...patch,
@@ -8081,27 +8097,19 @@ describe('Windows profile read grant (pure, all platforms)', () => {
         JSON.stringify({ ...JSON.parse(grantJson()), ...patch })
       const staleItem = { path: 'C:\\p\\Documents', reason: 'copies beneath' }
 
-      for (const [what, patch] of [
-        ['an older list on the same profile', {}],
-        [
-          'a grant cut short',
-          { state: 'incomplete', recorded_list_version: 4 },
-        ],
-      ] as const) {
-        it(`${what}: refreshed before the session starts, and the session runs on it`, async () => {
-          profileStatus = until(refreshable(patch))
-          await SandboxManager.initialize(config())
-          expect(asyncCalls.filter(a => a[0] === 'profile')).toEqual([
-            ['profile', 'grant', '--json'],
-          ])
-          expect(names()).toEqual([
-            'profile status',
-            'profile status',
-            'acl grant',
-          ])
-          expect(SandboxManager.getWindowsProfileRead()).toBe('granted')
-        })
-      }
+      it('resumes an interrupted grant before the session starts', async () => {
+        profileStatus = until(refreshable())
+        await SandboxManager.initialize(config())
+        expect(asyncCalls.filter(a => a[0] === 'profile')).toEqual([
+          ['profile', 'grant', '--json'],
+        ])
+        expect(names()).toEqual([
+          'profile status',
+          'profile status',
+          'acl grant',
+        ])
+        expect(SandboxManager.getWindowsProfileRead()).toBe('granted')
+      })
 
       for (const [what, patch] of [
         [
@@ -8120,20 +8128,23 @@ describe('Windows profile read grant (pure, all platforms)', () => {
         ],
         ['another profile', { same_profile: false }],
         ['a status that does not say whose it is', { same_profile: undefined }],
-        ['a record newer than this build', { recorded_list_version: 5 }],
+        [
+          'a record newer than this build',
+          { state: 'outdated', recorded_list_version: 6 },
+        ],
         [
           'a run cut short on a record newer than this build',
           {
             state: 'incomplete',
-            recorded_list_version: 5,
+            recorded_list_version: 6,
           },
         ],
         [
-          'a record older than the narrowing range',
-          { recorded_list_version: 2 },
+          'a grant made before the state directory moved',
+          { state: 'outdated', recorded_list_version: 4 },
         ],
-        ['a list beyond the narrowing range', { list_version: 5 }],
-        ['the same list', { recorded_list_version: 4 }],
+        ['a list beyond the narrowing range', { list_version: 6 }],
+        ['the same list', { state: 'outdated' }],
         ['a status without versions', { list_version: undefined }],
       ] as const) {
         it(`${what}: profile_grant_outdated, and the grant is not run`, async () => {

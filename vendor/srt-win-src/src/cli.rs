@@ -138,8 +138,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Write user, WFP and profile status as one JSON line. After the host
-    /// validates it, read one StartRequest from stdin, grant the session and
+    /// Write user, WFP and profile status as one JSON line. Exit there if
+    /// unprovisioned. Otherwise read one StartRequest, grant the session and
     /// print its warnings, then the behavioral probe report (one line each).
     Start {
         #[command(flatten)]
@@ -851,6 +851,29 @@ struct StartRequest {
     grant: AclGrantInput,
     target: String,
     allow_loopback: bool,
+}
+
+fn read_start_request(
+    user: &serde_json::Value,
+    mut input: impl std::io::Read,
+) -> anyhow::Result<Option<StartRequest>> {
+    use anyhow::Context;
+
+    // The host rejects this status and waits for us to close. It cannot
+    // send a grant, so don't depend on EOF from an unwritten stdin pipe.
+    if user["user"]["exists"] != true || user["cred_present"] != true {
+        return Ok(None);
+    }
+    // No permission lock while the host checks exclusions, refreshes
+    // an outdated profile or binds its probe listener. EOF cancels.
+    let mut buf = String::new();
+    permission_idle::waiting(|| input.read_to_string(&mut buf)).context("read start request")?;
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(&buf)
+        .map(Some)
+        .context("parse start request")
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -2404,7 +2427,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             holder_pid,
             sublayer_guid,
         } => {
-            use std::io::{Read, Write};
+            use std::io::Write;
             let _watch = permission_idle::watch(idle.idle_timeout_ms, "start: user status")?;
             let holder = srt_win::state_db::open_holder(holder_pid)?;
             srt_win::state_db::require_live_holder(holder.raw())?;
@@ -2423,16 +2446,10 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             )?;
             std::io::stdout().flush()?;
 
-            // No permission lock while the host checks exclusions, refreshes
-            // an outdated profile or binds its probe listener. EOF cancels.
-            let mut buf = String::new();
-            permission_idle::waiting(|| std::io::stdin().read_to_string(&mut buf))
-                .context("read start request")?;
-            permission_idle::stage("start: acl grant");
-            if buf.is_empty() {
+            let Some(req) = read_start_request(&user, std::io::stdin())? else {
                 return Ok(());
-            }
-            let req: StartRequest = serde_json::from_str(&buf).context("parse start request")?;
+            };
+            permission_idle::stage("start: acl grant");
             let roots = req
                 .grant
                 .write
@@ -3838,6 +3855,23 @@ mod tests {
     }
 
     #[test]
+    fn unprovisioned_start_never_reads_the_request_pipe() {
+        for (exists, cred) in [(false, false), (false, true), (true, false)] {
+            let user = serde_json::json!({"user":{"exists":exists}, "cred_present":cred});
+            let mut input = &b"not a request"[..];
+            assert!(read_start_request(&user, &mut input).unwrap().is_none());
+            assert_eq!(input, b"not a request");
+        }
+        let ready = serde_json::json!({"user":{"exists":true}, "cred_present":true});
+        assert!(
+            read_start_request(&ready, std::io::empty())
+                .unwrap()
+                .is_none()
+        );
+        assert!(read_start_request(&ready, &b"not a request"[..]).is_err());
+    }
+
+    #[test]
     fn startup_requires_a_probe_and_uses_the_permission_idle_limit() {
         let cli = Cli::try_parse_from([
             "srt-win",
@@ -3865,7 +3899,10 @@ mod tests {
         });
         assert!(serde_json::from_value::<StartRequest>(request.clone()).is_err());
         request["target"] = serde_json::json!("127.0.0.1:65535");
-        let req: StartRequest = serde_json::from_value(request).unwrap();
+        let ready = serde_json::json!({"user":{"exists":true}, "cred_present":true});
+        let req = read_start_request(&ready, request.to_string().as_bytes())
+            .unwrap()
+            .unwrap();
         assert_eq!(req.grant.write, ["work"]);
         assert_eq!(req.grant.create, ["new"]);
     }
