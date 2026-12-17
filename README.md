@@ -791,9 +791,38 @@ After install, `SandboxManager.initialize()` and the `theora-srt` CLI work as on
 
 Programmatic install/uninstall are exported as `installWindowsSandbox()` / `uninstallWindowsSandbox()`.
 
-**Upgrading to `0.0.83-theora.10` on Windows.** Stop all sandbox sessions and commands before upgrading. Upgrade every copy of the helper you use, then delete the old `%LOCALAPPDATA%\theora-sandbox` directory. The new helper starts a fresh permissions database and never imports the old one. If you used the profile read grant, run `srt-win profile grant` again before starting a session to apply the new exclusion list.
+#### Upgrading to `0.0.83-theora.10` on Windows
+
+**A profile read grant made with list version 4 blocks session startup with `profile_grant_outdated` if you carry it over.** This release uses list version 5. It removes the old database directory from the exclusions, so the library will not apply the change automatically.
+
+**Clean up with the old helper before upgrading.** The new helper never opens `%LOCALAPPDATA%\theora-sandbox\state.db`. Only the old database has the full details of interrupted sessions, unfinished `allowCreate` cleanup, kept write grants and per-path profile permissions. Discarding it first can leave the sandbox group able to write a working directory without a record of that access.
+
+1. Stop all sandbox sessions and commands. For each Windows user who ran them, sign in as that user and reconnect any disks holding granted paths. Save any custom profile grant options for later.
+2. With the **old** `srt-win`, run `srt-win acl recover` to release permissions left by dead sessions. Check `srt-win user status`. For kept writes or unfinished creation cleanup, run `srt-win acl forget --all`. For a recorded profile read grant, run `srt-win profile forget`.
+3. Run the old `srt-win user status` again. Both `persistent_grants.state` and `profile_grant.state` must be `none`. Under `persistent_grants`, check that `roots`, `pending` and `create_pending` are all empty. A disconnected disk can leave pending work even when the state says `none`. If a command fails, a state is `unknown` or anything remains, stop here and follow the recovery steps below.
+4. Once everyone has finished cleanup, upgrade every copy of the helper. Then delete each user's old `%LOCALAPPDATA%\theora-sandbox` folder. Keep the machine store at `%ProgramData%\theora-sandbox`.
+5. With the **new** helper, run `srt-win profile grant` with your saved options if you want profile access. The next session recreates the write grants requested by its configuration.
 
 The database, its SQLite side files and `.acl-init.lock` now share `%USERPROFILE%\.theora-sandbox`. Here `%USERPROFILE%` means the profile Windows reports for the calling user, even when a worker changes the environment variables. Keeping these files outside AppData prevents packaged applications from redirecting new files to a private copy.
+
+##### If recovery fails or grants remain
+
+Keep sessions stopped. Reconnect missing volumes, resolve access errors and retry steps 2–3 first. If the database is damaged, preserve the **whole** old folder, including any `state.db-wal` and `state.db-shm`, and export `HKCU\Software\theora-sandbox\PersistentGrants` from Registry Editor as the affected user. Check any packaged app's private copy under `%LOCALAPPDATA%\Packages\<package>\LocalCache\Local\theora-sandbox` too. Inspect separate copies with a SQLite viewer. Never mix files from different copies.
+
+| Where to look | What to check and clean up |
+| --- | --- |
+| Registry values `Roots`, `Pending`, `ProfilePaths`, `GroupSid` and `PreviousGroupSids` | List the write roots, deferred removals, profile paths and current or former sandbox group identifiers. Cross-check them against the database and your session configurations, including working directories. |
+| `brokers`, `ace_holders`, `working_aces` | Match dead sessions to paths, including parent directories with traversal access. Remove their leftover sandbox permissions, releasing allows before corresponding denies. |
+| `persistent_roots`, `persistent_writes`, `persistent_denies`, `profile_paths` and `profile_revokes` | Check recorded paths and inherited copies below them. Remove the helper's kept group and per-root capability write entries, related protection entries and profile read or deny entries. Use the recorded file identities and permission specifications to distinguish moved objects and pre-existing rights. |
+| `create_roots`, `create_children` and `create_cleanup_errors` | Remove only the creation permissions the helper added on the root. Compare immediate child file IDs with the original snapshot. In confirmed new subtrees, remove sandbox account entries and transfer sandbox-owned objects back to the calling user. Preserve the files and existing children. |
+
+Inspect each object's **Properties → Security → Advanced** or use [`icacls "path"`](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls). Check the account (`theora-sandbox` by default), group (`theora-sandbox-users`) and recorded identifiers. Remove confirmed entries at their source and verify descendants. Preserve unrelated permissions and installation protections. If records are unreadable or you cannot establish which entries or children were added, restore a verified backup or have an administrator audit the affected trees before proceeding. Do not reset whole permission lists or use `--force` to make records disappear.
+
+**If the new helper refuses an ordinary-token grant**, check `srt-win user status` and its `reason` fields. The registry key survives the move. Recorded roots, pending removals on reconnected disks, a profile grant or unreadable records can block `acl grant` without `--persistent`. With `EverEnabled` set, a missing or unreadable database can also block it. An empty key alone is harmless. Retry the relevant `forget` commands and verify step 3.
+
+**Last resort for a corrupt old database.** Deleting registry records alone leaves file permissions in place. First have an administrator verify that all affected disks were checked, the permissions above were cleaned up and no current grants depend on the records. If the commands still cannot clear the stale records, set the damaged old folder aside intact. With the registry export saved, remove only the affected user's obsolete `HKCU\Software\theora-sandbox\PersistentGrants` key in Registry Editor. Repeat the status checks in step 3 before continuing. An empty status after this reset cannot prove that the files are safe.
+
+#### Other setup changes
 
 **Upgrading from setup version 3 or earlier requires one more `theora-srt windows-install` with administrator approval.** Setup version 4 updates the installed write denies to include `FILE_DELETE_CHILD`. The command upgrades the existing installation in place. Until then, `initialize()` and `checkDependencies()` report a setup version mismatch. Older builds that check the setup version will also refuse to run after this upgrade.
 
