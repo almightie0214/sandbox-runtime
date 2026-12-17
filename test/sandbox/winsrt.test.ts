@@ -2641,6 +2641,22 @@ describe('windows-sandbox-utils async twins (pure, all platforms)', () => {
     expect(result[0]?.path).toBe('folder'.repeat(200))
   })
 
+  it('start accepts an unprovisioned status even when the helper exits without reading stdin', async () => {
+    const status = {
+      user: { user: { exists: false }, cred_present: false },
+      wfp: { state: 'absent', filters: 0 },
+      profile: null,
+    }
+    await using start = await winUtils.openWindowsStart({
+      srtWin: {
+        exe: process.execPath,
+        prependArgs: ['-e', `console.log('${JSON.stringify(status)}')`],
+      },
+    })
+    expect(start.user.provisioned).toBe(false)
+    expect(start.user.credPresent).toBe(false)
+  })
+
   it('start sends no grant until status is checked and refuses a missing probe report', async () => {
     const srtWin = resolveSrtWin({ path: process.execPath })
     const sent: SessionRequest[] = []
