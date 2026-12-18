@@ -1215,6 +1215,14 @@ async function initializeOnce(
 
 function checkCreateConfig(c: SandboxRuntimeConfig) {
   const roots = c.filesystem.allowCreate
+  const temps = c.filesystem.allowPrivateTemp
+  if (temps?.length) {
+    if (getPlatform() !== 'windows' || c.windows?.backend === 'mxc')
+      throw new Error('filesystem.allowPrivateTemp requires Windows srt-win')
+    if (c.filesystem.disabled)
+      throw new Error('allowPrivateTemp requires filesystem enforcement')
+    return expandWindowsWriteGrants(c.filesystem.allowWrite, roots, temps)
+  }
   if (!roots?.length) return
   if (c.filesystem.disabled)
     throw new Error('allowCreate requires filesystem enforcement')
@@ -1491,6 +1499,15 @@ async function initializeSteps(
     ) {
       throw windowsSrtWinOutdatedError('allow-create', 'filesystem.allowCreate')
     }
+    if (
+      runtimeConfig.filesystem.allowPrivateTemp?.length &&
+      !u.capabilities.includes('allow-private-temp')
+    ) {
+      throw windowsSrtWinOutdatedError(
+        'allow-private-temp',
+        'filesystem.allowPrivateTemp',
+      )
+    }
     // srt-win refuses to launch on an install of another setup
     // version; checked before anything is granted.
     const staleSetup = windowsSetupVersionMismatch(
@@ -1648,7 +1665,11 @@ async function initializeSteps(
       }),
       ...windowsProfileExclusionConflicts(ownRead, profileExclusions),
       ...windowsProfileExclusionConflicts(
-        [...acc.grantWrite, ...(acc.grantCreate ?? [])],
+        [
+          ...acc.grantWrite,
+          ...(acc.grantCreate ?? []),
+          ...(acc.grantPrivateTemp ?? []),
+        ],
         profileExclusions,
         {
           write: true,
@@ -1716,6 +1737,7 @@ async function initializeSteps(
         readSpellings: acc.readSpellings,
         write: acc.grantWrite,
         create: acc.grantCreate,
+        privateTemp: acc.grantPrivateTemp,
         denyRead: acc.denyRead,
         denyWrite: acc.denyWrite,
         allowProfileExclusions: override,
@@ -2342,6 +2364,9 @@ function getFsWriteConfig(): FsWriteRestrictionConfig {
 
   return {
     allowOnly,
+    ...(config.filesystem.allowPrivateTemp?.length && {
+      allowPrivateTemp: config.filesystem.allowPrivateTemp,
+    }),
     ...(config.filesystem.allowCreate?.length && {
       allowCreate: config.filesystem.allowCreate,
     }),
@@ -2394,12 +2419,14 @@ function computeWindowsFsAccessSet(
   // exact target path). `mode: 'grant'` drops them (a grant on
   // nothing is meaningless).
   // Reuse exactly the write grants checked before initialization.
-  const { allowWrite, allowCreate, spellings } =
-    checkedGrants ?? expandWindowsWriteGrants(fs.allowWrite, fs.allowCreate)
+  const { allowWrite, allowCreate, allowPrivateTemp, spellings } =
+    checkedGrants ??
+    expandWindowsWriteGrants(fs.allowWrite, fs.allowCreate, fs.allowPrivateTemp)
   const access = rankWindowsFsAccess({
     allowRead: expandWindowsReadGrants(fs.allowRead ?? [], spellings),
     allowWrite,
     allowCreate,
+    allowPrivateTemp,
     denyRead: expand(fs?.denyRead ?? [], { mode: 'deny' }),
     denyWrite: expand(fs?.denyWrite ?? [], { mode: 'deny' }),
     credentialDeny: [
@@ -2450,6 +2477,7 @@ function rawWindowsFsInputs(c: SandboxRuntimeConfig) {
     allowRead: [...(c.filesystem.allowRead ?? [])],
     allowWrite: [...c.filesystem.allowWrite],
     allowCreate: [...(c.filesystem.allowCreate ?? [])],
+    allowPrivateTemp: [...(c.filesystem.allowPrivateTemp ?? [])],
     credFiles: getCredentialDenyReadPaths(c.credentials),
   }
 }
@@ -2465,6 +2493,7 @@ function sameRawWindowsFsInputs(
     samePathEntries(a.allowRead, b.allowRead) &&
     samePathEntries(a.allowWrite, b.allowWrite) &&
     samePathEntries(a.allowCreate, b.allowCreate) &&
+    samePathEntries(a.allowPrivateTemp, b.allowPrivateTemp) &&
     samePathEntries(a.credFiles, b.credFiles)
   )
 }
@@ -2804,6 +2833,10 @@ async function wrapWithSandboxOnce(
   // its `disabled` (defaulting to false) wins outright. A global
   // disabled=true must not silently discard a per-call tightening that
   // omits the new key.
+  if (customConfig?.filesystem?.allowPrivateTemp?.length)
+    throw new Error(
+      'filesystem.allowPrivateTemp requires session initialization',
+    )
   const create =
     customConfig?.filesystem?.allowCreate ?? config?.filesystem.allowCreate
   if (create?.length && getPlatform() === 'macos')
@@ -3168,6 +3201,10 @@ async function wrapWithSandboxArgv(
     // Per-exec allowRead/allowWrite throw — `srt-win exec` only
     // exposes `--deny-*`; per-exec grants are not implemented.
     const fsCfg = customConfig?.filesystem
+    if (fsCfg?.allowPrivateTemp?.length)
+      throw new Error(
+        'Per-exec filesystem.allowPrivateTemp is not supported on Windows',
+      )
     const maskedFiles = windowsMaskedFileDenies(credentialRestrictions)
     let rawRead: readonly FilesystemPathEntry[] = []
     let rawWrite: readonly FilesystemPathEntry[] = []
@@ -3271,6 +3308,7 @@ async function wrapWithSandboxArgv(
           ...(windowsFsStampedSet?.grantRead ?? []),
           ...(windowsFsStampedSet?.grantWrite ?? []),
           ...(windowsFsStampedSet?.grantCreate ?? []),
+          ...(windowsFsStampedSet?.grantPrivateTemp ?? []),
         ],
         perExecDenyRead,
       ),
@@ -3281,6 +3319,7 @@ async function wrapWithSandboxArgv(
       // the caller marks as safe without granting write.
       cwd,
       allowWrite: windowsFsStampedSet?.grantWrite,
+      privateTemp: windowsFsStampedSet?.grantPrivateTemp?.[0],
       gitSafeDirectories: getGitSafeDirectories(customConfig),
       caCertPath: mitmCA?.trustBundlePath,
       // srt-win verifies the holder and otherwise holds for the command
@@ -3291,6 +3330,7 @@ async function wrapWithSandboxArgv(
       writeRoots: windowsFsStampedSet && [
         ...windowsFsStampedSet.grantWrite,
         ...(windowsFsStampedSet.grantCreate ?? []),
+        ...(windowsFsStampedSet.grantPrivateTemp ?? []),
       ],
       binShell: parseWindowsBinShell(binShell),
       srtWin: customConfig?.windows?.srtWin
@@ -3334,6 +3374,8 @@ function assertMxcSessionConfig(c: Partial<SandboxRuntimeConfig>): void {
   // MXC is allow-list in both directions: "no filesystem restrictions"
   // has no faithful mapping, and the nearest request would restrict.
   if (c.filesystem?.disabled) refuse('filesystem.disabled')
+  if (c.filesystem?.allowPrivateTemp?.length)
+    refuse('filesystem.allowPrivateTemp')
   if (c.filesystem?.allowCreate?.length) refuse('filesystem.allowCreate')
   // A host proxy without a peer identity needs host loopback open, and
   // MXC promises nothing about other loopback ports either way, so

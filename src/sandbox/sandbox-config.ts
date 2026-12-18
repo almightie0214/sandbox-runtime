@@ -977,6 +977,12 @@ export const FilesystemConfigSchema = z
         'Paths to re-allow reading within denied regions (takes precedence over denyRead). ' +
           'Use with denyRead to deny a broad region then allow back specific subdirectories.',
       ),
+    allowPrivateTemp: z
+      .array(filesystemPathSchema)
+      .optional()
+      .describe(
+        'Windows srt-win only. Empty, host-owned disposable directories for this session. The first sets TEMP and TMP. All contents are deleted on release. Never use a repository or shared directory.',
+      ),
     allowCreate: z
       .array(filesystemPathSchema)
       .optional()
@@ -1000,6 +1006,16 @@ export const FilesystemConfigSchema = z
     const writes = new Set(
       fs.allowWrite.map(p => (typeof p === 'string' ? p : p.path)),
     )
+    for (const [i, p] of (fs.allowPrivateTemp ?? []).entries()) {
+      if (fs.disabled || writes.has(p) || fs.allowCreate?.includes(p)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['allowPrivateTemp', i],
+          message:
+            'allowPrivateTemp requires filesystem enforcement and a separate directory',
+        })
+      }
+    }
     for (const [i, p] of (fs.allowCreate ?? []).entries()) {
       if (writes.has(p) || fs.disabled) {
         ctx.addIssue({

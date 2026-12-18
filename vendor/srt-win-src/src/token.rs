@@ -51,9 +51,9 @@ use windows::Win32::Security::{
     GetTokenInformation, InitializeAcl, LUA_TOKEN, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
     PSID, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY, SecurityImpersonation, SetTokenInformation,
     TOKEN_ACCESS_INFORMATION, TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL, TOKEN_GROUPS,
-    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_USER,
-    TokenAccessInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenPrimary,
-    TokenPrivileges, TokenRestrictedSids, TokenUser, WRITE_RESTRICTED,
+    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_USER,
+    TokenAccessInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenOwner,
+    TokenPrimary, TokenPrivileges, TokenRestrictedSids, TokenUser, WRITE_RESTRICTED,
 };
 use windows::Win32::System::SystemServices::SE_GROUP_LOGON_ID;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -169,9 +169,14 @@ pub fn own_token_restriction() -> Result<TokenRestriction> {
     token_restriction(h.raw())
 }
 
-fn token_user_sid(tok: HANDLE) -> Result<String> {
+pub(crate) fn token_user_sid(tok: HANDLE) -> Result<String> {
     let buf = get_token_info(tok, TokenUser)?;
-    psid_to_string(unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid })
+    psid_to_string(unsafe { buf.as_ptr().cast::<TOKEN_USER>().read_unaligned().User.Sid })
+}
+
+pub(crate) fn token_owner_sid(tok: HANDLE) -> Result<String> {
+    let buf = get_token_info(tok, TokenOwner)?;
+    psid_to_string(unsafe { buf.as_ptr().cast::<TOKEN_OWNER>().read_unaligned().Owner })
 }
 
 /// `SE_GROUP_INTEGRITY` attribute (winnt.h). Required on the

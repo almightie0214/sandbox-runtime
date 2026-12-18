@@ -504,6 +504,7 @@ type SessionRequest = {
     read: string[]
     write: string[]
     create?: string[]
+    privateTemp?: string[]
     denyRead: string[]
     denyWrite: string[]
   }
@@ -4270,7 +4271,11 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
           if (grant.status !== 0) return grant
           verifyCalls.push({
             target: req.target,
-            writeRoots: [...req.grant.write, ...(req.grant.create ?? [])],
+            writeRoots: [
+              ...req.grant.write,
+              ...(req.grant.create ?? []),
+              ...(req.grant.privateTemp ?? []),
+            ],
           })
           return exit(0, grant.stdout + '\n' + verifyResult)
         })
@@ -4485,6 +4490,38 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       await SandboxManager.initialize(cfg)
       const input = acl[0].stdin as Record<string, string[]>
       expectTargets(input.create, [literal])
+    })
+
+    it('allowPrivateTemp requires a new helper and passes a separate session root', async () => {
+      const cfg = config()
+      const root = join(dir, 'private')
+      mkdirSync(root)
+      cfg.filesystem.allowPrivateTemp = [root]
+      expect((await rejection(cfg)).message).toContain('allowPrivateTemp')
+      cfg.filesystem.allowWrite = [join(root, 'future')]
+      expect((await rejection(cfg)).message).toContain('allowPrivateTemp')
+      cfg.filesystem.allowWrite = []
+      cfg.filesystem.allowCreate = [dir]
+      expect((await rejection(cfg)).message).toContain('allowPrivateTemp')
+      cfg.filesystem.allowCreate = []
+      expect((await rejection(cfg)).code).toBe('srt_win_outdated')
+      expect(acl).toHaveLength(0)
+      capabilities = [...SRT_WIN_CAPABILITIES, 'allow-private-temp']
+      await SandboxManager.initialize(cfg)
+      const input = acl[0].stdin as Record<string, string[]>
+      expectTargets(input.privateTemp, [root])
+      expect(input.write).toEqual([])
+      expect(verifyCalls[0]?.writeRoots).toEqual(input.privateTemp)
+      const { argv } = await SandboxManager.wrapWithSandboxArgv('echo x')
+      expect(argv[argv.indexOf('--write-root') + 1]).toBe(input.privateTemp[0])
+      expect(argv).toContain('TEMP=' + input.privateTemp[0])
+      expect(argv).toContain('TMP=' + input.privateTemp[0])
+      // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
+      await expect(
+        SandboxManager.wrapWithSandboxArgv('echo x', undefined, cfg),
+      ).rejects.toThrow('allowPrivateTemp')
+      await SandboxManager.reset()
+      expect(subs()).toEqual(['grant', 'release'])
     })
 
     it('allowCreate uses a distinct grant but the same token and holder', async () => {

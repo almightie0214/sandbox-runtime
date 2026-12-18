@@ -1777,7 +1777,7 @@ fn apply_checked(
 /// The capability SIDs of `roots`, for the child token. A root with
 /// none recorded for the object now at its path is an error: the
 /// command must not run with a shorter list than asked.
-pub fn capability_sids_for(roots: &[String]) -> Result<Vec<String>> {
+pub fn capability_sids_for(roots: &[String], holder: Option<u32>) -> Result<Vec<String>> {
     if roots.is_empty() {
         return Ok(Vec::new());
     }
@@ -1788,7 +1788,11 @@ pub fn capability_sids_for(roots: &[String]) -> Result<Vec<String>> {
         let (canon, _) =
             path_id::canonicalize_path(raw).map_err(|e| anyhow!("write root '{raw}': {e}"))?;
         let cur = path_id::capture_file_id(&canon)?;
-        match crate::create::capability(&conn, &canon)?.or(root_row(&conn, &canon)?) {
+        let session_root = crate::create::capability(&conn, &canon)?;
+        if session_root.is_some() {
+            crate::create::check_holder(&conn, &canon, holder)?;
+        }
+        match session_root.or(root_row(&conn, &canon)?) {
             Some((id, sid)) if id == cur && is_capability_sid(&sid) => {
                 if !out.contains(&sid) {
                     out.push(sid);
@@ -2722,6 +2726,49 @@ mod tests {
             err.to_string()
                 .contains("invalid session database schema for create_cleanup_errors")
         );
+    }
+
+    #[test]
+    fn private_temp_is_exclusive_and_never_adopts_another_object() {
+        use crate::create::{check_holder, check_private, forget, grant_private};
+        let t = creation_scratch();
+        let db = crate::state_db::locked_for_tests();
+        let a = format!(r"{}\scratch", t.root);
+        let b = format!(r"{}\moved", t.root);
+        let roots = std::slice::from_ref(&a);
+        let outer = std::slice::from_ref(&t.root);
+        assert!(crate::create::private_roots(roots).is_err());
+        std::fs::create_dir(&a).unwrap();
+        let file = format!(r"{a}\keep");
+        std::fs::write(&file, b"keep").unwrap();
+        assert!(check_private(&db, roots, &[], &[], &[]).is_err());
+        std::fs::remove_file(&file).unwrap();
+        assert!(check_private(&db, roots, outer, &[], &[]).is_err());
+        assert!(check_private(&db, roots, &[], outer, &[]).is_err());
+        check_private(&db, roots, &[], &[], &[]).unwrap();
+        grant_private(&db, &t.ids, roots).unwrap();
+        let conn = db.conn();
+        assert!(check_holder(conn, &a, None).is_err());
+        assert!(check_private(&db, roots, &[], &[], &[]).is_err());
+        assert!(check_private(&db, &[], &[], outer, &[]).is_err());
+        let owner = acl::read_aces(&a)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.sid == acl::SID_OWNER_RIGHTS)
+            .unwrap();
+        assert_eq!(
+            (owner.flags, owner.mask),
+            (0, acl::Mask::READ_CONTROL.bits())
+        );
+        std::fs::rename(&a, &b).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        std::fs::write(&file, b"keep").unwrap();
+        assert!(forget(conn, &a).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        std::fs::remove_dir_all(&a).unwrap();
+        std::fs::rename(&b, &a).unwrap();
+        forget(conn, &a).unwrap();
+        assert!(!crate::create::recorded(conn, &a).unwrap());
     }
 
     #[test]

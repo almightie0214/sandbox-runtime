@@ -1,12 +1,12 @@
 {
   "name": "@almightie0214/sandbox-runtime",
-  "version": "0.0.83-theora.10",
+  "version": "0.0.83-theora.11",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "@almightie0214/sandbox-runtime",
-      "version": "0.0.83-theora.10",
+      "version": "0.0.83-theora.11",
       "license": "Apache-2.0",
       "dependencies": {
         "@pondwader/socks5-server": "^1.0.10",

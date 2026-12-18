@@ -131,6 +131,10 @@ CREATE TABLE IF NOT EXISTS create_roots (
   canonical_path TEXT PRIMARY KEY, file_id BLOB NOT NULL, capability_sid TEXT NOT NULL,
   sandbox_sid TEXT NOT NULL, group_sid TEXT NOT NULL, added INTEGER NOT NULL
 );
+-- Exclusive, initially empty disposable roots. Only these rows authorize deletion.
+CREATE TABLE IF NOT EXISTS private_temp_roots (
+  canonical_path TEXT PRIMARY KEY REFERENCES create_roots(canonical_path) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS create_children (
   root TEXT NOT NULL REFERENCES create_roots(canonical_path) ON DELETE CASCADE,
   name TEXT NOT NULL, file_id INTEGER NOT NULL, PRIMARY KEY(root, name)
@@ -2437,7 +2441,7 @@ pub(crate) fn require_live_holder(h: HANDLE) -> Result<()> {
     }
 }
 
-fn pid_create_time(pid: u32) -> Result<i64> {
+pub(crate) fn pid_create_time(pid: u32) -> Result<i64> {
     if pid == std::process::id() {
         return process_create_time(unsafe { GetCurrentProcess() });
     }

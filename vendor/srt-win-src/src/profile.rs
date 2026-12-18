@@ -179,6 +179,10 @@ impl Opened {
 /// Open `path` itself: if its last component is a link, the link, not
 /// what it points at. Attributes and identity come from the handle.
 fn open_no_follow(path: &str, access: u32) -> Result<Opened> {
+    open_no_follow_with(path, access, true)
+}
+
+fn open_no_follow_with(path: &str, access: u32, share_delete: bool) -> Result<Opened> {
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -189,7 +193,13 @@ fn open_no_follow(path: &str, access: u32) -> Result<Opened> {
         CreateFileW(
             pcwstr(&w),
             access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_SHARE_READ
+                | FILE_SHARE_WRITE
+                | if share_delete {
+                    FILE_SHARE_DELETE
+                } else {
+                    Default::default()
+                },
             None,
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -226,6 +236,34 @@ fn open_bare(path: &str, access: u32) -> Result<OwnedHandle> {
 }
 
 fn open_nt(parent: HANDLE, path: &str, access: u32) -> Result<OwnedHandle> {
+    open_nt_with(parent, path, access, true, false)
+}
+
+/// Pin one component against rename/deletion for the lifetime of the handle.
+/// An owner-only repair must be able to open without SYNCHRONIZE.
+pub(crate) fn open_temp_child(
+    parent: HANDLE,
+    name: &str,
+    access: u32,
+    repair: bool,
+) -> Result<OwnedHandle> {
+    if parent.is_invalid()
+        || name.is_empty()
+        || matches!(name, "." | "..")
+        || name.contains(['/', '\\', ':', '\0'])
+    {
+        bail!("invalid temporary entry name");
+    }
+    open_nt_with(parent, name, access, false, repair)
+}
+
+fn open_nt_with(
+    parent: HANDLE,
+    path: &str,
+    access: u32,
+    share_delete: bool,
+    repair: bool,
+) -> Result<OwnedHandle> {
     use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows::Wdk::Storage::FileSystem::NtOpenFile;
     use windows::Win32::Foundation::{
@@ -233,7 +271,6 @@ fn open_nt(parent: HANDLE, path: &str, access: u32) -> Result<OwnedHandle> {
     };
     use windows::Win32::System::IO::IO_STATUS_BLOCK;
     const OBJ_CASE_INSENSITIVE: u32 = 0x40;
-    const FILE_SHARE_ALL: u32 = 0x7;
     const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const OBJ_DONT_REPARSE: u32 = 0x1000;
@@ -241,6 +278,8 @@ fn open_nt(parent: HANDLE, path: &str, access: u32) -> Result<OwnedHandle> {
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     let (access, options) = if parent.is_invalid() {
         (access, FILE_OPEN_FOR_BACKUP_INTENT)
+    } else if repair {
+        (access, 0)
     } else {
         // Directory enumeration uses synchronous handle I/O.
         (access | SYNCHRONIZE, FILE_SYNCHRONOUS_IO_NONALERT)
@@ -273,7 +312,7 @@ fn open_nt(parent: HANDLE, path: &str, access: u32) -> Result<OwnedHandle> {
             access,
             &attributes,
             &mut status_block,
-            FILE_SHARE_ALL,
+            if share_delete { 0x7 } else { 0x3 }, // read | write [| delete]
             options | FILE_OPEN_REPARSE_POINT,
         )
     };
@@ -590,6 +629,17 @@ pub(crate) fn open_grant_object(
         path,
         access | FILE_READ_ATTRIBUTES | if list { FILE_LIST_DIRECTORY } else { 0 },
     )?;
+    checked_grant_object(o, path, list)
+}
+
+/// Keep the root itself pinned during disposal as well as every open descendant.
+pub(crate) fn open_temp_root(path: &str) -> Result<(OwnedHandle, FileId)> {
+    let o = open_no_follow_with(path, ACCESS_STAMP | FILE_LIST_DIRECTORY, false)?;
+    let (h, id, _) = checked_grant_object(o, path, true)?;
+    Ok((h, id))
+}
+
+fn checked_grant_object(o: Opened, path: &str, list: bool) -> Result<(OwnedHandle, FileId, bool)> {
     verify_location(&o, path)?;
     if list && !o.is_dir {
         bail!("'{path}' is not a directory");
@@ -1420,6 +1470,7 @@ pub const CAPABILITIES: &[&str] = &[
     "exec-holder",
     "profile-retry-stale",
     "allow-create",
+    "allow-private-temp",
     "write-dac-warnings-json",
     "permission-idle",
 ];

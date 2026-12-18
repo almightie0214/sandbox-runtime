@@ -710,6 +710,8 @@ enum AclCmd {
         /// restricted token. Use `exec --held-by <PID>` for that session.
         /// Pass each root to `exec` as `--write-root`.
         ///
+        /// The optional privateTemp list grants exclusive, empty disposable roots.
+        /// All contents are deleted on release. Use exec --held-by with these roots.
         /// The optional create list grants creation at directory roots only, until the last holder releases them.
         /// Exits **27** if a write root denies WRITE_DAC, before recording any root.
         /// Exits **15** unless the install's setup marker is this
@@ -889,6 +891,8 @@ struct AclGrantInput {
     write: Vec<String>,
     #[serde(default)]
     create: Vec<String>,
+    #[serde(default)]
+    private_temp: Vec<String>,
     /// `--persistent` only — see `acl grant`.
     #[serde(default)]
     deny_read: Vec<String>,
@@ -1550,7 +1554,8 @@ fn verify_egress(
     let cmd = if write_restricted_token {
         // A root with no capability SID fails the verify — never
         // a probe under a shorter list.
-        let capability_sids = srt_win::persist::capability_sids_for(&write_root)
+        let pid = holder.map(|h| unsafe { windows::Win32::System::Threading::GetProcessId(h) });
+        let capability_sids = srt_win::persist::capability_sids_for(&write_root, pid)
             .context("wfp verify --write-root")?;
         let exe = std::env::current_exe().context("current_exe")?;
         let exe = exe
@@ -1703,6 +1708,9 @@ fn grant_acl(
         diagnostic!("srt-win: error: acl grant --persistent: {e:#}");
         return Ok(15);
     }
+    if !persistent && !input.private_temp.is_empty() {
+        return Err(anyhow!("allowPrivateTemp needs --persistent"));
+    }
     if !persistent && !input.create.is_empty() {
         return Err(anyhow!("allowCreate needs --persistent"));
     }
@@ -1744,6 +1752,8 @@ fn grant_acl(
                 })
                 .collect();
             let create = srt_win::create::canonical_roots(&input.create)?;
+            let temps = srt_win::create::private_roots(&input.private_temp)?;
+            grants.extend(temps.iter().map(|p| (p.clone(), true)));
             grants.extend(create.iter().map(|p| (p.clone(), true)));
             srt_win::profile::check_session_grants(&grants, &allow_profile_exclusion)?;
             if !persistent {
@@ -1793,12 +1803,15 @@ fn grant_acl(
             for (p, e) in &at.bad_inputs {
                 diagnostic!("srt-win: skipped: '{p}': {e}");
             }
+            srt_win::create::check_private(db, &temps, &create, &roots, &denies.targets)?;
             let (kept, per_session_denies) =
                 persist::apply(db, &ids, &roots, &create, &denies.targets)?;
             db.grant_ancestors(&grants, &sandbox_user_sid)?;
             // The session row is taken whether or not a profile
             // grant is recorded: none is made or changed beside it.
             srt_win::create::grant(db, &ids, &create)?;
+            srt_win::create::grant_private(db, &ids, &temps)?;
+            roots.extend(temps);
             roots.extend(create);
             db.hold_kept(&roots, Some(state_db::KEPT_PROFILE_PATH))?;
             // Per session, for the sandbox user SID: the read
@@ -2455,6 +2468,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 .write
                 .iter()
                 .chain(&req.grant.create)
+                .chain(&req.grant.private_temp)
                 .cloned()
                 .collect();
             let sid = req.sandbox_user_sid;
@@ -3249,7 +3263,8 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             // Without the flag nothing may run while a persistent grant
             // exists: its sandbox-group ACE is all the ordinary token needs.
             let mut capability_sids = if write_restricted_token {
-                srt_win::persist::capability_sids_for(&write_root).context("exec --write-root")?
+                srt_win::persist::capability_sids_for(&write_root, held_by)
+                    .context("exec --write-root")?
             } else if let Some(why) = srt_win::persist::unrestricted_block_reason() {
                 eprintln!(
                     "srt-win: error: refusing to run without \
@@ -3893,7 +3908,7 @@ mod tests {
             }
         ));
         let mut request = serde_json::json!({
-            "grant":{"read":[],"write":["work"],"create":["new"]},
+            "grant":{"read":[],"write":["work"],"create":["new"],"privateTemp":["scratch"]},
             "sandboxUserSid":"S-1-5-21-1", "allowProfileExclusions":[],
             "allowLoopback":false
         });
@@ -3905,6 +3920,7 @@ mod tests {
             .unwrap();
         assert_eq!(req.grant.write, ["work"]);
         assert_eq!(req.grant.create, ["new"]);
+        assert_eq!(req.grant.private_temp, ["scratch"]);
     }
 
     /// `run_from_args` strips the `argv[1]` sentinel before clap so

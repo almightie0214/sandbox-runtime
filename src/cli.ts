@@ -180,7 +180,7 @@ async function main(): Promise<void> {
     .name('theora-srt')
     .addHelpText(
       'after',
-      '\nSettings: filesystem.allowCreate lists existing directories for new entries only (Windows srt-win and Linux). Use allowWrite for whole trees. Do not list a path in both.',
+      '\nSettings: filesystem.allowCreate lists existing directories for new entries only (Windows srt-win and Linux). Use allowWrite for whole trees. Do not list a path in both.\nWindows srt-win: filesystem.allowPrivateTemp lists separate empty disposable directories. Release deletes their contents.',
     )
     .description(
       'Run commands in a sandbox with network and filesystem restrictions',

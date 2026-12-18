@@ -183,7 +183,7 @@ export type WindowsSandboxErrorCode =
 
 type DeniedPath = {
   path: string
-  scope: 'allowCreate' | 'allowWrite'
+  scope: 'allowCreate' | 'allowWrite' | 'allowPrivateTemp'
   ownerSid: string | null
   targetId: string
   ownerMapped: boolean | null
@@ -199,7 +199,9 @@ function deniedPath(d: unknown): d is DeniedPath {
   const p = d as Record<string, unknown>
   return (
     typeof p.path === 'string' &&
-    (p.scope === 'allowCreate' || p.scope === 'allowWrite') &&
+    (p.scope === 'allowPrivateTemp' ||
+      p.scope === 'allowCreate' ||
+      p.scope === 'allowWrite') &&
     typeof p.targetId === 'string' &&
     (p.ownerSid === null || typeof p.ownerSid === 'string') &&
     (p.ownerMapped === null || typeof p.ownerMapped === 'boolean')
@@ -704,6 +706,8 @@ export interface WindowsSandboxParams {
    * child cannot write the root.
    */
   writeRoots?: readonly string[]
+  /** First disposable root, used as the child's Windows temp directory. */
+  privateTemp?: string
   /**
    * Inner shell. Defaults to `parseWindowsBinShell(undefined)`
    * (System32 cmd.exe). The child's post-`args` content is
@@ -2969,12 +2973,13 @@ function windowsNameKey(p: string): string {
 export function expandWindowsWriteGrants(
   write: readonly FilesystemPathEntry[],
   create: readonly string[] = [],
+  privateTemp: readonly string[] = [],
 ) {
   // A write beneath a write deny becomes a read grant. Keep its input
   // name for the same redirection check as an explicit read grant.
   const spellings = new Map<string, string>()
   const allowWrite = expandWindowsPaths(write, 'grant', spellings)
-  if (!create.length) return { allowWrite, spellings }
+  if (!create.length && !privateTemp.length) return { allowWrite, spellings }
 
   const writes = new Set(allowWrite.map(windowsNameKey))
   const dirs = new Map<string, string>()
@@ -2994,7 +2999,52 @@ export function expandWindowsWriteGrants(
     }
     dirs.set(key, dir)
   }
-  return { allowWrite, allowCreate: [...dirs.values()], spellings }
+  // Grant expansion drops missing writes. A future child of a disposable
+  // root would still be deleted, so reject those literal names as well.
+  const reserved = new Set([...writes, ...dirs.keys()])
+  if (privateTemp.length) {
+    for (const entry of write) {
+      const raw = typeof entry === 'string' ? entry : markedLiteralPath(entry)
+      const name = normalizePathForSandbox(raw, { literal: true })
+      if (!containsGlobCharsWin(name)) reserved.add(windowsNameKey(name))
+    }
+  }
+  const temps = new Map<string, string>()
+  for (const root of privateTemp) {
+    const [dir] = expandWindowsFsPaths([{ path: root, literal: true }], {
+      mode: 'grant',
+    })
+    if (
+      !dir ||
+      isUncPath(dir) ||
+      !fs
+        .lstatSync(normalizePathForSandbox(root, { literal: true }))
+        .isDirectory() ||
+      !fs.statSync(dir).isDirectory()
+    ) {
+      throw new Error(
+        'allowPrivateTemp requires an existing local directory: ' + root,
+      )
+    }
+    const key = windowsNameKey(dir)
+    if (
+      [...reserved, ...temps.keys()].some(
+        other => isAtOrUnder(key, other) || isAtOrUnder(other, key),
+      )
+    ) {
+      throw new Error(
+        'allowPrivateTemp must be separate from allowWrite, allowCreate and other temporary roots: ' +
+          root,
+      )
+    }
+    temps.set(key, dir)
+  }
+  return {
+    allowWrite,
+    allowCreate: [...dirs.values()],
+    allowPrivateTemp: [...temps.values()],
+    spellings,
+  }
 }
 
 export function expandWindowsReadGrants(
@@ -3048,6 +3098,7 @@ export interface WindowsFsAccessSet {
   /** Original name and checked target, for Rust's live read-grant guard. */
   readSpellings?: [string, string][]
   grantCreate?: string[]
+  grantPrivateTemp?: string[]
   grantRead: string[]
   grantWrite: string[]
   denyRead: string[]
@@ -3077,12 +3128,16 @@ export interface WindowsFsAccessSet {
  */
 export function rankWindowsFsAccess(lists: {
   allowCreate?: readonly string[]
+  allowPrivateTemp?: readonly string[]
   allowRead: readonly string[]
   allowWrite: readonly string[]
   denyRead: readonly string[]
   denyWrite: readonly string[]
   credentialDeny: readonly string[]
-  held?: Pick<WindowsFsAccessSet, 'grantRead' | 'grantWrite' | 'grantCreate'>
+  held?: Pick<
+    WindowsFsAccessSet,
+    'grantRead' | 'grantWrite' | 'grantCreate' | 'grantPrivateTemp'
+  >
 }): WindowsFsAccessSet {
   const credentialDenyOver = coveringWindowsPath(lists.credentialDeny)
   const writeDenyOver = coveringWindowsPath(lists.denyWrite)
@@ -3110,15 +3165,26 @@ export function rankWindowsFsAccess(lists: {
   const grantCreate = (lists.allowCreate ?? []).filter(
     p => credentialDenyOver(p) === undefined && writeDenyOver(p) === undefined,
   )
+  const grantPrivateTemp = lists.allowPrivateTemp ?? []
+  for (const root of grantPrivateTemp) {
+    if (
+      credentialDenyOver(root) !== undefined ||
+      writeDenyOver(root) !== undefined
+    ) {
+      throw new Error('allowPrivateTemp conflicts with a denied path: ' + root)
+    }
+  }
   const heldRead = lists.held?.grantRead ?? []
   const heldWrite = [
     ...(lists.held?.grantWrite ?? []),
     ...(lists.held?.grantCreate ?? []),
+    ...(lists.held?.grantPrivateTemp ?? []),
   ]
   return {
     grantRead: [...grantRead],
     grantWrite: [...grantWrite],
     ...(grantCreate.length && { grantCreate }),
+    ...(grantPrivateTemp.length && { grantPrivateTemp: [...grantPrivateTemp] }),
     denyRead: [
       ...new Set([
         ...lists.denyRead,
@@ -3533,6 +3599,7 @@ export async function grantAndVerifyWindowsSession(
     write: readonly string[]
     readSpellings?: readonly [string, string][]
     create?: readonly string[]
+    privateTemp?: readonly string[]
     denyRead: readonly string[]
     denyWrite: readonly string[]
     allowProfileExclusions: readonly string[]
@@ -3557,6 +3624,7 @@ export async function grantAndVerifyWindowsSession(
         grant: {
           read: opts.read,
           write: opts.write,
+          ...(opts.privateTemp?.length && { privateTemp: opts.privateTemp }),
           ...(opts.create?.length && { create: opts.create }),
           ...(opts.readSpellings?.length && {
             readSpellings: opts.readSpellings,
@@ -4696,6 +4764,10 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
   // TMPDIR is a POSIX path meant for the macOS/Linux FS sandbox — it
   // serves no purpose on Windows and breaks msys2 tools (mktemp etc.).
   delete generated.TMPDIR
+  if (p.privateTemp) {
+    generated.TEMP = p.privateTemp
+    generated.TMP = p.privateTemp
+  }
   // NO_PROXY=localhost,127.0.0.1,… is correct on POSIX where seatbelt/
   // bwrap allow direct loopback: a NO_PROXY match makes the client
   // connect directly and it works. On Windows the WFP fence blocks

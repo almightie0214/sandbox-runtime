@@ -43,6 +43,7 @@ pub mod create;
 pub mod path_id;
 mod permission_idle;
 pub mod persist;
+mod private_temp;
 pub mod profile;
 pub mod profile_plan;
 pub mod reg;

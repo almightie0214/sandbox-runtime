@@ -34,6 +34,21 @@ it('allowCreate accepts directory names and rejects duplicate write grants', () 
     FilesystemConfigSchema.safeParse({ ...fs, disabled: true }).success,
   ).toBe(false)
 })
+it('allowPrivateTemp requires separate, enforced literal roots', () => {
+  const config = { ...fs, allowPrivateTemp: ['scratch'] }
+  expect(FilesystemConfigSchema.parse(config)).toEqual(config)
+  for (const invalid of [
+    { disabled: true },
+    { allowCreate: ['scratch'] },
+    { allowWrite: [{ path: 'scratch', literal: true }] },
+    { allowPrivateTemp: [''] },
+  ]) {
+    expect(
+      FilesystemConfigSchema.safeParse({ ...config, ...invalid }).success,
+    ).toBe(false)
+  }
+})
+
 it('macOS refuses creation-only writes', () => {
   expect(() =>
     wrapCommandWithSandboxMacOS({

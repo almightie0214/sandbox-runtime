@@ -373,13 +373,14 @@ export function literalWriteLists(
 export function writeRootsOf(
   config: Pick<
     FsWriteRestrictionConfig,
-    'allowOnly' | 'literalAllowOnly' | 'allowCreate'
+    'allowOnly' | 'literalAllowOnly' | 'allowCreate' | 'allowPrivateTemp'
   >,
 ): string[] {
   return [
     ...(config.allowOnly || []),
     ...(config.literalAllowOnly ?? []),
     ...(config.allowCreate ?? []),
+    ...(config.allowPrivateTemp ?? []),
   ]
 }
 
