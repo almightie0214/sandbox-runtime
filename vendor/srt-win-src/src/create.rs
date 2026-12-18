@@ -262,7 +262,7 @@ pub fn grant_private(db: &state_db::Locked, ids: &Ids, paths: &[String]) -> Resu
             .as_deref()
             .context("missing sandbox account")?;
         let (h, id) = profile::open_temp_root(path)?;
-        if acl::handle_owner(h.raw())? != ids.real_user_sid
+        if !crate::private_temp::host_owned(h.raw(), &ids.real_user_sid)?
             || !profile::create_listing(h.raw())?.is_empty()
         {
             bail!("allowPrivateTemp requires an empty host-owned directory: '{path}'");

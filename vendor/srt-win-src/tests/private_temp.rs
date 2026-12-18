@@ -144,10 +144,22 @@ raise AssertionError('termination failed')
 "#,
         42,
     );
-    assert_eq!(
-        fs::remove_dir_all(a.join("left")).unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
+    // Python's Windows 0o700 grants Administrators full access. Leave the
+    // child intact for the second session when that group is enabled.
+    let admins = srt_win::sid::LocalPsid::from_string(srt_win::acl::SID_BUILTIN_ADMINS).unwrap();
+    let mut is_admin = windows::core::BOOL::default();
+    unsafe {
+        windows::Win32::Security::CheckTokenMembership(None, admins.as_psid(), &mut is_admin)
+            .unwrap();
+    }
+    if is_admin.as_bool() {
+        assert_eq!(fs::read(a.join("left/file")).unwrap(), b"x");
+    } else {
+        assert_eq!(
+            fs::remove_dir_all(a.join("left")).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
     assert_ne!(run(&second, &a, "pass"), Some(0));
     test(
         &second,

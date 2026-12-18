@@ -4,7 +4,7 @@ use crate::{
     acl::{self, Mask},
     install,
     path_id::FileId,
-    profile, token,
+    profile, sid, token,
     util::{OwnedHandle, OwnedSd, pcwstr, scrub_wstr, wstr},
 };
 use anyhow::{Context, Result, bail};
@@ -45,6 +45,17 @@ fn as_owner(sandbox: &str) -> Result<Revert> {
     Ok(Revert)
 }
 
+// An elevated token can default to Administrators. Group membership alone
+// never authorizes a root owned by that group.
+fn is_host_owner(owner: &str, real: &str, token_owner: &str) -> bool {
+    owner == real || owner == token_owner
+}
+
+pub(crate) fn host_owned(root: HANDLE, real: &str) -> Result<bool> {
+    let owner = acl::handle_owner(root)?;
+    Ok(is_host_owner(&owner, real, &sid::current_owner_sid()?))
+}
+
 pub(crate) fn clean(
     path: &str,
     expected: FileId,
@@ -53,7 +64,7 @@ pub(crate) fn clean(
     real: &str,
 ) -> Result<()> {
     let (root, id) = profile::open_temp_root(path)?;
-    if id != expected || acl::handle_owner(root.raw())? != real {
+    if id != expected || !host_owned(root.raw(), real)? {
         bail!("temporary root identity or owner changed");
     }
     let entries = profile::create_listing(root.raw())?;
@@ -161,4 +172,31 @@ fn inspect(h: HANDLE, file: i64) -> Result<BY_HANDLE_FILE_INFORMATION> {
         bail!("temporary object changed");
     }
     Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_host_owner;
+    use crate::acl::{SID_BUILTIN_ADMINS, SID_SYSTEM};
+
+    const REAL: &str = "S-1-5-21-1-2-3-1001";
+    const SANDBOX: &str = "S-1-5-21-1-2-3-1002";
+    const FOREIGN: &str = "S-1-5-21-1-2-3-1003";
+
+    #[test]
+    fn unelevated_host_owner_is_only_the_user() {
+        assert!(is_host_owner(REAL, REAL, REAL));
+        for owner in [SID_BUILTIN_ADMINS, SID_SYSTEM, SANDBOX, FOREIGN] {
+            assert!(!is_host_owner(owner, REAL, REAL), "{owner}");
+        }
+    }
+
+    #[test]
+    fn elevated_host_owner_accepts_the_user_and_token_owner() {
+        assert!(is_host_owner(REAL, REAL, SID_BUILTIN_ADMINS));
+        assert!(is_host_owner(SID_BUILTIN_ADMINS, REAL, SID_BUILTIN_ADMINS));
+        for owner in [SID_SYSTEM, SANDBOX, FOREIGN] {
+            assert!(!is_host_owner(owner, REAL, SID_BUILTIN_ADMINS), "{owner}");
+        }
+    }
 }

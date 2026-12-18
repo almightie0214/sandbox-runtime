@@ -8,16 +8,15 @@
 
 use anyhow::{Context, Result, anyhow};
 use std::ffi::c_void;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows::Win32::Security::{
-    GetLengthSid, GetTokenInformation, LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE,
-    TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetLengthSid, LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE, TOKEN_QUERY,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PWSTR;
 
-use crate::util::{from_pwstr, local_free, pcwstr, wstr};
+use crate::util::{OwnedHandle, from_pwstr, local_free, pcwstr, wstr};
 
 /// RAII wrapper for a `PSID` returned by `ConvertStringSidToSidW`.
 /// Freed via `LocalFree` on drop.
@@ -202,26 +201,22 @@ pub fn lookup_account_name(sid_str: &str) -> Result<String> {
     Ok(String::from_utf16_lossy(&name[..cch_name as usize]))
 }
 
+fn current_process_token() -> Result<OwnedHandle> {
+    let mut tok = HANDLE::default();
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).context("OpenProcessToken")?;
+    }
+    Ok(OwnedHandle(tok))
+}
+
 /// String SID of the current process token's user.
 pub fn current_user_sid() -> Result<String> {
-    unsafe {
-        let mut tok = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).context("OpenProcessToken")?;
-        let mut len = 0u32;
-        let _ = GetTokenInformation(tok, TokenUser, None, 0, &mut len);
-        let mut buf = vec![0u8; len as usize];
-        let r = GetTokenInformation(
-            tok,
-            TokenUser,
-            Some(buf.as_mut_ptr() as *mut c_void),
-            len,
-            &mut len,
-        );
-        let _ = CloseHandle(tok);
-        r.context("GetTokenInformation(TokenUser)")?;
-        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
-        psid_to_string(tu.User.Sid)
-    }
+    crate::token::token_user_sid(current_process_token()?.raw())
+}
+
+/// Default owner for new objects created with the current process token.
+pub(crate) fn current_owner_sid() -> Result<String> {
+    crate::token::token_owner_sid(current_process_token()?.raw())
 }
 
 #[cfg(test)]
