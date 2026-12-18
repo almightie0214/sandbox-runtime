@@ -4516,6 +4516,7 @@ describe('Windows write roots are granted once and kept (pure, all platforms)', 
       expect(argv[argv.indexOf('--write-root') + 1]).toBe(input.privateTemp[0])
       expect(argv).toContain('TEMP=' + input.privateTemp[0])
       expect(argv).toContain('TMP=' + input.privateTemp[0])
+      // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
       await expect(
         SandboxManager.wrapWithSandboxArgv('echo x', undefined, cfg),
       ).rejects.toThrow('allowPrivateTemp')
