@@ -1957,6 +1957,48 @@ pub fn owner_write_paths(aces: &[AceView]) -> Vec<String> {
         .collect()
 }
 
+/// WRITE_RESTRICTED checks only writes. Deny listing even for the
+/// owning session, which creates its children by name. Never inherit
+/// either this deny or the root owner restriction.
+fn private_temp_aces(group: &str, cap: &str, real: &str) -> Vec<AceView> {
+    use windows::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
+    let modify = Mask::MODIFY_NO_FDC.bits();
+    vec![
+        AceView::explicit(
+            true,
+            group,
+            FILE_LIST_DIRECTORY.0
+                | Mask::READ_CONTROL.bits()
+                | Mask::DELETE.bits()
+                | Mask::FILE_WRITE_ATTRIBUTES.bits(),
+            NO_INHERIT,
+        ),
+        AceView::explicit(false, group, modify, OICI),
+        AceView::explicit(false, cap, modify, OICI),
+        AceView::explicit(
+            false,
+            SID_OWNER_RIGHTS,
+            Mask::READ_CONTROL.bits(),
+            NO_INHERIT,
+        ),
+        AceView::explicit(false, real, Mask::OWNER_IMPLICIT.bits(), OICI),
+    ]
+}
+
+/// Disposable roots are host-owned. Replace broad inherited grants
+/// locally, without ever propagating through untrusted children.
+pub(crate) fn set_temp_root(h: HANDLE, real: &str, grant: Option<(&str, &str)>) -> Result<()> {
+    let entries = grant
+        .map(|(g, c)| private_temp_aces(g, c, real))
+        .unwrap_or_default();
+    let rules: String = entries.iter().map(AceView::sddl).collect();
+    let sd = OwnedSd::from_sddl(&format!(
+        "D:P{rules}(A;;FA;;;{real})(A;;FA;;;SY)(A;;FA;;;BA)"
+    ))?;
+    unsafe { SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, sd.ptr) }?;
+    Ok(())
+}
+
 /// Only the two non-inheriting entries authorize creation at the root.
 /// CREATOR OWNER is substituted by Windows on each descendant.
 pub fn create_aces(group: &str, cap: &str, real: &str) -> Vec<AceView> {

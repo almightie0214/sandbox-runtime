@@ -169,7 +169,7 @@ pub fn own_token_restriction() -> Result<TokenRestriction> {
     token_restriction(h.raw())
 }
 
-fn token_user_sid(tok: HANDLE) -> Result<String> {
+pub(crate) fn token_user_sid(tok: HANDLE) -> Result<String> {
     let buf = get_token_info(tok, TokenUser)?;
     psid_to_string(unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid })
 }

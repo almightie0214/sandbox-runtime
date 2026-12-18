@@ -3639,6 +3639,8 @@ export async function wrapCommandWithSandboxLinux(
     observeSocketPath,
     abortSignal,
   } = params
+  if (params.writeConfig?.allowPrivateTemp?.length)
+    throw new Error('filesystem.allowPrivateTemp requires Windows srt-win')
   // The low-level wrapper can also be called without initialize().
   // Run exactly the binary checked here, even if PATH later changes.
   const found = bwrapPath ?? whichSync('bwrap')

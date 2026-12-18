@@ -1467,6 +1467,8 @@ export function wrapCommandWithSandboxMacOS(
       (readConfig.denyOnly.length > 0 ||
         (readConfig.literalDenyOnly?.length ?? 0) > 0)) ||
     libraryDenyEntries.length > 0
+  if (writeConfig?.allowPrivateTemp?.length)
+    throw new Error('filesystem.allowPrivateTemp requires Windows srt-win')
   if (writeConfig?.allowCreate?.length)
     throw new Error('filesystem.allowCreate is not supported on macOS')
   const hasWriteRestrictions = writeConfig !== undefined

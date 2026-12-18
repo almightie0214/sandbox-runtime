@@ -7,6 +7,8 @@ use crate::{profile, state_db};
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
+use std::os::windows::fs::MetadataExt;
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows::Win32::Storage::FileSystem::WRITE_OWNER;
 
 const EDIT: u32 = Mask::OWNER_IMPLICIT.bits();
@@ -143,6 +145,142 @@ pub fn canonical_roots(paths: &[String]) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+/// Only a session that actually holds this disposable root may request
+/// its capability. A path alone must not be enough to adopt a live grant.
+pub(crate) fn check_holder(conn: &Connection, path: &str, holder: Option<u32>) -> Result<()> {
+    // A read-only lookup may precede the first upgrade of the session DB.
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='private_temp_roots')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? || !is_private(conn, path)?
+    {
+        return Ok(());
+    }
+    let pid = holder.context("allowPrivateTemp requires --held-by")?;
+    let birth: Option<i64> = conn
+        .query_row(
+            "SELECT process_create_time FROM brokers JOIN ace_holders USING(pid)
+         WHERE pid=? AND kind='kept_root' AND canonical_path=?",
+            params![pid, path],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if birth != Some(state_db::pid_create_time(pid)?) {
+        bail!("session does not hold allowPrivateTemp '{path}'");
+    }
+    Ok(())
+}
+
+pub fn private_roots(paths: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for path in paths {
+        let (p, dir) = path_id::canonicalize_path(path)
+            .map_err(|e| anyhow!("allowPrivateTemp '{path}': {e}"))?;
+        if !dir
+            || !path_id::is_drive_path(&p)
+            || path_id::on_network_drive(&p)
+            || std::fs::symlink_metadata(path)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0
+                != 0
+        {
+            bail!(
+                "allowPrivateTemp requires an existing local directory without redirection: '{path}'"
+            );
+        }
+        out.push(p);
+    }
+    Ok(out)
+}
+
+fn overlaps(a: &str, b: &str) -> bool {
+    use std::path::Path;
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    Path::new(&a).starts_with(&b) || Path::new(&b).starts_with(&a)
+}
+
+fn is_private(conn: &Connection, path: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM private_temp_roots WHERE canonical_path=?)",
+        [path],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn check_private(
+    db: &state_db::Locked,
+    temps: &[String],
+    create: &[String],
+    write: &[String],
+    denies: &[(String, acl::SbAce)],
+) -> Result<()> {
+    let conn = db.conn();
+    let mut stmt = conn.prepare("SELECT canonical_path FROM private_temp_roots")?;
+    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let p = row?;
+        if create
+            .iter()
+            .chain(write)
+            .chain(temps)
+            .any(|other| overlaps(&p, other))
+        {
+            bail!("allowPrivateTemp '{p}' is still recorded; release or forget it first");
+        }
+    }
+    if temps.is_empty() {
+        return Ok(());
+    }
+    let mut taken = persist::kept_roots(conn)?;
+    taken.extend(paths(conn)?);
+    for (i, p) in temps.iter().enumerate() {
+        if create
+            .iter()
+            .chain(write)
+            .chain(&temps[..i])
+            .chain(&taken)
+            .any(|other| overlaps(p, other))
+            || denies.iter().any(|(other, _)| overlaps(p, other))
+        {
+            bail!("allowPrivateTemp must be separate from other roots and denies: '{p}'");
+        }
+        persist::check_write_dac(p, "allowPrivateTemp")?;
+        let (h, _) = profile::open_create_object(p, EDIT, true)?;
+        if !profile::create_listing(h.raw())?.is_empty() {
+            bail!("allowPrivateTemp requires an empty directory: '{p}'");
+        }
+    }
+    Ok(())
+}
+
+pub fn grant_private(db: &state_db::Locked, ids: &Ids, paths: &[String]) -> Result<()> {
+    for path in paths {
+        let conn = db.conn();
+        let group = ids.group_sid.as_deref().context("missing sandbox group")?;
+        let sandbox = ids
+            .sandbox_user_sid
+            .as_deref()
+            .context("missing sandbox account")?;
+        let (h, id) = profile::open_temp_root(path)?;
+        if acl::handle_owner(h.raw())? != ids.real_user_sid
+            || !profile::create_listing(h.raw())?.is_empty()
+        {
+            bail!("allowPrivateTemp requires an empty host-owned directory: '{path}'");
+        }
+        let cap = persist::new_capability_sid()?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO create_roots(canonical_path,file_id,capability_sid,sandbox_sid,group_sid,added)
+             VALUES (?,?,?,?,?,0)",
+            params![path, id.as_bytes().as_slice(), cap, sandbox, group],
+        )?;
+        tx.execute("INSERT INTO private_temp_roots VALUES (?)", [path])?;
+        tx.commit()?;
+        persist::marker_set_group_sid(group)?;
+        persist::marker_add(path, id, true)?;
+        acl::set_temp_root(h.raw(), &ids.real_user_sid, Some((group, &cap)))?;
+    }
+    Ok(())
 }
 
 pub fn preflight(db: &state_db::Locked, create: &[String], write: &[String]) -> Result<()> {
@@ -318,7 +456,12 @@ fn clean_new(conn: &Connection, path: &str, root: &Root, real: &str) -> Result<(
 
 pub(crate) fn forget(conn: &Connection, path: &str) -> Result<Forgot> {
     if held(conn, path)? {
-        bail!("allowCreate '{path}' still has a holder");
+        let scope = if is_private(conn, path)? {
+            "allowPrivateTemp"
+        } else {
+            "allowCreate"
+        };
+        bail!("{scope} '{path}' still has a holder");
     }
     let result = forget_unheld(conn, path);
     if let Err(e) = &result {
@@ -336,11 +479,11 @@ pub(crate) fn forget(conn: &Connection, path: &str) -> Result<Forgot> {
 }
 
 #[derive(Debug)]
-pub(crate) struct CleanupAccessDenied;
+pub(crate) struct CleanupAccessDenied(&'static str);
 
 impl std::fmt::Display for CleanupAccessDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("access denied during allowCreate cleanup")
+        write!(f, "access denied during {} cleanup", self.0)
     }
 }
 
@@ -357,15 +500,26 @@ fn forget_unheld(conn: &Connection, path: &str) -> Result<Forgot> {
             path_id::Located::Gone
         );
     if !gone {
-        clean_new(conn, path, &root, &crate::sid::current_user_sid()?)
-            .map_err(|e| {
-                if profile::is_access_denied(&e) {
-                    e.context(CleanupAccessDenied)
-                } else {
-                    e
-                }
-            })
-            .with_context(|| format!("allowCreate cleanup '{path}'"))?;
+        let real = crate::sid::current_user_sid()?;
+        let private = is_private(conn, path)?;
+        let scope = if private {
+            "allowPrivateTemp"
+        } else {
+            "allowCreate"
+        };
+        if private {
+            crate::private_temp::clean(path, root.id, &root.cap, &root.sandbox, &real)
+        } else {
+            clean_new(conn, path, &root, &real)
+        }
+        .map_err(|e| {
+            if profile::is_access_denied(&e) {
+                e.context(CleanupAccessDenied(scope))
+            } else {
+                e
+            }
+        })
+        .with_context(|| format!("{scope} cleanup '{path}'"))?;
     }
     persist::marker_remove(path)?;
     conn.execute("DELETE FROM create_roots WHERE canonical_path=?", [path])?;
@@ -384,23 +538,29 @@ pub(crate) fn retry_unheld(conn: &Connection) -> Result<()> {
 pub(crate) fn retry_roots(conn: &Connection, roots: Vec<String>) -> Result<()> {
     let mut failures = Vec::new();
     let mut report = persist::WriteDacDenied::default();
-    let mut access_denied = false;
+    let mut access_denied = None;
+    let mut scope = "allowCreate";
     for p in roots {
         if !held(conn, &p)?
             && let Err(e) = forget(conn, &p)
         {
+            if is_private(conn, &p)? {
+                scope = "allowPrivateTemp";
+            }
             failures.push(format!("'{p}': {e:#}"));
-            access_denied |= e.is::<CleanupAccessDenied>();
+            if let Some(denial) = e.downcast_ref::<CleanupAccessDenied>() {
+                access_denied = Some(denial.0);
+            }
             report.collect(e);
         }
     }
     if !failures.is_empty() {
-        let error = anyhow!("allowCreate cleanup pending: {}", failures.join(", "));
+        let error = anyhow!("{scope} cleanup pending: {}", failures.join(", "));
         if !report.denials.is_empty() {
             return Err(error.context(report));
         }
-        if access_denied {
-            return Err(error.context(CleanupAccessDenied));
+        if let Some(scope) = access_denied {
+            return Err(error.context(CleanupAccessDenied(scope)));
         }
         return Err(error);
     }
